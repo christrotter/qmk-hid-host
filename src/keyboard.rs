@@ -153,7 +153,7 @@ impl Keyboard {
 }
 
 fn make_wled_api_call(name: &String, data: &[u8; 32]) {
-    tracing::info!("{:?}: API call type 1 with data {:?}", name, data);
+    tracing::debug!("{:?}: API call type 1 with data {:?}", name, data);
     // only the keyboard should be sending this data
     let layer = data[3] + 1; // this is the important part; also have to increment by 1 b/c wled layers do not start at 0
     tracing::debug!("Changing to layer: {}", layer);
@@ -213,7 +213,7 @@ fn start_write(
                         break;
                     }
                 }
-                // every 5 seconds we want to broadcast a heartbeat message of 0x00
+                // every 1 second we want to broadcast a heartbeat message of 0x00
             }
         }
         tracing::debug!("{:?}: write thread terminated", name);
