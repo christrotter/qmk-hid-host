@@ -1,0 +1,68 @@
+# qmk-hid-host
+
+Rust host app that exchanges 32-byte Raw HID packets with QMK keyboards. This fork is macOS-focused: it switches keyboard layers based on the focused app (AppSense), relays packets between devices, and sets WLED presets. Working branch: `arc-hid-host`. User docs are in README.md.
+
+## Commands
+
+- `cargo check`: expect many existing warnings.
+- `cargo run`, or `RUST_LOG=debug cargo run` for per-packet logs.
+- `cargo test` runs, but there are no tests. Behavior changes need checking on a real keyboard, so say when that hasn't been done.
+- Don't run `cargo fmt` across the repo: existing code isn't fmt-clean, so it creates unrelated diffs. Max line width is 140.
+
+Non-doc pushes to `arc-hid-host` trigger `pre-release.yml`, which replaces the public `latest` release. Treat a push as a release.
+
+## Data flow
+
+- `src/main.rs`: creates the channels, spawns the heartbeat thread, and starts/stops providers as devices connect/disconnect.
+- `src/keyboard.rs`: per device, a connect thread plus a write and a read thread. Also makes the WLED call when an incoming packet has `data[2] == 5`.
+- `src/providers/`: each implements `Provider` (`start`/`stop`). `stop` then `start` runs on every reconnect, so both must be repeatable.
+- `host_to_device` broadcast: providers, relay and heartbeat -> every device's write thread.
+- `device_to_host` broadcast: read threads -> relay, which forwards every packet to all devices, unfiltered.
+
+On macOS only Relay and AppSense are enabled; Time, Volume and Layout are commented out in `get_providers`.
+
+## Wire protocol (must match the firmware)
+
+The firmware is `/Users/christrotter/git/qmk_firmware/keyboards/handwired/arcboard_mk22`; the receiving side is `keymaps/christrotter/hid_functionality.c` and `.h`. It has its own CLAUDE.md and issue files. Read it to check the protocol, but don't edit it from here unless asked.
+
+Packet layout: `[2-byte source id][type][type id][data]`.
+
+- Heartbeat: 32 bytes of `0x06`, every 1s. The firmware shows the host as gone after `UI_HEARTBEAT_TIMEOUT`, which must stay longer than the interval (issues 9, 10).
+- AppSense: `BA CE 01 <app>`, zero-padded to 32 bytes. Apps: 0 Other, 1 Code, 2 Google Chrome, 3 Fusion, 4 KiCad.
+- Chrome tabs reuse those app packets: the domain is looked up in `chromeTabMappings` (e.g. `cad.onshape.com` -> `Fusion`).
+- To add an app, update both `create_app_command` and the match in `handle_notification` in `src/providers/app_sense/macos.rs`, plus the firmware.
+
+## Issues
+
+- `issues.md`: running tally of open issues. Its header explains the format. Check it before changing a subsystem.
+- `issues-fixed.md`: fixed issues, moved out of `issues.md`.
+- `wont-do.md`: changes we've decided against, and why. Read it before proposing or starting a fix.
+- `APPSENSE_RECONNECT_FINDINGS.md`: evidence for issue 1. Read it before touching connect or provider lifecycle code.
+
+Keep diffs to what was asked. Log other problems in `issues.md` and mention them instead of fixing them. Don't work through that list unless asked. If the requested change fixes an entry, move its row as described below.
+
+### Fixing issues
+
+Before changing code for an issue, tell the user:
+
+- **Hypothesis:** what is wrong, the mechanism, and what symptom it causes. If there's no observed symptom, say so.
+- **Data:** what supports it (code, logs, a measurement, something the user saw) and where it came from. Mark anything inferred or not rechecked. An `issues.md` entry is a lead, not evidence. For a claim that something is missing (a check, timeout or guard), read the functions it calls, into the crates if needed, before believing it.
+- **Why it's like this now:** check `git log -S` and the docs for why the current code was chosen. If nothing explains it, say that.
+- **Test:** what to check with the host and keyboard, and what result would show the hypothesis is wrong.
+
+If the change affects behaviour (threads, channels, HID I/O, provider lifecycle, packets, timing) and there's no symptom or the data is thin, stop there and ask before editing. For simple cleanup and docs issues, a sentence or two is enough.
+
+- Change one thing at a time, so a test has one explanation.
+- Move a fixed row from `issues.md` to `issues-fixed.md` with the date or commit. Don't move a behaviour or protocol issue until the user confirms it on the keyboard. A clean compile isn't confirmation.
+- If a change fails, undo it and report what was observed separately from what's guessed. Don't try another value without a new hypothesis.
+- When a change is rejected, with the user's agreement add it to `wont-do.md` with its issue ID, then remove its row from `issues.md`. Reopen one only if its "look again if" condition is met or the user asks.
+
+### Issues likely to affect other work
+
+- Adding or speeding up a sender, including the heartbeat: 2 (one-packet channels).
+- Connect or provider lifecycle: 1, 3, 4, 6. Workaround for 1: restart the host.
+- Diagnosing from the heart icon: 8 (it doesn't show provider health).
+
+## Config
+
+`qmk-hid-host.json` in the working directory, or `--config <path>`. It is gitignored and machine-specific. The app writes it if missing and rewrites it if `apiEndpoint` or `chromeTabMappings` is absent. An unset `reconnectDelay` means 1000ms (issue 11).
