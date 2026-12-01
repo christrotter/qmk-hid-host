@@ -24,3 +24,4 @@ A running tally of problems noticed while working on this project. Listing one i
 | 12 | 2026-12-01 | docs | `README.md`, provider table | lists Time, Volume and Input layout as working on macOS, but `get_providers` has them commented out. AppSense isn't listed | confirmed | open |
 | 13 | 2026-12-01 | cleanup | whole repo | no tests, so CI's `cargo test` checks nothing beyond compiling | confirmed | open |
 | 14 | 2026-12-01 | cleanup | `app_sense/macos.rs`, `create_chrome_tab_command` | never called; tab changes send ordinary app packets | confirmed | open |
+| 15 | 2026-12-01 | bug | `dist/qmk-hid-host.json`; `config.rs`, `load_config` | the config has a blank `apiEndpoint`, and `load_config` panics on one, so the host exits at startup with this file. `pre-release.yml` zips `dist`, so the release archives should ship it (archives not checked). `install.sh` removes the key when it copies the file | confirmed | open |
