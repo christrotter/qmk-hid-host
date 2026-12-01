@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and install qmk-hid-host on macOS with its menu bar app, and (re)load the app as a
-# LaunchAgent. The app starts at login and runs the host. The config is kept.
+# LaunchAgent. The app starts at login and runs the host. An existing config is kept.
 #
 #   ./install.sh              debug build
 #   ./install.sh --release    optimized build
@@ -52,9 +52,6 @@ case "${1:-}" in
     *) die "unknown option: $1" ;;
 esac
 
-# Without a config the app would write a default one for the wrong keyboard.
-[ -f "$INSTALL_DIR/$NAME.json" ] || die "no config at $INSTALL_DIR/$NAME.json"
-
 echo "Building ($profile)..."
 (cd "$REPO" && cargo build "${build_args[@]}")
 
@@ -80,6 +77,18 @@ set_key "$info" HostPath -string "$INSTALL_DIR/$NAME"
 set_key "$info" ConfigPath -string "$INSTALL_DIR/$NAME.json"
 set_key "$info" LogPath -string "$LOG_FILE"
 codesign --force --sign - "$bundle"
+
+mkdir -p "$INSTALL_DIR"
+config="$INSTALL_DIR/$NAME.json"
+new_config=
+if [ ! -e "$config" ]; then
+    new_config=1
+    cp "$REPO/dist/$NAME.json" "$work/config.json"
+    # The host refuses to start with the blank apiEndpoint in dist, but fills in a missing one.
+    plutil -remove apiEndpoint "$work/config.json"
+    mv "$work/config.json" "$config"
+    echo "No config found, so created $config from the repo defaults."
+fi
 
 # Copy before stopping anything, so a failed copy leaves the old host running.
 # Renaming into place (not overwriting) avoids macOS killing the new binary over
@@ -140,3 +149,4 @@ fi
 
 echo "Installed and running (app pid $pid, host pid $host). Look for the keyboard icon in the menu bar."
 echo "Logs: $LOG_FILE"
+[ -z "$new_config" ] || echo "Using the default config: set your keyboard's productId and apiEndpoint from the menu bar icon (Edit Configuration)."
