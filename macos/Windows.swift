@@ -1,0 +1,230 @@
+import AppKit
+
+private func makeTextView(editable: Bool) -> (NSScrollView, NSTextView) {
+    let scroll = NSTextView.scrollableTextView()
+    let text = scroll.documentView as! NSTextView
+    text.isEditable = editable
+    text.isRichText = false
+    text.allowsUndo = editable
+    text.usesFindBar = true
+    text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+    text.textColor = .textColor
+    text.textContainerInset = NSSize(width: 6, height: 6)
+    // Any of these would corrupt JSON while typing.
+    text.isAutomaticQuoteSubstitutionEnabled = false
+    text.isAutomaticDashSubstitutionEnabled = false
+    text.isAutomaticTextReplacementEnabled = false
+    text.isAutomaticSpellingCorrectionEnabled = false
+    text.isContinuousSpellCheckingEnabled = false
+    return (scroll, text)
+}
+
+private func makeWindow(title: String, autosave: String, content: NSView, bar: [NSView]) -> NSWindow {
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 480),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+    window.title = title
+    window.isReleasedWhenClosed = false
+    window.minSize = NSSize(width: 480, height: 240)
+    let buttons = NSStackView(views: bar)
+    let root = NSView()
+    for view in [content, buttons] as [NSView] {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(view)
+        view.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12).isActive = true
+        view.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12).isActive = true
+    }
+    NSLayoutConstraint.activate([
+        content.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+        buttons.topAnchor.constraint(equalTo: content.bottomAnchor, constant: 10),
+        buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+    ])
+    window.contentView = root
+    window.center()
+    window.setFrameAutosaveName(autosave)
+    return window
+}
+
+private func spacerLabel() -> NSTextField {
+    let label = NSTextField(wrappingLabelWithString: "")
+    label.textColor = .secondaryLabelColor
+    label.maximumNumberOfLines = 2
+    label.setContentHuggingPriority(.init(1), for: .horizontal)
+    label.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    return label
+}
+
+// MARK: - Logs
+
+final class LogWindow: NSObject {
+    let window: NSWindow
+    private let text: NSTextView, scroll: NSScrollView, log: LogStore
+    private let follow = NSButton(checkboxWithTitle: "Follow", target: nil, action: nil)
+    private var shown = 0
+
+    init(log: LogStore, path: String) {
+        self.log = log
+        (scroll, text) = makeTextView(editable: false)
+        let label = spacerLabel()
+        label.stringValue = (path as NSString).abbreviatingWithTildeInPath
+        let clear = NSButton(title: "Clear View", target: nil, action: nil)
+        follow.state = .on
+        window = makeWindow(title: "QMK HID Host Logs", autosave: "logs", content: scroll, bar: [label, follow, clear])
+        super.init()
+        clear.target = self
+        clear.action = #selector(clearView)
+        follow.target = self
+        follow.action = #selector(followChanged)
+        log.lines.forEach { append($0) }
+        log.onAppend = { [weak self] in self?.append($0) }
+    }
+
+    func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        followChanged()
+    }
+
+    private func append(_ line: String) {
+        guard let storage = text.textStorage else { return }
+        storage.append(NSAttributedString(string: line + "\n", attributes: [
+            .font: text.font as Any, .foregroundColor: color(line),
+        ]))
+        shown += 1
+        // Trim in batches, since each trim has to relayout the text.
+        if shown > LogStore.maxLines + 500 {
+            let string = storage.string as NSString
+            var end = 0
+            for _ in 0..<500 { end = NSMaxRange(string.lineRange(for: NSRange(location: end, length: 0))) }
+            storage.deleteCharacters(in: NSRange(location: 0, length: end))
+            shown -= 500
+        }
+        if window.isVisible { followChanged() }
+    }
+
+    private func color(_ line: String) -> NSColor {
+        if line.contains(" ERROR ") || line.contains("panicked") { return .systemRed }
+        if line.contains(" WARN ") { return .systemOrange }
+        return line.hasPrefix("[tray]") ? .secondaryLabelColor : .textColor
+    }
+
+    @objc private func followChanged() {
+        if follow.state == .on { text.scrollToEndOfDocument(nil) }
+    }
+
+    @objc private func clearView() {
+        text.string = ""
+        shown = 0
+    }
+}
+
+// MARK: - Config
+
+final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
+    let window: NSWindow
+    let text: NSTextView
+    let status = spacerLabel()
+    private let url: URL
+    private let restart: () -> Void
+    private var loaded = ""
+    private var readable = false
+    private let save = NSButton(title: "Save & Restart Host", target: nil, action: nil)
+    private let revert = NSButton(title: "Revert", target: nil, action: nil)
+
+    var isDirty: Bool { readable && text.string != loaded }
+
+    init(path: String, restart: @escaping () -> Void) {
+        url = URL(fileURLWithPath: path)
+        self.restart = restart
+        let scroll: NSScrollView
+        (scroll, text) = makeTextView(editable: true)
+        window = makeWindow(title: "QMK HID Host Configuration", autosave: "config", content: scroll, bar: [status, revert, save])
+        super.init()
+        text.delegate = self
+        window.delegate = self
+        save.target = self
+        save.action = #selector(saveDocument)
+        save.keyEquivalent = "s"
+        save.keyEquivalentModifierMask = .command
+        revert.target = self
+        revert.action = #selector(reload)
+    }
+
+    func show() {
+        if !isDirty { reload() }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    /// The host can rewrite its config, so pick that up unless there are edits to lose.
+    func windowDidBecomeKey(_ notification: Notification) {
+        if !isDirty, let disk = try? String(contentsOf: url, encoding: .utf8), disk != loaded { reload() }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard confirmDiscard() else { return false }
+        reload()
+        return true
+    }
+
+    func textDidChange(_ notification: Notification) { update() }
+
+    func confirmDiscard() -> Bool {
+        !isDirty || ask("Discard unsaved configuration changes?", "Discard")
+    }
+
+    @objc func reload() {
+        do {
+            loaded = try String(contentsOf: url, encoding: .utf8)
+            readable = true
+            text.string = loaded
+        } catch {
+            loaded = ""
+            readable = false
+            text.string = ""
+            status.stringValue = error.localizedDescription
+        }
+        text.isEditable = readable
+        text.undoManager?.removeAllActions()
+        update()
+    }
+
+    @objc func saveDocument() {
+        guard isDirty else { return }
+        if let problem = configProblem(text.string) {
+            status.stringValue = problem
+            return
+        }
+        do {
+            let disk = try String(contentsOf: url, encoding: .utf8)
+            if disk != loaded, !ask("The file changed on disk since you opened it. Overwrite it?", "Overwrite") { return }
+            try Data(disk.utf8).write(to: URL(fileURLWithPath: url.path + ".bak"))
+            // In place, not atomic, to keep the file's permissions and attributes.
+            let contents = text.string
+            try Data(contents.utf8).write(to: url)
+            loaded = contents
+            update()
+            status.stringValue = "Saved. Restarting host."
+            restart()
+        } catch {
+            status.stringValue = "Not saved: \(error.localizedDescription)"
+        }
+    }
+
+    private func update() {
+        save.isEnabled = isDirty
+        revert.isEnabled = isDirty
+        window.isDocumentEdited = isDirty
+        guard readable else { return }
+        let problem = configProblem(text.string)
+        status.stringValue = problem ?? (isDirty ? "Unsaved changes" : "")
+        status.textColor = problem == nil ? .secondaryLabelColor : .systemRed
+    }
+
+    private func ask(_ message: String, _ button: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+}

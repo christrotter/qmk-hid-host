@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Build and install qmk-hid-host on macOS with its menu bar app, and (re)load the app as a
+# LaunchAgent. The app starts at login and runs the host. The config is kept.
+#
+#   ./install.sh              debug build
+#   ./install.sh --release    optimized build
+#   ./install.sh --uninstall  stop it and remove the LaunchAgent (keeps the files)
+#
+# Overrides: INSTALL_DIR, LOG_FILE, LABEL, PLIST
+set -euo pipefail
+
+NAME=qmk-hid-host
+TRAY=qmk-hid-tray
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="${INSTALL_DIR:-$HOME/Documents/$NAME}"
+LOG_FILE="${LOG_FILE:-$HOME/Library/Logs/$NAME.log}"
+LABEL="${LABEL:-local.$NAME}"
+PLIST="${PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
+APP="$INSTALL_DIR/QMK HID Host.app"
+DOMAIN="gui/$(id -u)"
+
+die() { echo "error: $*" >&2; exit 1; }
+running() { pgrep -U "$(id -u)" -x "$NAME|$TRAY" || true; }
+loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
+agent_pid() { launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '$1 == "pid" && !seen++ { print $3 }' || true; }
+
+unload_agent() {
+    loaded || return 0
+    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    # bootout can return before the job is gone, and bootstrap fails until it is.
+    for _ in {1..100}; do
+        loaded || return 0
+        sleep 0.1
+    done
+    die "could not unload $LABEL"
+}
+
+[ "$(uname)" = Darwin ] || die "this script is for macOS"
+[ $# -le 1 ] || die "too many arguments"
+
+profile=debug
+build_args=(--locked --target-dir "$REPO/target")
+case "${1:-}" in
+    "") ;;
+    --release) profile=release; build_args+=(--release) ;;
+    --uninstall)
+        unload_agent
+        rm -f "$PLIST"
+        echo "Stopped and removed $LABEL."
+        exit 0 ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    *) die "unknown option: $1" ;;
+esac
+
+# Without a config the app would write a default one for the wrong keyboard.
+[ -f "$INSTALL_DIR/$NAME.json" ] || die "no config at $INSTALL_DIR/$NAME.json"
+
+echo "Building ($profile)..."
+(cd "$REPO" && cargo build "${build_args[@]}")
+
+echo "Building menu bar app..."
+work="$(mktemp -d)"
+tmp="$INSTALL_DIR/.$NAME.new"
+new_app="$INSTALL_DIR/.$NAME.new.app"
+trap 'rm -rf "${work:?}" "${tmp:?}" "${new_app:?}"' EXIT
+bundle="$work/app.app"
+mkdir -p "$bundle/Contents/MacOS"
+swiftc -O -o "$bundle/Contents/MacOS/$TRAY" "$REPO"/macos/*.swift
+info="$bundle/Contents/Info.plist"
+plutil -create xml1 "$info"
+set_key() { plutil -insert "$2" "$3" "$4" "$1"; }
+set_key "$info" CFBundleIdentifier -string "$LABEL"
+set_key "$info" CFBundleName -string "QMK HID Host"
+set_key "$info" CFBundleExecutable -string "$TRAY"
+set_key "$info" CFBundlePackageType -string APPL
+set_key "$info" LSUIElement -bool YES
+set_key "$info" NSAppleEventsUsageDescription -string "Reads the active Chrome tab to switch keyboard layers."
+set_key "$info" NSDocumentsFolderUsageDescription -string "The host and its configuration are stored in Documents."
+set_key "$info" HostPath -string "$INSTALL_DIR/$NAME"
+set_key "$info" ConfigPath -string "$INSTALL_DIR/$NAME.json"
+set_key "$info" LogPath -string "$LOG_FILE"
+codesign --force --sign - "$bundle"
+
+# Copy before stopping anything, so a failed copy leaves the old host running.
+# Renaming into place (not overwriting) avoids macOS killing the new binary over
+# a cached code signature.
+cp "$REPO/target/$profile/$NAME" "$tmp"
+ditto "$bundle" "$new_app"
+
+unload_agent
+# Also stop copies started by hand or by cargo run: two hosts would share the keyboard.
+pids="$(running)"
+if [ -n "$pids" ]; then
+    echo "Stopping:" $pids
+    kill $pids 2>/dev/null || true
+    for _ in {1..50}; do
+        [ -z "$(running)" ] && break
+        sleep 0.1
+    done
+    pids="$(running)"
+    if [ -n "$pids" ]; then
+        echo "Still running, killing:" $pids
+        kill -9 $pids 2>/dev/null || true
+        sleep 0.5
+        [ -z "$(running)" ] || die "could not stop $NAME"
+    fi
+fi
+
+if [ -f "$INSTALL_DIR/$NAME" ]; then
+    mv -f "$INSTALL_DIR/$NAME" "$INSTALL_DIR/$NAME.prev"
+fi
+mv -f "$tmp" "$INSTALL_DIR/$NAME"
+rm -rf "${APP:?}"
+mv "$new_app" "$APP"
+
+# SuccessfulExit false: restart the app after a crash, but let Quit quit.
+# ProcessType Interactive: background jobs can have their timers and CPU throttled.
+mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$PLIST")"
+: >"$LOG_FILE"
+plutil -create xml1 "$PLIST"
+set_key "$PLIST" Label -string "$LABEL"
+set_key "$PLIST" ProgramArguments -json '[]'
+set_key "$PLIST" ProgramArguments.0 -string "$APP/Contents/MacOS/$TRAY"
+set_key "$PLIST" RunAtLoad -bool YES
+set_key "$PLIST" KeepAlive -json '{"SuccessfulExit":false}'
+set_key "$PLIST" ProcessType -string Interactive
+
+launchctl bootstrap "$DOMAIN" "$PLIST"
+
+sleep 2
+pid="$(agent_pid)"
+host="$([ -z "$pid" ] || pgrep -P "$pid" -x "$NAME" || true)"
+sleep 2
+if [ -z "$host" ] || [ "$(pgrep -P "$pid" -x "$NAME" || true)" != "$host" ]; then
+    tail -n 20 "$LOG_FILE" >&2
+    unload_agent
+    rm -f "$PLIST"
+    die "$NAME did not stay running, so $LABEL was removed. Previous binary, if any: $INSTALL_DIR/$NAME.prev"
+fi
+
+echo "Installed and running (app pid $pid, host pid $host). Look for the keyboard icon in the menu bar."
+echo "Logs: $LOG_FILE"

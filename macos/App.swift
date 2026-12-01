@@ -1,0 +1,128 @@
+import AppKit
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let log: LogStore, supervisor: Supervisor
+    private let logWindow: LogWindow, configWindow: ConfigWindow
+    private var statusItem: NSStatusItem!
+    private var signals: [DispatchSourceSignal] = []
+    private var quitWithoutAsking = false
+
+    init(host: String, config: String, logPath: String) {
+        log = LogStore(path: logPath)
+        let supervisor = Supervisor(host: host, config: config, log: log)
+        self.supervisor = supervisor
+        logWindow = LogWindow(log: log, path: logPath)
+        configWindow = ConfigWindow(path: config) { supervisor.restart() }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.mainMenu = makeMainMenu()
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        statusItem.menu = menu
+        supervisor.onChange = { [weak self] in self?.updateIcon() }
+        updateIcon()
+
+        for number in [SIGTERM, SIGINT] {
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.quitWithoutAsking = true
+                NSApp.terminate(nil)
+            }
+            source.resume()
+            signals.append(source)
+        }
+
+        // A host left over from a crash of this app, or started by hand, would share the keyboard.
+        let pkill = Process()
+        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkill.arguments = ["-U", "\(getuid())", "-x", "qmk-hid-host"]
+        if (try? pkill.run()) != nil { pkill.waitUntilExit() }
+        supervisor.start()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        quitWithoutAsking || configWindow.confirmDiscard() ? .terminateNow : .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { supervisor.stopAndWait() }
+
+    private var statusText: String {
+        switch supervisor.state {
+        case .running(let pid): return "Host running (pid \(pid))"
+        case .stopping: return "Host stopping…"
+        case .stopped: return "Host stopped"
+        case .waiting(let seconds): return "Host exited, retrying (\(seconds)s delay)"
+        }
+    }
+
+    private func updateIcon() {
+        guard let button = statusItem?.button else { return }
+        var name = "exclamationmark.triangle"
+        var dimmed = false
+        switch supervisor.state {
+        case .running: name = "keyboard"
+        case .stopped, .stopping: name = "keyboard"; dimmed = true
+        case .waiting: break
+        }
+        button.image = NSImage(systemSymbolName: name, accessibilityDescription: "QMK HID Host")
+        button.image?.isTemplate = true
+        button.appearsDisabled = dimmed
+        button.toolTip = "QMK HID Host: \(statusText)"
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        add(menu, statusText, nil)
+        menu.addItem(.separator())
+        add(menu, "Show Logs…", #selector(showLogs))
+        add(menu, "Edit Configuration…", #selector(showConfig))
+        menu.addItem(.separator())
+        if supervisor.state == .stopped {
+            add(menu, "Start Host", #selector(restartHost))
+        } else {
+            add(menu, "Restart Host", #selector(restartHost))
+            add(menu, "Stop Host", #selector(stopHost))
+        }
+        menu.addItem(.separator())
+        add(menu, "Quit", #selector(quit))
+    }
+
+    private func add(_ menu: NSMenu, _ title: String, _ action: Selector?) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.isEnabled = action != nil
+        menu.addItem(item)
+    }
+
+    @objc private func showLogs() { logWindow.show() }
+    @objc private func showConfig() { configWindow.show() }
+    @objc private func restartHost() { supervisor.restart() }
+    @objc private func stopHost() { supervisor.stop() }
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    /// Never visible for a menu bar app, but it makes the editing shortcuts work.
+    private func makeMainMenu() -> NSMenu {
+        let main = NSMenu()
+        func submenu(_ title: String, _ items: [(String, String, String)]) {
+            let menu = NSMenu(title: title)
+            for (title, action, key) in items { menu.addItem(withTitle: title, action: Selector((action)), keyEquivalent: key) }
+            let item = NSMenuItem()
+            item.submenu = menu
+            main.addItem(item)
+        }
+        submenu("App", [("Quit", "terminate:", "q")])
+        submenu("Edit", [
+            ("Undo", "undo:", "z"), ("Redo", "redo:", "Z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+            ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a"),
+        ])
+        let find = NSMenuItem(title: "Find", action: #selector(NSTextView.performFindPanelAction(_:)), keyEquivalent: "f")
+        find.tag = NSTextFinder.Action.showFindInterface.rawValue
+        main.items.last?.submenu?.addItem(find)
+        submenu("Window", [("Close", "performClose:", "w")])
+        return main
+    }
+}
