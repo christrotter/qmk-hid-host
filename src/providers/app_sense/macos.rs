@@ -75,6 +75,34 @@ impl AppSenseProvider {
         }
     }
 
+    // Sends the packet for app_name (unknown apps send "Other") and records whether Chrome is focused,
+    // which turns the tab poller on or off.
+    fn send_app(&self, app_name: &str) {
+        let command = Self::create_app_command(app_name).unwrap_or_else(|| Self::create_app_command("Other").unwrap());
+        let _ = self.host_to_device_sender.send(command);
+        if let Ok(mut focused) = self.chrome_focused.lock() {
+            *focused = app_name == "Google Chrome";
+        }
+    }
+
+    fn frontmost_app_name() -> Option<String> {
+        unsafe {
+            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if workspace.is_null() {
+                return None;
+            }
+            let app: *mut AnyObject = msg_send![workspace, frontmostApplication];
+            if app.is_null() {
+                return None;
+            }
+            let name: *mut AnyObject = msg_send![app, localizedName];
+            if name.is_null() {
+                return None;
+            }
+            Some((*(name as *const NSString)).to_string())
+        }
+    }
+
     // ========================================================================
     // CHROME TAB DETECTION - Create command for Chrome tab changes
     // Creates a command that includes a hash of the tab URL to identify
@@ -207,136 +235,8 @@ impl Provider for AppSenseProvider {
                                     let app_name = name_str.to_string();
                                     tracing::debug!("Application changed to: {:?}", app_name);
 
-                                    // Handle different applications with match
-                                    match app_name.as_str() {
-                                        "Code" => {
-                                            // tracing::info!("VS Code detected.");
-                                            // Send command using the stored sender
-                                            if let Some(command) = AppSenseProvider::create_app_command("Code") {
-                                                let _ = unsafe {
-                                                    if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                        let provider = &*ptr;
-                                                        provider.host_to_device_sender.send(command)
-                                                    } else {
-                                                        Err(broadcast::error::SendError(vec![]))
-                                                    }
-                                                };
-                                            }
-                                            // ====================================================
-                                            // CHROME TAB DETECTION - Clear chrome_focused flag
-                                            // ====================================================
-                                            unsafe {
-                                                if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                    let provider = &*ptr;
-                                                    if let Ok(mut focused) = provider.chrome_focused.lock() {
-                                                        *focused = false;
-                                                    }
-                                                }
-                                            }
-                                            // ====================================================
-                                        }
-                                        "Fusion" => {
-                                            // tracing::info!("Fusion detected.");
-                                            // Send command using the stored sender
-                                            if let Some(command) = AppSenseProvider::create_app_command("Fusion") {
-                                                let _ = unsafe {
-                                                    if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                        let provider = &*ptr;
-                                                        provider.host_to_device_sender.send(command)
-                                                    } else {
-                                                        Err(broadcast::error::SendError(vec![]))
-                                                    }
-                                                };
-                                            }
-                                            // ====================================================
-                                            // CHROME TAB DETECTION - Clear chrome_focused flag
-                                            // ====================================================
-                                            unsafe {
-                                                if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                    let provider = &*ptr;
-                                                    if let Ok(mut focused) = provider.chrome_focused.lock() {
-                                                        *focused = false;
-                                                    }
-                                                }
-                                            }
-                                            // ====================================================
-                                        }
-                                        "Google Chrome" => {
-                                            // tracing::info!("Chrome detected.");
-                                            if let Some(command) = AppSenseProvider::create_app_command("Google Chrome") {
-                                                let _ = unsafe {
-                                                    if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                        let provider = &*ptr;
-                                                        provider.host_to_device_sender.send(command)
-                                                    } else {
-                                                        Err(broadcast::error::SendError(vec![]))
-                                                    }
-                                                };
-                                            }
-                                            // ====================================================
-                                            // CHROME TAB DETECTION - Set chrome_focused flag
-                                            // ====================================================
-                                            unsafe {
-                                                if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                    let provider = &*ptr;
-                                                    if let Ok(mut focused) = provider.chrome_focused.lock() {
-                                                        *focused = true;
-                                                    }
-                                                }
-                                            }
-                                            // ====================================================
-                                        }
-                                        "KiCad" => {
-                                            // tracing::info!("KiCad detected.");
-                                            if let Some(command) = AppSenseProvider::create_app_command("KiCad") {
-                                                let _ = unsafe {
-                                                    if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                        let provider = &*ptr;
-                                                        provider.host_to_device_sender.send(command)
-                                                    } else {
-                                                        Err(broadcast::error::SendError(vec![]))
-                                                    }
-                                                };
-                                            }
-                                            // ====================================================
-                                            // CHROME TAB DETECTION - Clear chrome_focused flag
-                                            // ====================================================
-                                            unsafe {
-                                                if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                    let provider = &*ptr;
-                                                    if let Ok(mut focused) = provider.chrome_focused.lock() {
-                                                        *focused = false;
-                                                    }
-                                                }
-                                            }
-                                            // ====================================================
-                                        }
-                                        // Similar patterns for other apps
-                                        _ => {
-                                            // tracing::info!("Other app: {}", app_name);
-                                            if let Some(command) = AppSenseProvider::create_app_command("Other") {
-                                                let _ = unsafe {
-                                                    if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                        let provider = &*ptr;
-                                                        provider.host_to_device_sender.send(command)
-                                                    } else {
-                                                        Err(broadcast::error::SendError(vec![]))
-                                                    }
-                                                };
-                                            }
-                                            // ====================================================
-                                            // CHROME TAB DETECTION - Clear chrome_focused flag
-                                            // ====================================================
-                                            unsafe {
-                                                if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                                    let provider = &*ptr;
-                                                    if let Ok(mut focused) = provider.chrome_focused.lock() {
-                                                        *focused = false;
-                                                    }
-                                                }
-                                            }
-                                            // ====================================================
-                                        }
+                                    if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
+                                        (&*ptr).send_app(&app_name);
                                     }
                                 }
                             }
@@ -453,6 +353,15 @@ impl Provider for AppSenseProvider {
                 }
             }
         }));
+
+        // The notification only fires on a switch, so send the app that's already focused (issue 16).
+        match Self::frontmost_app_name() {
+            Some(app_name) => {
+                tracing::debug!("Initial focused application: {:?}", app_name);
+                self.send_app(&app_name);
+            }
+            None => tracing::warn!("Couldn't read the focused application at start"),
+        }
     }
 
     fn stop(&self) {

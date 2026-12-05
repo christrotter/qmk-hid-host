@@ -155,19 +155,44 @@ impl Keyboard {
 fn make_wled_api_call(name: &String, data: &[u8; 32]) {
     tracing::debug!("{:?}: API call type 1 with data {:?}", name, data);
     // only the keyboard should be sending this data
+    // the automouse layer only lights the mouse segment; loading its preset would also repaint the layer segment.
+    // every wled-pipeline preset keeps the mouse colour on this segment while it's off, so "on" is enough
+    if data[3] == QMK_MOUSE_LAYER {
+        tracing::debug!("{}: mouse layer, mouse segment on", name);
+        post_wled_state(name, &json!({ "tt": 0, "seg": [{ "id": WLED_MOUSE_SEGMENT, "on": true }] }));
+        return;
+    }
     let layer = data[3] + 1; // this is the important part; also have to increment by 1 b/c wled layers do not start at 0
     tracing::debug!("Changing to layer: {}", layer);
+    post_wled_state(name, &json!({ "ps": layer }));
+}
+
+// firmware's _MOUSE / AUTO_MOUSE_DEFAULT_LAYER; send_wled_layer reports this whenever the automouse is active
+const QMK_MOUSE_LAYER: u8 = 1;
+
+// wled segment id of the qmk-mouse segment (wled-pipeline's create_mouse_segment)
+const WLED_MOUSE_SEGMENT: u8 = 2;
+
+// the keyboard's mouse fin: data[3] 1 = active, snap the mouse segment on; 0 = fade it out over data[4..6] ms.
+// "tt" is wled's transition for this call only, in 100ms steps
+fn make_wled_mouse_call(name: &String, data: &[u8; 32]) {
+    let active = data[3] == 1;
+    let fade_ms = u16::from_be_bytes([data[4], data[5]]);
+    let tt = if active { 0 } else { (fade_ms + 50) / 100 };
+    tracing::debug!("{}: mouse segment {} (tt {})", name, if active { "on" } else { "fading" }, tt);
+    post_wled_state(
+        name,
+        &json!({ "tt": tt, "seg": [{ "id": WLED_MOUSE_SEGMENT, "on": active }] }),
+    );
+}
+
+fn post_wled_state(name: &String, payload: &serde_json::Value) {
     // Create a blocking HTTP client
     let client = Client::new();
 
-    // Format the data for the API call
-    let payload = json!({
-        "ps": layer,
-    });
-
     // Make the API call
     let api_endpoint = &get_config().api_endpoint;
-    match client.post(api_endpoint).timeout(Duration::from_secs(5)).json(&payload).send() {
+    match client.post(api_endpoint).timeout(Duration::from_secs(5)).json(payload).send() {
         Ok(response) => {
             if response.status().is_success() {
                 tracing::debug!("{}: API call succeeded: {:?}", name, response.text().unwrap_or_default());
@@ -246,6 +271,8 @@ fn start_read(
                         if data[2] == 5 {
                             // tracing::debug!("{:?}: CE found {:?}", name, data);
                             make_wled_api_call(&name, &data);
+                        } else if data[2] == 7 {
+                            make_wled_mouse_call(&name, &data);
                         }
                     }
                     let _ = device_to_host_sender.send(data.to_vec());

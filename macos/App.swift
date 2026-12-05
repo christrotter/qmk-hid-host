@@ -77,6 +77,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         add(menu, statusText, nil)
+        if case .running = supervisor.state {
+            let devices = supervisor.connectedDevices
+            for name in devices.isEmpty ? ["No devices connected"] : devices {
+                add(menu, name, nil)
+                menu.items.last?.indentationLevel = 1
+            }
+        }
         menu.addItem(.separator())
         add(menu, "Show Logs…", #selector(showLogs))
         add(menu, "Edit Configuration…", #selector(showConfig))

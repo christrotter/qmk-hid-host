@@ -53,6 +53,11 @@ private func path(_ keys: [CodingKey]) -> String {
 
 // MARK: - Log
 
+/// The host's log lines carry ANSI color codes.
+func stripColors(_ line: String) -> String {
+    line.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+}
+
 /// Keeps recent lines for the log window and appends them to a file. Main thread only.
 final class LogStore {
     static let maxLines = 5000
@@ -68,7 +73,7 @@ final class LogStore {
     }
 
     func append(_ raw: String) {
-        let line = raw.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+        let line = stripColors(raw)
         lines.append(line)
         if lines.count > Self.maxLines { lines.removeFirst(lines.count - Self.maxLines) }
         if let size = try? handle?.offset(), size > Self.maxFileSize { rotate() }
@@ -102,6 +107,8 @@ final class Supervisor {
     }
 
     private(set) var state: State = .stopped { didSet { onChange?() } }
+    /// Names from the host's "<name>: connected" log lines, in connect order. A list, as names can repeat.
+    private(set) var connectedDevices: [String] = []
     var onChange: (() -> Void)?
     private let host: String, config: String, log: LogStore
     private var process: Process?
@@ -133,7 +140,7 @@ final class Supervisor {
         child.standardOutput = pipe
         child.standardError = pipe
         var pending = Data()
-        pipe.fileHandleForReading.readabilityHandler = { [log] handle in
+        pipe.fileHandleForReading.readabilityHandler = { [log, weak self, weak child] handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
@@ -144,12 +151,17 @@ final class Supervisor {
             while let end = pending.firstIndex(of: 10) {
                 let line = String(decoding: pending[pending.startIndex..<end], as: UTF8.self)
                 pending = Data(pending[(end + 1)...])
-                DispatchQueue.main.async { log.append(line) }
+                DispatchQueue.main.async { [weak self] in
+                    log.append(line)
+                    // Skip lines from a previous host that arrive after a restart.
+                    if let self, let child, self.process === child { self.trackDevice(line) }
+                }
             }
         }
         child.terminationHandler = { [weak self] child in
             DispatchQueue.main.async { self?.exited(child) }
         }
+        connectedDevices = []
         do {
             try child.run()
             process = child
@@ -197,6 +209,7 @@ final class Supervisor {
     private func exited(_ child: Process) {
         guard process === child else { return }
         process = nil
+        connectedDevices = []
         let reason = child.terminationReason == .uncaughtSignal ? "signal" : "status"
         log.append("[tray] host exited, \(reason) \(child.terminationStatus)")
         if state == .stopping {
@@ -208,6 +221,19 @@ final class Supervisor {
         } else {
             if Date().timeIntervalSince(startedAt) > 60 { backoff = 1 }
             retryLater()
+        }
+    }
+
+    /// Matches src/keyboard.rs: `tracing::info!("{}: connected", name)` and `warn!("{}: disconnected", name)`.
+    private func trackDevice(_ line: String) {
+        let line = stripColors(line)
+        guard let range = line.range(of: "qmk_hid_host::keyboard: ") else { return }
+        let message = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+        if message.hasSuffix(": connected") {
+            connectedDevices.append(String(message.dropLast(": connected".count)))
+        } else if message.hasSuffix(": disconnected") {
+            let name = String(message.dropLast(": disconnected".count))
+            if let index = connectedDevices.firstIndex(of: name) { connectedDevices.remove(at: index) }
         }
     }
 
