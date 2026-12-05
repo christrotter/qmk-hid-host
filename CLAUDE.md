@@ -31,6 +31,10 @@ Packet layout: `[2-byte source id][type][type id][data]`.
 - AppSense: `BA CE 01 <app>`, zero-padded to 32 bytes. Apps: 0 Other, 1 Code, 2 Google Chrome, 3 Fusion, 4 KiCad.
 - Chrome tabs reuse those app packets: the domain is looked up in `chromeTabMappings` (e.g. `cad.onshape.com` -> `Fusion`).
 - To add an app, update both `create_app_command` and the match in `handle_notification` in `src/providers/app_sense/macos.rs`, plus the firmware.
+- WLED, keyboard to host, handled in `start_read`; each half of the qmk strip has one owner, so neither undoes the other:
+  - `_WLED` (`0x05`): `data[3]` is the highest layer, never the mouse layer. The host loads WLED preset `data[3] + 1`.
+  - `_WLED_MOUSE` (`0x07`): `data[3]` 1 turns the mouse segment (`WLED_MOUSE_SEGMENT`) on; 0 turns it off over `data[4..6]` ms (big-endian).
+  - This depends on wled-pipeline's layer presets leaving the mouse segment's `on` and `bri` unset (`MOUSE_STATE_KEYS` there), so loading one doesn't touch it.
 
 ## Issues
 

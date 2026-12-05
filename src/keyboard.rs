@@ -154,27 +154,18 @@ impl Keyboard {
 
 fn make_wled_api_call(name: &String, data: &[u8; 32]) {
     tracing::debug!("{:?}: API call type 1 with data {:?}", name, data);
-    // only the keyboard should be sending this data
-    // the automouse layer only lights the mouse segment; loading its preset would also repaint the layer segment.
-    // every wled-pipeline preset keeps the mouse colour on this segment while it's off, so "on" is enough
-    if data[3] == QMK_MOUSE_LAYER {
-        tracing::debug!("{}: mouse layer, mouse segment on", name);
-        post_wled_state(name, &json!({ "tt": 0, "seg": [{ "id": WLED_MOUSE_SEGMENT, "on": true }] }));
-        return;
-    }
+    // only the keyboard should be sending this data. the firmware never reports the mouse layer here; the mouse
+    // segment is make_wled_mouse_call's, and the wled-pipeline layer presets leave it alone
     let layer = data[3] + 1; // this is the important part; also have to increment by 1 b/c wled layers do not start at 0
     tracing::debug!("Changing to layer: {}", layer);
     post_wled_state(name, &json!({ "ps": layer }));
 }
 
-// firmware's _MOUSE / AUTO_MOUSE_DEFAULT_LAYER; send_wled_layer reports this whenever the automouse is active
-const QMK_MOUSE_LAYER: u8 = 1;
-
 // wled segment id of the qmk-mouse segment (wled-pipeline's create_mouse_segment)
 const WLED_MOUSE_SEGMENT: u8 = 2;
 
-// the keyboard's mouse fin: data[3] 1 = active, snap the mouse segment on; 0 = fade it out over data[4..6] ms.
-// "tt" is wled's transition for this call only, in 100ms steps
+// the keyboard's mouse fin: data[3] 1 = active, snap the mouse segment on; 0 = turn it off, fading over data[4..6] ms
+// (0 ms when the mouse layer drops early). "tt" is wled's transition for this call only, in 100ms steps
 fn make_wled_mouse_call(name: &String, data: &[u8; 32]) {
     let active = data[3] == 1;
     let fade_ms = u16::from_be_bytes([data[4], data[5]]);
