@@ -156,7 +156,7 @@ impl Keyboard {
 const WLED_LAYER_SEGMENT: u8 = 1;
 
 // the keyboard's layer: data[3] is the highest layer (never the mouse layer), data[4..7] its colour as rgb. the colour
-// is the firmware's (LAYER_n_COLOUR), so it's set straight on the layer segment, instantly. only that segment is
+// is the firmware's (LAYER_<name>_COLOUR), so it's set straight on the layer segment, instantly. only that segment is
 // touched, so the mouse segment (make_wled_mouse_call's) keeps its state
 fn make_wled_api_call(name: &String, data: &[u8; 32]) {
     let rgb = [data[4], data[5], data[6]];

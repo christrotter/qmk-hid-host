@@ -32,7 +32,7 @@ Packet layout: `[2-byte source id][type][type id][data]`.
 - Chrome tabs reuse those app packets: the domain is looked up in `chromeTabMappings` (e.g. `cad.onshape.com` -> `Fusion`).
 - To add an app, update both `create_app_command` and the match in `handle_notification` in `src/providers/app_sense/macos.rs`, plus the firmware.
 - WLED, keyboard to host, handled in `start_read`; each half of the qmk strip has one owner, so neither undoes the other:
-  - `_WLED` (`0x05`): `data[3]` is the highest layer, never the mouse layer; `data[4..7]` is its colour as RGB. The host sets the layer segment (`WLED_LAYER_SEGMENT`) to that colour with no transition. Layer colours are defined only in the firmware (`LAYER_n_COLOUR`, shared with the layer fin), not here or in wled-pipeline.
+  - `_WLED` (`0x05`): `data[3]` is the highest layer, never the mouse layer; `data[4..7]` is its colour as RGB. The host sets the layer segment (`WLED_LAYER_SEGMENT`) to that colour with no transition. Layer colours are defined only in the firmware (`LAYER_<name>_COLOUR` in the keymap's `keymap.h`, shared with the layer fin), not here or in wled-pipeline.
   - `_WLED_MOUSE` (`0x07`): `data[3]` 1 turns the mouse segment (`WLED_MOUSE_SEGMENT`) on; 0 turns it off over `data[4..6]` ms (big-endian).
   - Each call names only its own segment. wled-pipeline's presets still leave the mouse segment's `on` and `bri` unset (`MOUSE_STATE_KEYS` there), so loading one from the WLED UI doesn't touch it.
 
