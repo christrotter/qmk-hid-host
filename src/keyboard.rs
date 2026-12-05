@@ -152,13 +152,16 @@ impl Keyboard {
     }
 }
 
+// wled segment id of the qmk-layer segment (wled-pipeline's create_qmk_segment)
+const WLED_LAYER_SEGMENT: u8 = 1;
+
+// the keyboard's layer: data[3] is the highest layer (never the mouse layer), data[4..7] its colour as rgb. the colour
+// is the firmware's (LAYER_n_COLOUR), so it's set straight on the layer segment, instantly. only that segment is
+// touched, so the mouse segment (make_wled_mouse_call's) keeps its state
 fn make_wled_api_call(name: &String, data: &[u8; 32]) {
-    tracing::debug!("{:?}: API call type 1 with data {:?}", name, data);
-    // only the keyboard should be sending this data. the firmware never reports the mouse layer here; the mouse
-    // segment is make_wled_mouse_call's, and the wled-pipeline layer presets leave it alone
-    let layer = data[3] + 1; // this is the important part; also have to increment by 1 b/c wled layers do not start at 0
-    tracing::debug!("Changing to layer: {}", layer);
-    post_wled_state(name, &json!({ "ps": layer }));
+    let rgb = [data[4], data[5], data[6]];
+    tracing::debug!("{}: layer {} colour {:?}", name, data[3], rgb);
+    post_wled_state(name, &json!({ "tt": 0, "seg": [{ "id": WLED_LAYER_SEGMENT, "col": [rgb] }] }));
 }
 
 // wled segment id of the qmk-mouse segment (wled-pipeline's create_mouse_segment)

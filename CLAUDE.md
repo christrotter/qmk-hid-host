@@ -1,6 +1,6 @@
 # qmk-hid-host
 
-Rust host app that exchanges 32-byte Raw HID packets with QMK keyboards. This fork is macOS-focused: it switches keyboard layers based on the focused app (AppSense), relays packets between devices, and sets WLED presets. Working branch: `arc-hid-host`. User docs are in README.md.
+Rust host app that exchanges 32-byte Raw HID packets with QMK keyboards. This fork is macOS-focused: it switches keyboard layers based on the focused app (AppSense), relays packets between devices, and sets WLED segment colours. Working branch: `arc-hid-host`. User docs are in README.md.
 
 ## Commands
 
@@ -32,9 +32,9 @@ Packet layout: `[2-byte source id][type][type id][data]`.
 - Chrome tabs reuse those app packets: the domain is looked up in `chromeTabMappings` (e.g. `cad.onshape.com` -> `Fusion`).
 - To add an app, update both `create_app_command` and the match in `handle_notification` in `src/providers/app_sense/macos.rs`, plus the firmware.
 - WLED, keyboard to host, handled in `start_read`; each half of the qmk strip has one owner, so neither undoes the other:
-  - `_WLED` (`0x05`): `data[3]` is the highest layer, never the mouse layer. The host loads WLED preset `data[3] + 1`.
+  - `_WLED` (`0x05`): `data[3]` is the highest layer, never the mouse layer; `data[4..7]` is its colour as RGB. The host sets the layer segment (`WLED_LAYER_SEGMENT`) to that colour with no transition. Layer colours are defined only in the firmware (`LAYER_n_COLOUR`, shared with the layer fin), not here or in wled-pipeline.
   - `_WLED_MOUSE` (`0x07`): `data[3]` 1 turns the mouse segment (`WLED_MOUSE_SEGMENT`) on; 0 turns it off over `data[4..6]` ms (big-endian).
-  - This depends on wled-pipeline's layer presets leaving the mouse segment's `on` and `bri` unset (`MOUSE_STATE_KEYS` there), so loading one doesn't touch it.
+  - Each call names only its own segment. wled-pipeline's presets still leave the mouse segment's `on` and `bri` unset (`MOUSE_STATE_KEYS` there), so loading one from the WLED UI doesn't touch it.
 
 ## Issues
 
