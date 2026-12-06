@@ -27,6 +27,7 @@ The firmware is `/Users/christrotter/git/qmk_firmware/keyboards/handwired/arcboa
 
 Packet layout: `[2-byte source id][type][type id][data]`.
 
+- Screensaver, keyboard to host (`0x08`, no data): sent once when the keyboard's manual sleep key (`UI_SLEEP`) is pressed, not on its idle timeout. `start_read` runs `open -a ScreenSaverEngine` (the screensaver, not display sleep).
 - Heartbeat: 32 bytes of `0x06`, every 1s. The firmware shows the host as gone after `UI_HEARTBEAT_TIMEOUT`, which must stay longer than the interval (issues 9, 10).
 - AppSense: `BA CE 01 <app>`, zero-padded to 32 bytes. Apps: 0 Other, 1 Code, 2 Google Chrome, 3 Fusion, 4 KiCad.
 - Chrome tabs reuse those app packets: the domain is looked up in `chromeTabMappings` (e.g. `cad.onshape.com` -> `Fusion`).

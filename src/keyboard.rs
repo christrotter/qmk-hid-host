@@ -191,6 +191,20 @@ fn make_wled_mouse_call(name: &String, data: &[u8; 32]) {
     post_wled_state(name, &payload);
 }
 
+// the keyboard's manual sleep key (UI_SLEEP): start the screensaver, not display sleep. waited on in its own thread so
+// the read thread doesn't block and the child doesn't linger as a zombie
+fn start_screensaver(name: &String) {
+    let name = name.clone();
+    std::thread::spawn(move || {
+        tracing::debug!("{}: starting the screensaver", name);
+        match std::process::Command::new("open").args(["-a", "ScreenSaverEngine"]).status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => tracing::error!("{}: screensaver failed to start: {}", name, status),
+            Err(e) => tracing::error!("{}: screensaver failed to start: {}", name, e),
+        }
+    });
+}
+
 fn post_wled_state(name: &String, payload: &serde_json::Value) {
     // Create a blocking HTTP client
     let client = Client::new();
@@ -278,6 +292,8 @@ fn start_read(
                             make_wled_api_call(&name, &data);
                         } else if data[2] == 7 {
                             make_wled_mouse_call(&name, &data);
+                        } else if data[2] == 8 {
+                            start_screensaver(&name);
                         }
                     }
                     let _ = device_to_host_sender.send(data.to_vec());
