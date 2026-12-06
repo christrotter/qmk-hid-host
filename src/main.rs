@@ -82,7 +82,7 @@ fn get_providers(
     device_to_host_sender: &broadcast::Sender<Vec<u8>>,
 ) -> Vec<Box<dyn Provider>> {
     return vec![
-        // TimeProvider::new(host_to_device_sender.clone()),
+        TimeProvider::new(host_to_device_sender.clone()), // the keyboard's clock, see providers/time.rs
         // VolumeProvider::new(host_to_device_sender.clone()),
         // LayoutProvider::new(host_to_device_sender.clone()),
         RelayProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone()),

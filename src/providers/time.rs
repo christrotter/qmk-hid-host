@@ -1,68 +1,76 @@
-use chrono::{DateTime, Local, Timelike};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use chrono::{DateTime, Datelike, Local, Timelike};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-use crate::data_type::DataType;
-
 use super::_base::Provider;
 
-fn get_time() -> (u8, u8) {
-    let now: DateTime<Local> = Local::now();
-    let hour = now.hour() as u8;
-    let minute = now.minute() as u8;
-    return (hour, minute);
-}
+// the keyboard's clock (firmware clock.c, _CLOCK in hid_functionality.h): [C1 0C][09][00][year from 2000, month, day,
+// weekday (1 = monday), hour, minute, second], local time, zero-padded to 32 bytes. the keyboard keeps it in its rtc,
+// so this only has to correct it now and then
+const CLOCK_SOURCE_ID: [u8; 2] = [0xC1, 0x0C];
+const CLOCK_TYPE: u8 = 0x09;
+// the outgoing channel holds one packet (issue 2), and app_sense sends as the providers start, so the first time waits
+const FIRST_SEND_DELAY_MS: u64 = 1500;
+const POLL_MS: u64 = 100;
 
-fn send_data(value: &(u8, u8), host_to_device_sender: &broadcast::Sender<Vec<u8>>) {
-    let data = vec![DataType::Time as u8, value.0, value.1];
-    if let Err(e) = host_to_device_sender.send(data) {
-        tracing::error!("Time Provider failed to send data: {:?}", e);
-    }
+fn make_packet(now: &DateTime<Local>) -> Vec<u8> {
+    let mut data = vec![0u8; 32];
+    data[0..2].copy_from_slice(&CLOCK_SOURCE_ID);
+    data[2] = CLOCK_TYPE;
+    data[4] = (now.year() - 2000).clamp(0, 99) as u8;
+    data[5] = now.month() as u8;
+    data[6] = now.day() as u8;
+    data[7] = now.weekday().number_from_monday() as u8;
+    data[8] = now.hour() as u8;
+    data[9] = now.minute() as u8;
+    data[10] = now.second() as u8;
+    return data;
 }
 
 pub struct TimeProvider {
     host_to_device_sender: broadcast::Sender<Vec<u8>>,
-    is_started: Arc<AtomicBool>,
+    // bumped by every start and stop; a thread runs only while it holds the current one, so a stop then start
+    // (every reconnect) can't leave the old thread running beside the new one, even mid-sleep
+    generation: Arc<AtomicU32>,
 }
 
 impl TimeProvider {
     pub fn new(host_to_device_sender: broadcast::Sender<Vec<u8>>) -> Box<dyn Provider> {
         let provider = TimeProvider {
             host_to_device_sender,
-            is_started: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU32::new(0)),
         };
         return Box::new(provider);
     }
 }
 
 impl Provider for TimeProvider {
+    // sends the time once the providers have settled, then each time the minute turns over, within POLL_MS of it
     fn start(&self) {
         tracing::info!("Time Provider started");
-        self.is_started.store(true, Relaxed);
+        let mine = self.generation.fetch_add(1, Relaxed) + 1;
         let host_to_device_sender = self.host_to_device_sender.clone();
-        let is_started = self.is_started.clone();
+        let generation = self.generation.clone();
         std::thread::spawn(move || {
-            let mut synced_time = (0u8, 0u8);
-            loop {
-                if !is_started.load(Relaxed) {
-                    break;
+            std::thread::sleep(std::time::Duration::from_millis(FIRST_SEND_DELAY_MS));
+            let mut sent_minute: Option<(u32, u32)> = None;
+            while generation.load(Relaxed) == mine {
+                let now = Local::now();
+                let minute = (now.hour(), now.minute());
+                if sent_minute != Some(minute) {
+                    sent_minute = Some(minute);
+                    if let Err(e) = host_to_device_sender.send(make_packet(&now)) {
+                        tracing::error!("Time Provider failed to send data: {:?}", e);
+                    }
                 }
-
-                let time = get_time();
-                if synced_time != time {
-                    synced_time = time;
-                    send_data(&synced_time, &host_to_device_sender);
-                }
-
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
             }
-
             tracing::info!("Time Provider stopped");
         });
     }
 
     fn stop(&self) {
-        self.is_started.store(false, Relaxed);
+        self.generation.fetch_add(1, Relaxed);
     }
 }

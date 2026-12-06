@@ -19,7 +19,7 @@ Non-doc pushes to `arc-hid-host` trigger `pre-release.yml`, which replaces the p
 - `host_to_device` broadcast: providers, relay and heartbeat -> every device's write thread.
 - `device_to_host` broadcast: read threads -> relay, which forwards every packet to all devices, unfiltered.
 
-On macOS only Relay and AppSense are enabled; Time, Volume and Layout are commented out in `get_providers`.
+On macOS only Relay, AppSense and Time are enabled; Volume and Layout are commented out in `get_providers`.
 
 ## Wire protocol (must match the firmware)
 
@@ -30,6 +30,7 @@ The one exception is the firmware's `improvements.md`, the shared list of featur
 Packet layout: `[2-byte source id][type][type id][data]`.
 
 - Screensaver, keyboard to host (`0x08`, no data): sent once when the keyboard's manual sleep key (`UI_SLEEP`) is pressed, not on its idle timeout. `start_read` runs `open -a ScreenSaverEngine` (the screensaver, not display sleep).
+- Clock, host to keyboard: `C1 0C 09 00 <year from 2000> <month> <day> <weekday, 1 = monday> <hour> <minute> <second>`, local time, zero-padded to 32 bytes. `providers/time.rs` sends it 1.5s after the providers start, then every minute. The firmware (`clock.c`) keeps it in each half's RTC and shows it on the slave. This replaces upstream's `AA <hour> <minute>` packet, which this firmware ignores.
 - Heartbeat: 32 bytes of `0x06`, every 1s. The firmware shows the host as gone after `UI_HEARTBEAT_TIMEOUT`, which must stay longer than the interval (issues 9, 10).
 - AppSense: `BA CE 01 <app>`, zero-padded to 32 bytes. Apps: 0 Other, 1 Code, 2 Google Chrome, 3 Fusion, 4 KiCad.
 - Chrome tabs reuse those app packets: the domain is looked up in `chromeTabMappings` (e.g. `cad.onshape.com` -> `Fusion`).
