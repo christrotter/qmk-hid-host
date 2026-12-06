@@ -25,6 +25,8 @@ On macOS only Relay and AppSense are enabled; Time, Volume and Layout are commen
 
 The firmware is `/Users/christrotter/git/qmk_firmware/keyboards/handwired/arcboard_mk22`; the receiving side is `keymaps/christrotter/hid_functionality.c` and `.h`. It has its own CLAUDE.md and issue files. Read it to check the protocol, but don't edit it from here unless asked.
 
+The one exception is the firmware's `improvements.md`, the shared list of features, things tried and removed, and ideas for the keyboard, this host and wled-pipeline. Update it whenever a host feature is added, changed or removed, and add any idea the user mentions (or one you suggest that they don't reject) to its Ideas section right away, so it isn't lost. Its header explains the format.
+
 Packet layout: `[2-byte source id][type][type id][data]`.
 
 - Screensaver, keyboard to host (`0x08`, no data): sent once when the keyboard's manual sleep key (`UI_SLEEP`) is pressed, not on its idle timeout. `start_read` runs `open -a ScreenSaverEngine` (the screensaver, not display sleep).
