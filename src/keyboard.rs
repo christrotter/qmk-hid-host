@@ -167,17 +167,28 @@ fn make_wled_api_call(name: &String, data: &[u8; 32]) {
 // wled segment id of the qmk-mouse segment (wled-pipeline's create_mouse_segment)
 const WLED_MOUSE_SEGMENT: u8 = 2;
 
-// the keyboard's mouse fin: data[3] 1 = active, snap the mouse segment on; 0 = turn it off, fading over data[4..6] ms
-// (0 ms when the mouse layer drops early). "tt" is wled's transition for this call only, in 100ms steps
+// wled effect ids for the mouse segment: solid while active, fade (a pulse) while the automouse is toggled on. fade is a
+// triangle wave, so it spends as long near the top as the bottom (breathe lingered at the bottom). it fades to the
+// segment's second colour, which wled-pipeline sets to 30% of the mouse colour (MOUSE_PULSE_FLOOR)
+const WLED_FX_SOLID: u8 = 0;
+const WLED_FX_FADE: u8 = 12;
+// fade speed, 0-255; higher pulses faster
+const WLED_MOUSE_PULSE_SPEED: u8 = 128;
+
+// the keyboard's mouse fin: data[3] 1 = active, snap the mouse segment on, solid; 2 = toggled on, snap it on, pulsing;
+// 0 = turn it off, fading over data[4..6] ms (0 ms when the mouse layer drops early). "tt" is wled's transition for this
+// call only, in 100ms steps. the off call leaves the effect alone, so a fade looks like what was showing
 fn make_wled_mouse_call(name: &String, data: &[u8; 32]) {
-    let active = data[3] == 1;
-    let fade_ms = u16::from_be_bytes([data[4], data[5]]);
-    let tt = if active { 0 } else { (fade_ms + 50) / 100 };
-    tracing::debug!("{}: mouse segment {} (tt {})", name, if active { "on" } else { "fading" }, tt);
-    post_wled_state(
-        name,
-        &json!({ "tt": tt, "seg": [{ "id": WLED_MOUSE_SEGMENT, "on": active }] }),
-    );
+    let payload = match data[3] {
+        1 => json!({ "tt": 0, "seg": [{ "id": WLED_MOUSE_SEGMENT, "on": true, "fx": WLED_FX_SOLID }] }),
+        2 => json!({ "tt": 0, "seg": [{ "id": WLED_MOUSE_SEGMENT, "on": true, "fx": WLED_FX_FADE, "sx": WLED_MOUSE_PULSE_SPEED }] }),
+        _ => {
+            let fade_ms = u16::from_be_bytes([data[4], data[5]]);
+            json!({ "tt": (fade_ms + 50) / 100, "seg": [{ "id": WLED_MOUSE_SEGMENT, "on": false }] })
+        }
+    };
+    tracing::debug!("{}: mouse segment state {}: {}", name, data[3], payload);
+    post_wled_state(name, &payload);
 }
 
 fn post_wled_state(name: &String, payload: &serde_json::Value) {
