@@ -81,6 +81,10 @@ struct ProfileSpec {
     // reserved for later iterations; accepted and ignored
     #[allow(dead_code)]
     actions: Option<serde_json::Value>,
+    // the app's keyboard shortcuts page, kept for the editor; the host doesn't use it
+    #[allow(dead_code)]
+    #[serde(rename = "shortcutsUrl")]
+    shortcuts_url: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

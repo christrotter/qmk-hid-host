@@ -125,19 +125,28 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
     let status = spacerLabel()
     private let url: URL
     private let restart: () -> Void
+    private let problem: (String) -> String?
+    private let savedMessage: String
     private var loaded = ""
     private var readable = false
-    private let save = NSButton(title: "Save & Restart Host", target: nil, action: nil)
+    private let save: NSButton
     private let revert = NSButton(title: "Revert", target: nil, action: nil)
 
     var isDirty: Bool { readable && text.string != loaded }
 
-    init(path: String, restart: @escaping () -> Void) {
+    /// Edits a JSON file: the host's config by default, which restarts the host on save. `problem` checks the text
+    /// before it's saved; `restart` runs after a save.
+    init(path: String, title: String = "QMK HID Host Configuration", saveTitle: String = "Save & Restart Host",
+         autosave: String = "config", savedMessage: String = "Saved. Restarting host.",
+         problem: @escaping (String) -> String? = configProblem, restart: @escaping () -> Void) {
         url = URL(fileURLWithPath: path)
         self.restart = restart
+        self.problem = problem
+        self.savedMessage = savedMessage
+        save = NSButton(title: saveTitle, target: nil, action: nil)
         let scroll: NSScrollView
         (scroll, text) = makeTextView(editable: true)
-        window = makeWindow(title: "QMK HID Host Configuration", autosave: "config", content: scroll, bar: [status, revert, save])
+        window = makeWindow(title: title, autosave: autosave, content: scroll, bar: [status, revert, save])
         super.init()
         text.delegate = self
         window.delegate = self
@@ -190,7 +199,7 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
 
     @objc func saveDocument() {
         guard isDirty else { return }
-        if let problem = configProblem(text.string) {
+        if let problem = problem(text.string) {
             status.stringValue = problem
             return
         }
@@ -203,7 +212,7 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
             try Data(contents.utf8).write(to: url)
             loaded = contents
             update()
-            status.stringValue = "Saved. Restarting host."
+            status.stringValue = savedMessage
             restart()
         } catch {
             status.stringValue = "Not saved: \(error.localizedDescription)"
@@ -215,7 +224,7 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
         revert.isEnabled = isDirty
         window.isDocumentEdited = isDirty
         guard readable else { return }
-        let problem = configProblem(text.string)
+        let problem = self.problem(text.string)
         status.stringValue = problem ?? (isDirty ? "Unsaved changes" : "")
         status.textColor = problem == nil ? .secondaryLabelColor : .systemRed
     }

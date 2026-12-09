@@ -1,0 +1,333 @@
+import AppKit
+
+// App profiles as the editor sees them: profiles.json next to the host's config, the keyboard's slots, colours, and
+// turning macOS shortcuts into QMK keycode names. The host (src/profiles) is what reads the file; its format is in the
+// firmware's app-profiles.md ("Formats (phase 0)").
+
+struct Slot {
+    let name: String      // as in profiles.json
+    let title: String     // shown in the editor
+    let base: String      // what the control does without a profile
+    let encoder: Bool     // encoders take ccw and cw; keys take keycode and led
+}
+
+/// The controls the first iteration's editor offers (app-profiles.md, "First iteration").
+let editorSlots: [Slot] = [
+    Slot(name: "L_DPAD_UP", title: "Left dpad up", base: "Superwhisper", encoder: false),
+    Slot(name: "L_DPAD_RIGHT", title: "Left dpad right", base: "Esc", encoder: false),
+    Slot(name: "L_DPAD_DOWN", title: "Left dpad down", base: "oneshot shift", encoder: false),
+    Slot(name: "L_DPAD_LEFT", title: "Left dpad left", base: "Spotlight", encoder: false),
+    Slot(name: "L_DPAD_PRESS", title: "Left dpad press", base: "nothing", encoder: false),
+    Slot(name: "L_TOP_LOWER", title: "Left top encoder, lower", base: "app switcher", encoder: true),
+    Slot(name: "L_TOP_UPPER", title: "Left top encoder, upper", base: "previous / next track", encoder: true),
+    Slot(name: "L_RING", title: "Left ring", base: "volume", encoder: true),
+    Slot(name: "R_TOP_LOWER", title: "Right top encoder, lower", base: "Chrome tabs", encoder: true),
+    Slot(name: "R_TOP_UPPER", title: "Right top encoder, upper", base: "page down / up", encoder: true),
+    Slot(name: "R_RING", title: "Right ring", base: "app switcher", encoder: true),
+]
+
+/// QMK's colour names (quantum/color.h), as the host knows them.
+let colourNames = [
+    "RED", "CORAL", "ORANGE", "GOLDENROD", "GOLD", "YELLOW", "CHARTREUSE", "GREEN", "SPRINGGREEN", "TURQUOISE",
+    "TEAL", "CYAN", "AZURE", "BLUE", "PURPLE", "MAGENTA", "PINK", "WHITE",
+]
+
+/// What was picked to customize: an app, and the active tab's site when it's a browser.
+struct Target {
+    let name: String
+    let bundleId: String?
+    let pid: pid_t
+    var domain: String?
+}
+
+// MARK: - Keycodes
+
+/// A shortcut as a QMK keycode expression, e.g. LGUI(LSFT(KC_P)), plus how macOS would show it.
+struct Keystroke: Equatable, Codable {
+    let keycode: String
+    let display: String
+}
+
+struct Modifiers: OptionSet {
+    let rawValue: Int
+    static let control = Modifiers(rawValue: 1)
+    static let option = Modifiers(rawValue: 2)
+    static let shift = Modifiers(rawValue: 4)
+    static let command = Modifiers(rawValue: 8)
+
+    init(rawValue: Int) { self.rawValue = rawValue }
+
+    init(_ flags: NSEvent.ModifierFlags) {
+        var m: Modifiers = []
+        if flags.contains(.control) { m.insert(.control) }
+        if flags.contains(.option) { m.insert(.option) }
+        if flags.contains(.shift) { m.insert(.shift) }
+        if flags.contains(.command) { m.insert(.command) }
+        self = m
+    }
+
+    var symbols: String {
+        (contains(.control) ? "⌃" : "") + (contains(.option) ? "⌥" : "") + (contains(.shift) ? "⇧" : "")
+            + (contains(.command) ? "⌘" : "")
+    }
+
+    /// Wraps a basic keycode in QMK's modifier functions.
+    func wrap(_ keycode: String) -> String {
+        var expr = keycode
+        if contains(.shift) { expr = "LSFT(\(expr))" }
+        if contains(.option) { expr = "LALT(\(expr))" }
+        if contains(.control) { expr = "LCTL(\(expr))" }
+        if contains(.command) { expr = "LGUI(\(expr))" }
+        return expr
+    }
+}
+
+/// QMK sends key positions, and this keyboard is used with a US layout, so a character maps to the US key for it.
+private let characterKeys: [Character: String] = {
+    var map: [Character: String] = [:]
+    for c in "abcdefghijklmnopqrstuvwxyz" { map[c] = "KC_\(c.uppercased())" }
+    for (i, c) in "1234567890".enumerated() { map[c] = "KC_\(i == 9 ? 0 : i + 1)" }
+    let symbols: [(Character, String)] = [
+        ("-", "KC_MINUS"), ("=", "KC_EQUAL"), ("[", "KC_LBRC"), ("]", "KC_RBRC"), ("\\", "KC_BSLS"), (";", "KC_SCLN"),
+        ("'", "KC_QUOT"), (",", "KC_COMM"), (".", "KC_DOT"), ("/", "KC_SLSH"), ("`", "KC_GRV"), (" ", "KC_SPACE"),
+        // shifted symbols: menus show these for shortcuts like ⌘+ or ⌘?
+        ("+", "KC_PLUS"), ("_", "KC_UNDS"), ("{", "KC_LCBR"), ("}", "KC_RCBR"), ("|", "KC_PIPE"), (":", "KC_COLN"),
+        ("\"", "KC_DQUO"), ("<", "KC_LABK"), (">", "KC_RABK"), ("?", "KC_QUES"), ("~", "KC_TILD"), ("!", "KC_EXLM"),
+        ("@", "KC_AT"), ("#", "KC_HASH"), ("$", "KC_DLR"), ("%", "KC_PERC"), ("^", "KC_CIRC"), ("&", "KC_AMPR"),
+        ("*", "KC_ASTR"), ("(", "KC_LPRN"), (")", "KC_RPRN"),
+    ]
+    for (c, k) in symbols { map[c] = k }
+    return map
+}()
+
+/// macOS virtual key codes (Carbon's kVK_*) for keys that aren't characters, with how menus show them.
+private let virtualKeys: [Int: (String, String)] = [
+    0x24: ("KC_ENTER", "↩"), 0x30: ("KC_TAB", "⇥"), 0x31: ("KC_SPACE", "Space"), 0x33: ("KC_BSPC", "⌫"),
+    0x35: ("KC_ESC", "⎋"), 0x75: ("KC_DEL", "⌦"), 0x73: ("KC_HOME", "↖"), 0x77: ("KC_END", "↘"),
+    0x74: ("KC_PGUP", "⇞"), 0x79: ("KC_PGDN", "⇟"), 0x7B: ("KC_LEFT", "←"), 0x7C: ("KC_RIGHT", "→"),
+    0x7D: ("KC_DOWN", "↓"), 0x7E: ("KC_UP", "↑"),
+    0x7A: ("KC_F1", "F1"), 0x78: ("KC_F2", "F2"), 0x63: ("KC_F3", "F3"), 0x76: ("KC_F4", "F4"), 0x60: ("KC_F5", "F5"),
+    0x61: ("KC_F6", "F6"), 0x62: ("KC_F7", "F7"), 0x64: ("KC_F8", "F8"), 0x65: ("KC_F9", "F9"), 0x6D: ("KC_F10", "F10"),
+    0x67: ("KC_F11", "F11"), 0x6F: ("KC_F12", "F12"),
+]
+
+/// US ANSI virtual key codes for the character keys, for recording a shortcut from the keyboard.
+private let characterVirtualKeys: [Int: Character] = [
+    0x00: "a", 0x01: "s", 0x02: "d", 0x03: "f", 0x04: "h", 0x05: "g", 0x06: "z", 0x07: "x", 0x08: "c", 0x09: "v",
+    0x0B: "b", 0x0C: "q", 0x0D: "w", 0x0E: "e", 0x0F: "r", 0x10: "y", 0x11: "t", 0x12: "1", 0x13: "2", 0x14: "3",
+    0x15: "4", 0x16: "6", 0x17: "5", 0x18: "=", 0x19: "9", 0x1A: "7", 0x1B: "-", 0x1C: "8", 0x1D: "0", 0x1E: "]",
+    0x1F: "o", 0x20: "u", 0x21: "[", 0x22: "i", 0x23: "p", 0x25: "l", 0x26: "j", 0x27: "'", 0x28: "k", 0x29: ";",
+    0x2A: "\\", 0x2B: ",", 0x2C: "/", 0x2D: "n", 0x2E: "m", 0x2F: ".", 0x32: "`",
+]
+
+/// Menu glyph codes (Carbon's kMenu*Glyph) that menus use for some shortcuts instead of a character.
+private let menuGlyphs: [Int: Int] = [ // glyph -> virtual key
+    0x02: 0x30, 0x09: 0x31, 0x0A: 0x75, 0x0B: 0x24, 0x17: 0x33, 0x1B: 0x35, 0x62: 0x74, 0x64: 0x7B, 0x65: 0x7C,
+    0x66: 0x73, 0x68: 0x7E, 0x69: 0x77, 0x6A: 0x7D, 0x6B: 0x79,
+    0x6F: 0x7A, 0x70: 0x78, 0x71: 0x63, 0x72: 0x76, 0x73: 0x60, 0x74: 0x61, 0x75: 0x62, 0x76: 0x64, 0x77: 0x65,
+    0x78: 0x6D, 0x79: 0x67, 0x7A: 0x6F,
+]
+
+func keystroke(character: String, modifiers: Modifiers) -> Keystroke? {
+    guard let c = character.lowercased().first, character.count == 1, let key = characterKeys[c] else { return nil }
+    return Keystroke(keycode: modifiers.wrap(key), display: modifiers.symbols + character.uppercased())
+}
+
+func keystroke(virtualKey: Int, modifiers: Modifiers) -> Keystroke? {
+    if let (key, symbol) = virtualKeys[virtualKey] {
+        return Keystroke(keycode: modifiers.wrap(key), display: modifiers.symbols + symbol)
+    }
+    if let c = characterVirtualKeys[virtualKey] { return keystroke(character: String(c), modifiers: modifiers) }
+    return nil
+}
+
+func keystroke(menuGlyph: Int, modifiers: Modifiers) -> Keystroke? {
+    menuGlyphs[menuGlyph].flatMap { keystroke(virtualKey: $0, modifiers: modifiers) }
+}
+
+// MARK: - The file
+
+/// profiles.json as JSON objects, so the editor only changes the profile it's editing and keeps everything else,
+/// including fields it doesn't know about.
+final class ProfilesFile {
+    let url: URL
+    private(set) var root: [String: Any] = ["version": 1, "profiles": [String: Any]()]
+
+    init(configPath: String) {
+        url = URL(fileURLWithPath: configPath).deletingLastPathComponent().appendingPathComponent("profiles.json")
+    }
+
+    var profiles: [String: [String: Any]] { root["profiles"] as? [String: [String: Any]] ?? [:] }
+
+    func load() throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let data = try Data(contentsOf: url)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "profiles", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(url.lastPathComponent) isn't a JSON object"])
+        }
+        root = object
+    }
+
+    /// The profile that matches the target exactly (same domain, or same app with no domain), and its name.
+    func existing(for target: Target) -> (String, [String: Any])? {
+        for (name, profile) in profiles.sorted(by: { $0.key < $1.key }) {
+            let matches = profile["match"] as? [[String: String]] ?? []
+            if let domain = target.domain {
+                if matches.contains(where: { $0["domain"] == domain }) { return (name, profile) }
+            } else if matches.contains(where: { ($0["bundleId"] != nil && $0["bundleId"] == target.bundleId) || $0["name"] == target.name }) {
+                return (name, profile)
+            }
+        }
+        return nil
+    }
+
+    var modified: Date? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
+
+    /// Saves one profile under its name (replacing oldName if it was renamed), or deletes it when profile is nil.
+    /// The version it replaces goes into the history, for Revert to Previous.
+    func save(name: String, replacing oldName: String?, profile: [String: Any]?) throws {
+        try load() // pick up edits made elsewhere since the window last read the file
+        var all = profiles
+        let previousName = oldName ?? name
+        let previous = all[previousName]
+        if let oldName, oldName != name { all.removeValue(forKey: oldName) }
+        all[name] = profile
+        root["profiles"] = all
+        if root["version"] == nil { root["version"] = 1 }
+        try write()
+        if let previous {
+            history.renameIfNeeded(from: previousName, to: name)
+            history.push(previous, for: profile == nil ? previousName : name)
+        }
+    }
+
+    /// Puts back the version saved before the current one; returns false when there's none.
+    func revert(name: String) throws -> Bool {
+        guard let previous = history.pop(for: name) else { return false }
+        try load()
+        var all = profiles
+        all[name] = previous
+        root["profiles"] = all
+        try write()
+        return true
+    }
+
+    /// For Undo: puts one profile back as it was (nil removes it) without recording it in the history. popHistory
+    /// drops the version the undone action recorded; pushHistory records one the undone action took away.
+    func restore(name: String, profile: [String: Any]?, popHistory: Bool, pushHistory: [String: Any]? = nil) throws {
+        try load()
+        var all = profiles
+        all[name] = profile
+        root["profiles"] = all
+        try write()
+        if popHistory { _ = history.pop(for: name) }
+        if let pushHistory { history.push(pushHistory, for: name) }
+    }
+
+    private func write() throws {
+        let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        if FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url.appendingPathExtension("bak"))
+            try FileManager.default.copyItem(at: url, to: url.appendingPathExtension("bak"))
+        }
+        try data.write(to: url)
+    }
+
+    lazy var history = ProfileHistory(url: url.deletingLastPathComponent().appendingPathComponent("profiles-history.json"))
+    lazy var shortcutCache = ShortcutCache(url: url.deletingLastPathComponent().appendingPathComponent("shortcuts-cache.json"))
+
+    /// The keyboard's own keycodes (ALT_TAB, ...), which the host writes next to the profiles when a keyboard connects.
+    func customKeycodes() -> [String] {
+        let file = url.deletingLastPathComponent().appendingPathComponent("keyboard-keycodes.json")
+        guard let data = try? Data(contentsOf: file),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        return object.keys.sorted()
+    }
+}
+
+// MARK: - History
+
+/// Earlier saved versions of each profile, newest last, so Revert to Previous can step back through them.
+final class ProfileHistory {
+    static let limit = 20
+    private let url: URL
+    private var entries: [String: [[String: Any]]] = [:]
+
+    init(url: URL) {
+        self.url = url
+        if let data = try? Data(contentsOf: url),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: [[String: Any]]] {
+            entries = object
+        }
+    }
+
+    func count(for name: String) -> Int { entries[name]?.count ?? 0 }
+
+    /// When the previous version was saved, for the Revert button's tooltip.
+    func lastSaved(for name: String) -> String? { entries[name]?.last?["savedAt"] as? String }
+
+    func push(_ profile: [String: Any], for name: String) {
+        var list = entries[name] ?? []
+        if let last = list.last?["profile"] as? NSDictionary, last.isEqual(to: profile) { return }
+        list.append(["savedAt": ISO8601DateFormatter().string(from: Date()), "profile": profile])
+        entries[name] = Array(list.suffix(Self.limit))
+        write()
+    }
+
+    func pop(for name: String) -> [String: Any]? {
+        guard var list = entries[name], let last = list.popLast() else { return nil }
+        entries[name] = list.isEmpty ? nil : list
+        write()
+        return last["profile"] as? [String: Any]
+    }
+
+    func renameIfNeeded(from old: String, to new: String) {
+        guard old != new, let list = entries.removeValue(forKey: old) else { return }
+        entries[new] = (entries[new] ?? []) + list
+        write()
+    }
+
+    private func write() {
+        if let data = try? JSONSerialization.data(withJSONObject: entries, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: url)
+        }
+    }
+}
+
+// MARK: - Shortcut cache
+
+struct MenuShortcut: Codable {
+    let menu: String     // the top-level menu it's in, e.g. "Edit"
+    let title: String    // the item, with any submenus between, e.g. "Find > Find Next"
+    let keystroke: Keystroke
+}
+
+/// Each app's menu shortcuts from the last time they were looked up, so an app that isn't running can still be edited.
+final class ShortcutCache {
+    private struct Entry: Codable {
+        let date: Date
+        let shortcuts: [MenuShortcut]
+    }
+    private let url: URL
+    private var entries: [String: Entry] = [:]
+
+    init(url: URL) {
+        self.url = url
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let data = try? Data(contentsOf: url), let object = try? decoder.decode([String: Entry].self, from: data) {
+            entries = object
+        }
+    }
+
+    func get(_ app: String) -> (Date, [MenuShortcut])? { entries[app].map { ($0.date, $0.shortcuts) } }
+
+    func set(_ app: String, _ shortcuts: [MenuShortcut]) {
+        entries[app] = Entry(date: Date(), shortcuts: shortcuts)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(entries) { try? data.write(to: url) }
+    }
+}
+

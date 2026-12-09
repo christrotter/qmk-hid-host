@@ -170,6 +170,11 @@ impl Worker {
         }
         if custom != self.custom {
             tracing::info!("profiles: the keyboard has {} custom keycodes", custom.len());
+            // the menu-bar app's editor offers these by name
+            let file = self.path.with_file_name("keyboard-keycodes.json");
+            if let Err(e) = serde_json::to_string_pretty(&custom).map_err(|e| e.to_string()).and_then(|j| std::fs::write(&file, j).map_err(|e| e.to_string())) {
+                tracing::warn!("profiles: couldn't write {}: {e}", file.display());
+            }
             self.custom = custom;
             self.loaded = None; // reload with the new list
         }

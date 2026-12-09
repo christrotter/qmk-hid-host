@@ -3,6 +3,7 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let log: LogStore, supervisor: Supervisor
     private let logWindow: LogWindow, configWindow: ConfigWindow
+    private let picker = Picker(), profilesWindow: ProfilesWindow
     private var statusItem: NSStatusItem!
     private var signals: [DispatchSourceSignal] = []
     private var quitWithoutAsking = false
@@ -13,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.supervisor = supervisor
         logWindow = LogWindow(log: log, path: logPath)
         configWindow = ConfigWindow(path: config) { supervisor.restart() }
+        profilesWindow = ProfilesWindow(configPath: config, picker: picker)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -45,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        quitWithoutAsking || configWindow.confirmDiscard() ? .terminateNow : .terminateCancel
+        quitWithoutAsking || (configWindow.confirmDiscard() && profilesWindow.confirmDiscard()) ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) { supervisor.stopAndWait() }
@@ -85,6 +87,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         menu.addItem(.separator())
+        add(menu, "Customize an App…", #selector(customizeApp))
+        menu.items.last?.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "Customize an app")
+        add(menu, "App Profiles…", #selector(showProfiles))
+        menu.items.last?.image = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: "App profiles")
+        menu.addItem(.separator())
         add(menu, "Show Logs…", #selector(showLogs))
         add(menu, "Edit Configuration…", #selector(showConfig))
         menu.addItem(.separator())
@@ -106,6 +113,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showLogs() { logWindow.show() }
+    @objc private func showProfiles() { profilesWindow.show() }
+    @objc private func customizeApp() {
+        // the menu is still closing; start once it's gone so the overlay gets the next click
+        DispatchQueue.main.async { [weak self] in
+            self?.picker.start { target in
+                if let target { self?.profilesWindow.open(target) }
+            }
+        }
+    }
     @objc private func showConfig() { configWindow.show() }
     @objc private func restartHost() { supervisor.restart() }
     @objc private func stopHost() { supervisor.stop() }
