@@ -44,6 +44,12 @@ pub fn profiles_path() -> PathBuf {
     CONFIG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("./qmk-hid-host.json")).with_file_name("profiles.json")
 }
 
+// wled's state from before the keyboard's sleep sparkle, kept on disk so a restart while asleep can still put it back.
+// while it exists, wled is asleep
+pub fn wled_sleep_path() -> PathBuf {
+    CONFIG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("./qmk-hid-host.json")).with_file_name("wled-sleep.json")
+}
+
 pub fn get_config() -> &'static Config {
     CONFIG.get().unwrap()
 }

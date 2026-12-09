@@ -4,7 +4,7 @@ use std::sync::Arc;
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::config::{get_config, Device};
+use crate::config::{get_config, wled_sleep_path, Device};
 use reqwest::blocking::Client;
 use serde_json::json;
 use std::time::Duration;
@@ -159,6 +159,10 @@ const WLED_LAYER_SEGMENT: u8 = 1;
 // is the firmware's (LAYER_<name>_COLOUR), so it's set straight on the layer segment, instantly. only that segment is
 // touched, so the mouse segment (make_wled_mouse_call's) keeps its state
 fn make_wled_api_call(name: &String, data: &[u8; 32]) {
+    if wled_asleep() {
+        tracing::debug!("{}: wled asleep, layer colour ignored", name);
+        return;
+    }
     let rgb = [data[4], data[5], data[6]];
     tracing::debug!("{}: layer {} colour {:?}", name, data[3], rgb);
     post_wled_state(name, &json!({ "tt": 0, "seg": [{ "id": WLED_LAYER_SEGMENT, "col": [rgb] }] }));
@@ -179,6 +183,10 @@ const WLED_MOUSE_PULSE_SPEED: u8 = 128;
 // 0 = turn it off, fading over data[4..6] ms (0 ms when the mouse layer drops early). "tt" is wled's transition for this
 // call only, in 100ms steps. the off call leaves the effect alone, so a fade looks like what was showing
 fn make_wled_mouse_call(name: &String, data: &[u8; 32]) {
+    if wled_asleep() {
+        tracing::debug!("{}: wled asleep, mouse state ignored", name);
+        return;
+    }
     let payload = match data[3] {
         1 => json!({ "tt": 0, "seg": [{ "id": WLED_MOUSE_SEGMENT, "on": true, "fx": WLED_FX_SOLID }] }),
         2 => json!({ "tt": 0, "seg": [{ "id": WLED_MOUSE_SEGMENT, "on": true, "fx": WLED_FX_FADE, "sx": WLED_MOUSE_PULSE_SPEED }] }),
@@ -189,6 +197,130 @@ fn make_wled_mouse_call(name: &String, data: &[u8; 32]) {
     };
     tracing::debug!("{}: mouse segment state {}: {}", name, data[3], payload);
     post_wled_state(name, &payload);
+}
+
+// wled segment id of the base segment, the rest of the strip (wled-pipeline's create_base_segment)
+const WLED_BASE_SEGMENT: u8 = 0;
+// the sleep sparkle covers the whole strip
+const WLED_SLEEP_SEGMENTS: [u8; 3] = [WLED_BASE_SEGMENT, WLED_LAYER_SEGMENT, WLED_MOUSE_SEGMENT];
+// what the sleep sparkle changes on a segment, so what's saved before it and put back on waking
+const WLED_SLEEP_KEYS: [&str; 7] = ["on", "bri", "col", "fx", "sx", "ix", "pal"];
+// colortwinkles: random leds fade up and back down in the palette's colours, like the keyboard's own sleep sparkle
+const WLED_FX_COLORTWINKLES: u8 = 74;
+// wled palettes: "* Colors Only" uses just the segment's three colours (the keyboard's palette); rainbow is wled's own
+const WLED_PAL_COLORS_ONLY: u8 = 5;
+const WLED_PAL_RAINBOW: u8 = 11;
+// colortwinkles speed and how many leds twinkle at once, 0-255
+const WLED_SLEEP_SPEED: u8 = 64;
+const WLED_SLEEP_DENSITY: u8 = 128;
+// segment brightness while asleep, 0-255, on top of wled's master brightness
+const WLED_SLEEP_BRI: u8 = 128;
+// fade into the sparkle and back out of it, in wled's 100ms steps
+const WLED_SLEEP_FADE: u16 = 20;
+
+fn wled_asleep() -> bool {
+    wled_sleep_path().exists()
+}
+
+// the keyboard's KC_MACLOCK sleep: data[3] 1 = asleep, data[4] 1 = its rainbow palette, data[5..14] its palette as three
+// rgb colours; 0 = awake. the keyboard resends its layer and mouse state after waking, since they're ignored meanwhile
+fn make_wled_sleep_call(name: &String, data: &[u8; 32]) {
+    if data[3] == 0 {
+        wled_wake(name);
+        return;
+    }
+    let path = wled_sleep_path();
+    // already asleep (e.g. the wake was missed): the saved state is still the awake one, so keep it
+    if !path.exists() {
+        // without a saved state waking couldn't put wled back, so don't sleep
+        let Some(saved) = get_wled_segments(name) else { return };
+        if let Err(e) = std::fs::write(&path, saved.to_string()) {
+            tracing::error!("{}: couldn't save wled's state to {:?}, not sleeping it: {}", name, path, e);
+            return;
+        }
+    }
+    let colours: Vec<[u8; 3]> = (0..3).map(|i| [data[5 + 3 * i], data[6 + 3 * i], data[7 + 3 * i]]).collect();
+    let pal = if data[4] == 1 { WLED_PAL_RAINBOW } else { WLED_PAL_COLORS_ONLY };
+    let segs: Vec<serde_json::Value> = WLED_SLEEP_SEGMENTS
+        .iter()
+        .map(|id| {
+            json!({ "id": id, "on": true, "bri": WLED_SLEEP_BRI, "col": colours, "fx": WLED_FX_COLORTWINKLES,
+                    "sx": WLED_SLEEP_SPEED, "ix": WLED_SLEEP_DENSITY, "pal": pal })
+        })
+        .collect();
+    tracing::debug!("{}: wled asleep, colours {:?} pal {}", name, colours, pal);
+    post_wled_state(name, &json!({ "tt": WLED_SLEEP_FADE, "seg": segs }));
+}
+
+// the sleep segments as they are now, with only the keys the sleep sparkle changes
+fn get_wled_segments(name: &String) -> Option<serde_json::Value> {
+    let state: serde_json::Value = match Client::new()
+        .get(&get_config().api_endpoint)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+    {
+        Ok(state) => state,
+        Err(e) => {
+            tracing::error!("{}: couldn't read wled's state, not sleeping it: {}", name, e);
+            return None;
+        }
+    };
+    let segs: Vec<serde_json::Value> = state["seg"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|seg| seg["id"].as_u64().is_some_and(|id| WLED_SLEEP_SEGMENTS.contains(&(id as u8))))
+        .map(|seg| {
+            let mut kept = serde_json::Map::new();
+            kept.insert("id".into(), seg["id"].clone());
+            for key in WLED_SLEEP_KEYS {
+                if let Some(v) = seg.get(key) {
+                    kept.insert(key.into(), v.clone());
+                }
+            }
+            serde_json::Value::Object(kept)
+        })
+        .collect();
+    if segs.len() != WLED_SLEEP_SEGMENTS.len() {
+        tracing::error!("{}: wled has {} of segments {:?}, not sleeping it", name, segs.len(), WLED_SLEEP_SEGMENTS);
+        return None;
+    }
+    Some(serde_json::Value::Array(segs))
+}
+
+// puts back what the sleep sparkle replaced. the saved state is dropped even if wled can't be reached, since keeping it
+// would keep ignoring the keyboard's layer and mouse packets
+fn wled_wake(name: &String) {
+    let path = wled_sleep_path();
+    let saved = match std::fs::read(&path) {
+        Ok(saved) => saved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!("{}: wled wasn't asleep", name);
+            return;
+        }
+        Err(e) => {
+            tracing::error!("{}: couldn't read wled's saved state from {:?}: {}", name, path, e);
+            return;
+        }
+    };
+    match serde_json::from_slice::<Vec<serde_json::Value>>(&saved) {
+        Ok(segs) => {
+            tracing::debug!("{}: wled awake", name);
+            // a segment that was off (usually the mouse) goes off at once: wled fades a segment out by dimming what it
+            // shows, so with the fade it would keep sparkling until the fade ended
+            let (off, on): (Vec<_>, Vec<_>) = segs.into_iter().partition(|seg| seg["on"] == json!(false));
+            if !off.is_empty() {
+                post_wled_state(name, &json!({ "tt": 0, "seg": off }));
+            }
+            post_wled_state(name, &json!({ "tt": WLED_SLEEP_FADE, "seg": on }));
+        }
+        Err(e) => tracing::error!("{}: wled's saved state in {:?} isn't json: {}", name, path, e),
+    }
+    if let Err(e) = std::fs::remove_file(&path) {
+        tracing::error!("{}: couldn't remove {:?}: {}", name, path, e);
+    }
 }
 
 // the keyboard's manual sleep key (UI_SLEEP): start the screensaver, not display sleep. waited on in its own thread so
@@ -294,6 +426,8 @@ fn start_read(
                             make_wled_mouse_call(&name, &data);
                         } else if data[2] == 8 {
                             start_screensaver(&name);
+                        } else if data[2] == 11 {
+                            make_wled_sleep_call(&name, &data);
                         }
                     }
                     let _ = device_to_host_sender.send(data.to_vec());
