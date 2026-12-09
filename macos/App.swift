@@ -4,6 +4,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let log: LogStore, supervisor: Supervisor
     private let logWindow: LogWindow, configWindow: ConfigWindow
     private let picker = Picker(), profilesWindow: ProfilesWindow
+    private let sync: SyncMonitor, backupWindow: BackupHistoryWindow
     private var statusItem: NSStatusItem!
     private var signals: [DispatchSourceSignal] = []
     private var quitWithoutAsking = false
@@ -15,6 +16,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         logWindow = LogWindow(log: log, path: logPath)
         configWindow = ConfigWindow(path: config) { supervisor.restart() }
         profilesWindow = ProfilesWindow(configPath: config, picker: picker)
+        sync = SyncMonitor(configPath: config)
+        backupWindow = BackupHistoryWindow(configPath: config) { supervisor.restart() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -25,6 +28,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         statusItem.menu = menu
         supervisor.onChange = { [weak self] in self?.updateIcon() }
+        sync.onChange = { [weak self] in self?.updateIcon() }
+        sync.onNewConflict = { [weak self] status in
+            // not from inside the timer: the alerts run modally
+            DispatchQueue.main.async { if let self { resolveSyncConflicts(status, monitor: self.sync) } }
+        }
+        sync.start()
         updateIcon()
 
         for number in [SIGTERM, SIGINT] {
@@ -66,14 +75,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var name = "exclamationmark.triangle"
         var dimmed = false
         switch supervisor.state {
-        case .running: name = "keyboard"
+        case .running: name = sync.hasConflict ? "keyboard.badge.exclamationmark" : "keyboard"
         case .stopped, .stopping: name = "keyboard"; dimmed = true
         case .waiting: break
         }
         button.image = NSImage(systemSymbolName: name, accessibilityDescription: "QMK HID Host")
+            ?? NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "QMK HID Host")
         button.image?.isTemplate = true
         button.appearsDisabled = dimmed
-        button.toolTip = "QMK HID Host: \(statusText)"
+        button.toolTip = "QMK HID Host: \(statusText)" + (sync.hasConflict ? "\nKeyboard backup needs a decision" : "")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -85,12 +95,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 add(menu, name, nil)
                 menu.items.last?.indentationLevel = 1
             }
+            menu.addItem(.separator())
+            for line in sync.menuLines { add(menu, line, nil) }
+            if sync.hasConflict { add(menu, "Resolve Sync Conflict…", #selector(resolveConflict)) }
         }
         menu.addItem(.separator())
         add(menu, "Customize an App…", #selector(customizeApp))
         menu.items.last?.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "Customize an app")
         add(menu, "App Profiles…", #selector(showProfiles))
         menu.items.last?.image = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: "App profiles")
+        add(menu, "Keyboard Backup History…", #selector(showBackupHistory))
+        menu.items.last?.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "Keyboard backup history")
         menu.addItem(.separator())
         add(menu, "Show Logs…", #selector(showLogs))
         add(menu, "Edit Configuration…", #selector(showConfig))
@@ -123,6 +138,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
     @objc private func showConfig() { configWindow.show() }
+    @objc private func showBackupHistory() { backupWindow.show() }
+    @objc private func resolveConflict() {
+        guard let status = sync.status else { return }
+        DispatchQueue.main.async { [weak self] in if let self { resolveSyncConflicts(status, monitor: self.sync) } }
+    }
     @objc private func restartHost() { supervisor.restart() }
     @objc private func stopHost() { supervisor.stop() }
     @objc private func quit() { NSApp.terminate(nil) }

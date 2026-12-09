@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use crate::providers::_base::Provider;
 use client::{crc32, Client, Error, Meta};
 use merge::{decide, merge_history, merge_profiles, resolve_profiles, Action, Conflict};
-use store::{ConflictView, Decision, Status, Store};
+use store::{ConflictView, Decision, PullInfo, Status, Store};
 
 pub use client::FILES_TYPE;
 
@@ -85,6 +85,7 @@ struct Worker {
     retry_at: Option<Instant>,   // after a failure, nothing is tried before this
     seen: HashMap<String, (Option<u32>, Instant)>, // each file's checksum and when it was first seen that way
     pending: Option<Pending>,
+    last_pull: Option<PullInfo>,
 }
 
 fn file_mtime(path: &std::path::Path) -> u32 {
@@ -102,25 +103,42 @@ fn pretty(value: &serde_json::Value) -> Vec<u8> {
 
 impl Worker {
     fn new(client: Client, store: Store) -> Self {
-        Worker { client, store, connected: false, check_all: false, retry_at: None, seen: HashMap::new(), pending: None }
+        Worker { client, store, connected: false, check_all: false, retry_at: None, seen: HashMap::new(), pending: None, last_pull: None }
     }
 
     fn status(&self, state: &str, detail: String) {
         let conflicts = self.pending.as_ref().map(|p| self.conflict_views(p)).unwrap_or_default();
         let state = if conflicts.is_empty() { state } else { "conflict" };
-        self.store.write_status(&Status { state: state.to_string(), detail, conflicts, ..Default::default() });
+        self.store.write_status(&Status { state: state.to_string(), detail, conflicts, last_pull: self.last_pull.clone(), ..Default::default() });
     }
 
     fn conflict_views(&self, p: &Pending) -> Vec<ConflictView> {
+        let text = |v: &Option<serde_json::Value>| v.as_ref().and_then(|v| serde_json::to_string_pretty(v).ok()).unwrap_or_default();
         p.conflicts
             .iter()
-            .map(|c| ConflictView {
-                file: p.file.clone(),
-                name: c.name.clone(),
-                keyboard_writer: p.keyboard_meta.writer.clone(),
-                keyboard_mtime: p.keyboard_meta.mtime,
+            .map(|c| {
+                // a whole-file conflict shows both files as they are
+                let (local, keyboard) = if c.name == WHOLE_FILE {
+                    let local = self.store.read_local(&p.file).unwrap_or_default();
+                    (String::from_utf8_lossy(&local).into_owned(), String::from_utf8_lossy(&p.keyboard).into_owned())
+                } else {
+                    (text(&c.local), text(&c.keyboard))
+                };
+                ConflictView {
+                    file: p.file.clone(),
+                    name: c.name.clone(),
+                    keyboard_writer: p.keyboard_meta.writer.clone(),
+                    keyboard_mtime: p.keyboard_meta.mtime,
+                    local,
+                    keyboard,
+                }
             })
             .collect()
+    }
+
+    fn pulled(&mut self, file: &str, from: &str) {
+        self.last_pull = Some(PullInfo { file: file.to_string(), from: from.to_string(), at: Store::now() });
+        self.status("pulled", format!("{file} from {from}"));
     }
 
     fn run(mut self, rx: mpsc::Receiver<Event>) {
@@ -236,7 +254,7 @@ impl Worker {
                 if file == "qmk-hid-host.json" {
                     tracing::info!("sync: restart the host to use the pulled qmk-hid-host.json");
                 }
-                self.status("pulled", format!("{file} from {}", meta.writer));
+                self.pulled(file, &meta.writer);
             }
             Action::Merge => {
                 let meta = meta.unwrap();
@@ -306,7 +324,7 @@ impl Worker {
                 self.store.replace_local(&p.file, &p.keyboard, "decision").map_err(|e| Error::Status(4, e.to_string()))?;
                 self.store.set_synced(&p.file, &p.keyboard, p.keyboard_meta.crc, p.keyboard_meta.generation);
                 self.seen.insert(p.file.clone(), (Some(p.keyboard_meta.crc), Instant::now()));
-                self.status("pulled", format!("{} from {}", p.file, p.keyboard_meta.writer));
+                self.pulled(&p.file, &p.keyboard_meta.writer);
                 return Ok(());
             }
             let local = self.store.read_local(&p.file).unwrap_or_default();

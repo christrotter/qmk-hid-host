@@ -248,25 +248,38 @@ final class ProfilesFile {
 // MARK: - History
 
 /// Earlier saved versions of each profile, newest last, so Revert to Previous can step back through them.
+/// The file travels with the keyboard (the host's sync), so it's read again before each change: the host may have
+/// pulled or merged it since, and writing the copy in memory would undo that.
 final class ProfileHistory {
-    static let limit = 20
+    static let limit = 5 // matches the host's HISTORY_LIMIT (src/sync/mod.rs); every version makes each sync slower
     private let url: URL
     private var entries: [String: [[String: Any]]] = [:]
 
     init(url: URL) {
         self.url = url
+        reload()
+    }
+
+    private func reload() {
         if let data = try? Data(contentsOf: url),
            let object = try? JSONSerialization.jsonObject(with: data) as? [String: [[String: Any]]] {
             entries = object
         }
     }
 
-    func count(for name: String) -> Int { entries[name]?.count ?? 0 }
+    func count(for name: String) -> Int {
+        reload()
+        return entries[name]?.count ?? 0
+    }
 
     /// When the previous version was saved, for the Revert button's tooltip.
-    func lastSaved(for name: String) -> String? { entries[name]?.last?["savedAt"] as? String }
+    func lastSaved(for name: String) -> String? {
+        reload()
+        return entries[name]?.last?["savedAt"] as? String
+    }
 
     func push(_ profile: [String: Any], for name: String) {
+        reload()
         var list = entries[name] ?? []
         if let last = list.last?["profile"] as? NSDictionary, last.isEqual(to: profile) { return }
         list.append(["savedAt": ISO8601DateFormatter().string(from: Date()), "profile": profile])
@@ -275,6 +288,7 @@ final class ProfileHistory {
     }
 
     func pop(for name: String) -> [String: Any]? {
+        reload()
         guard var list = entries[name], let last = list.popLast() else { return nil }
         entries[name] = list.isEmpty ? nil : list
         write()
@@ -282,6 +296,7 @@ final class ProfileHistory {
     }
 
     func renameIfNeeded(from old: String, to new: String) {
+        reload()
         guard old != new, let list = entries.removeValue(forKey: old) else { return }
         entries[new] = (entries[new] ?? []) + list
         write()

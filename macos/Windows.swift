@@ -1,6 +1,6 @@
 import AppKit
 
-private func makeTextView(editable: Bool) -> (NSScrollView, NSTextView) {
+func makeTextView(editable: Bool) -> (NSScrollView, NSTextView) {
     let scroll = NSTextView.scrollableTextView()
     let text = scroll.documentView as! NSTextView
     text.isEditable = editable
@@ -19,7 +19,7 @@ private func makeTextView(editable: Bool) -> (NSScrollView, NSTextView) {
     return (scroll, text)
 }
 
-private func makeWindow(title: String, autosave: String, content: NSView, bar: [NSView]) -> NSWindow {
+func makeWindow(title: String, autosave: String, content: NSView, bar: [NSView]) -> NSWindow {
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 480),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
     window.title = title
@@ -44,7 +44,7 @@ private func makeWindow(title: String, autosave: String, content: NSView, bar: [
     return window
 }
 
-private func spacerLabel() -> NSTextField {
+func spacerLabel() -> NSTextField {
     let label = NSTextField(wrappingLabelWithString: "")
     label.textColor = .secondaryLabelColor
     label.maximumNumberOfLines = 2

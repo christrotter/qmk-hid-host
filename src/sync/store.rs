@@ -34,6 +34,16 @@ pub struct ConflictView {
     pub name: String, // the profile, "(version)" for a top-level setting, or "(whole file)"
     pub keyboard_writer: String,
     pub keyboard_mtime: u32,
+    pub local: String,    // this Mac's side as text (pretty json), empty if it deleted the profile
+    pub keyboard: String, // the keyboard's side, the same way
+}
+
+// the last time this host pulled a file, kept in every status so it isn't lost behind the files synced after it
+#[derive(Serialize, Default, Clone)]
+pub struct PullInfo {
+    pub file: String,
+    pub from: String, // the writer of the keyboard's copy
+    pub at: String,   // local time
 }
 
 // sync-status.json, for the menu-bar app's status line and conflict dialog
@@ -43,6 +53,7 @@ pub struct Status {
     pub detail: String,
     pub at: String,    // when this status was written, local time
     pub conflicts: Vec<ConflictView>,
+    pub last_pull: Option<PullInfo>,
 }
 
 #[derive(Deserialize)]
@@ -149,9 +160,13 @@ impl Store {
         }
     }
 
+    pub fn now() -> String {
+        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+    }
+
     pub fn write_status(&self, status: &Status) {
         let mut status = status.clone();
-        status.at = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        status.at = Self::now();
         if let Ok(json) = serde_json::to_vec_pretty(&status) {
             let _ = write_atomic(&self.dir.join("sync-status.json"), &json);
         }
