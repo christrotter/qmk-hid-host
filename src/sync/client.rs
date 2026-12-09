@@ -28,6 +28,8 @@ enum Sub {
     Data = 5,
     Commit = 6,
     Read = 8,
+    SyncBegin = 0x0B,
+    SyncEnd = 0x0C,
 }
 
 // reply status (firmware storage_files.h)
@@ -160,6 +162,19 @@ impl Client {
     pub fn info(&mut self) -> Result<Info, Error> {
         let r = Self::check(self.request(Sub::Info, |_| {})?, "info")?;
         Ok(Info { state: r[7], used_kb: u16::from_be_bytes([r[12], r[13]]), total_kb: u16::from_be_bytes([r[14], r[15]]) })
+    }
+
+    // tells the keyboard a sync is starting and how much it will move, for its progress bar (firmware 3.6.0 and later;
+    // older firmware answers "bad request", which is fine: it just shows nothing)
+    pub fn sync_begin(&mut self, push: u32, pull: u32) {
+        let _ = self.request(Sub::SyncBegin, |p| {
+            put32(p, 6, push);
+            put32(p, 10, pull);
+        });
+    }
+
+    pub fn sync_end(&mut self, ok: bool) {
+        let _ = self.request(Sub::SyncEnd, |p| p[6] = if ok { 0 } else { 1 });
     }
 
     // None if the keyboard doesn't have the file

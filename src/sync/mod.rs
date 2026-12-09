@@ -67,6 +67,14 @@ impl Provider for SyncProvider {
     }
 }
 
+// one file's part of a sync, decided before anything moves
+struct Plan {
+    file: &'static str,
+    local: Option<Vec<u8>>,
+    meta: Option<Meta>,
+    action: Action,
+}
+
 // a merge waiting for the user
 struct Pending {
     file: String,
@@ -219,23 +227,52 @@ impl Worker {
             }
             return Ok(());
         }
+        // decide every file first, so the keyboard can be told up front how much is about to move: its fins show the
+        // whole sync as one progress bar
+        let mut plans = Vec::new();
         for file in due {
             if self.pending.as_ref().is_some_and(|p| p.file == file) {
                 self.pending = None; // this Mac's copy changed since: work the merge out again
             }
-            self.sync_file(file)?;
+            plans.push(self.plan(file)?);
         }
+        let push: usize = plans.iter().filter(|p| matches!(p.action, Action::Push | Action::Merge)).map(|p| p.local.as_ref().map_or(0, |l| l.len())).sum();
+        let pull: usize = plans.iter().filter(|p| matches!(p.action, Action::Pull | Action::Merge)).map(|p| p.meta.as_ref().map_or(0, |m| m.size as usize)).sum();
+        let moving = push + pull > 0;
+        if moving {
+            self.client.sync_begin(push as u32, pull as u32);
+        }
+        let mut result = Ok(());
+        for plan in plans {
+            result = self.sync_file(plan);
+            if result.is_err() {
+                break;
+            }
+        }
+        if moving {
+            self.client.sync_end(result.is_ok());
+        }
+        result?;
         self.check_all = false;
         tracing::debug!("sync: keyboard {} of {} KB used", info.used_kb, info.total_kb);
         Ok(())
     }
 
-    fn sync_file(&mut self, file: &str) -> Result<(), Error> {
+    // what syncing one file will do, from this Mac's copy, the keyboard's checksum and the base
+    fn plan(&mut self, file: &'static str) -> Result<Plan, Error> {
         let local = self.store.read_local(file);
         let local_crc = local.as_deref().map(crc32);
         let meta = self.client.meta(file)?;
         let base = self.store.state.files.get(file).map(|s| s.crc);
-        match decide(local_crc, meta.as_ref().map(|m| m.crc), base) {
+        let action = decide(local_crc, meta.as_ref().map(|m| m.crc), base);
+        Ok(Plan { file, local, meta, action })
+    }
+
+    fn sync_file(&mut self, plan: Plan) -> Result<(), Error> {
+        let Plan { file, local, meta, action } = plan;
+        let local_crc = local.as_deref().map(crc32);
+        let base = self.store.state.files.get(file).map(|s| s.crc);
+        match action {
             Action::Nothing => {}
             Action::InSync => {
                 let (local, meta) = (local.unwrap(), meta.unwrap());
@@ -328,10 +365,17 @@ impl Worker {
                 return Ok(());
             }
             let local = self.store.read_local(&p.file).unwrap_or_default();
-            return self.push(&p.file, &local);
+            self.client.sync_begin(local.len() as u32, 0);
+            let result = self.push(&p.file, &local);
+            self.client.sync_end(result.is_ok());
+            return result;
         }
         let mut merged = p.merged.clone();
         resolve_profiles(&mut merged, &p.conflicts, &keep);
-        self.finish_merge(&p.file, &pretty(&merged))
+        let merged = pretty(&merged);
+        self.client.sync_begin(merged.len() as u32, 0);
+        let result = self.finish_merge(&p.file, &merged);
+        self.client.sync_end(result.is_ok());
+        result
     }
 }
