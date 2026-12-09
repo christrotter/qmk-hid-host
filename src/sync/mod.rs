@@ -1,0 +1,319 @@
+// Keeps this Mac's host files and the keyboard's copies in step (keyboard files phase 4a; the design is the firmware's
+// keyboard-files.md, "Host"). The keyboard keeps the files on its SPI flash, so they travel with it to another Mac.
+//
+// On connect, each file is compared three ways: this Mac's copy, the keyboard's, and the base (both sides' copy at this
+// Mac's last sync). Whichever side changed wins; if both did, profiles.json merges per profile and the history file
+// combines, and anything left over waits for the user (sync-status.json / sync-decision.json, shown by the menu-bar
+// app). Between connects, a file that changed here is backed up DEBOUNCE after its last change.
+//
+// Runs on its own thread. Each request waits for its reply, so only one file packet is ever queued, and an app
+// profile push waits behind at most one of them.
+
+mod client;
+pub mod merge;
+mod store;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::broadcast;
+
+use crate::providers::_base::Provider;
+use client::{crc32, Client, Error, Meta};
+use merge::{decide, merge_history, merge_profiles, resolve_profiles, Action, Conflict};
+use store::{ConflictView, Decision, Status, Store};
+
+pub use client::FILES_TYPE;
+
+// the host files that travel with the keyboard. Not the ones rebuilt from the keyboard or the apps
+// (keyboard-keycodes.json, shortcuts-cache.json), wled-sleep.json (state of this Mac's WLED), or backups
+const FILES: &[&str] = &["profiles.json", "profiles-history.json", "qmk-hid-host.json"];
+const PROFILES: &str = "profiles.json";
+const HISTORY: &str = "profiles-history.json";
+const HISTORY_LIMIT: usize = 5; // versions per profile; the menu-bar app's ProfileHistory.limit matches
+const WHOLE_FILE: &str = "(whole file)";
+
+const TICK: Duration = Duration::from_secs(2); // how often the files are checked for changes
+const DEBOUNCE: Duration = Duration::from_secs(5); // a changed file is backed up this long after its last change
+const RETRY: Duration = Duration::from_secs(30); // after no reply or an error, before trying again
+
+enum Event {
+    Connected,
+    Disconnected,
+}
+
+pub struct SyncProvider {
+    events: mpsc::Sender<Event>,
+}
+
+impl SyncProvider {
+    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, device_to_host: broadcast::Sender<Vec<u8>>, config_dir: PathBuf) -> Box<dyn Provider> {
+        let (events, rx) = mpsc::channel();
+        let replies = device_to_host.subscribe();
+        std::thread::spawn(move || Worker::new(Client::new(host_to_device, replies), Store::open(config_dir)).run(rx));
+        Box::new(SyncProvider { events })
+    }
+}
+
+impl Provider for SyncProvider {
+    // providers restart whenever a device connects; the worker itself keeps running
+    fn start(&self) {
+        let _ = self.events.send(Event::Connected);
+    }
+    fn stop(&self) {
+        let _ = self.events.send(Event::Disconnected);
+    }
+}
+
+// a merge waiting for the user
+struct Pending {
+    file: String,
+    local_crc: u32,         // this Mac's copy when the merge was worked out; if it changes, the merge starts again
+    merged: serde_json::Value, // profiles.json only: the merge with this Mac's side in each conflict
+    conflicts: Vec<Conflict>,
+    keyboard: Vec<u8>,
+    keyboard_meta: Meta,
+}
+
+struct Worker {
+    client: Client,
+    store: Store,
+    connected: bool,
+    check_all: bool,             // compare every file at the next chance (after a connect)
+    retry_at: Option<Instant>,   // after a failure, nothing is tried before this
+    seen: HashMap<String, (Option<u32>, Instant)>, // each file's checksum and when it was first seen that way
+    pending: Option<Pending>,
+}
+
+fn file_mtime(path: &std::path::Path) -> u32 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0)
+}
+
+fn pretty(value: &serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec_pretty(value).unwrap_or_default()
+}
+
+impl Worker {
+    fn new(client: Client, store: Store) -> Self {
+        Worker { client, store, connected: false, check_all: false, retry_at: None, seen: HashMap::new(), pending: None }
+    }
+
+    fn status(&self, state: &str, detail: String) {
+        let conflicts = self.pending.as_ref().map(|p| self.conflict_views(p)).unwrap_or_default();
+        let state = if conflicts.is_empty() { state } else { "conflict" };
+        self.store.write_status(&Status { state: state.to_string(), detail, conflicts, ..Default::default() });
+    }
+
+    fn conflict_views(&self, p: &Pending) -> Vec<ConflictView> {
+        p.conflicts
+            .iter()
+            .map(|c| ConflictView {
+                file: p.file.clone(),
+                name: c.name.clone(),
+                keyboard_writer: p.keyboard_meta.writer.clone(),
+                keyboard_mtime: p.keyboard_meta.mtime,
+            })
+            .collect()
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<Event>) {
+        self.status("idle", "waiting for the keyboard".to_string());
+        loop {
+            match rx.recv_timeout(TICK) {
+                Ok(Event::Connected) => {
+                    self.connected = true;
+                    self.check_all = true;
+                    self.retry_at = None;
+                }
+                Ok(Event::Disconnected) => self.connected = false,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            self.tick();
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        // note when each file last changed here, for the debounce
+        for file in FILES {
+            let crc = self.store.read_local(file).map(|d| crc32(&d));
+            let entry = self.seen.entry(file.to_string()).or_insert((crc, now));
+            if entry.0 != crc {
+                *entry = (crc, now);
+            }
+        }
+        if !self.connected || self.retry_at.is_some_and(|t| now < t) {
+            return;
+        }
+        let result = self.work(now);
+        match result {
+            Ok(()) => self.retry_at = None,
+            Err(e) => {
+                let state = match &e {
+                    Error::NoReply => "offline",
+                    Error::Status(5, _) => "no-storage",
+                    _ => "error",
+                };
+                tracing::warn!("sync: {e}; trying again in {}s", RETRY.as_secs());
+                self.status(state, e.to_string());
+                self.retry_at = Some(now + RETRY);
+            }
+        }
+    }
+
+    fn work(&mut self, now: Instant) -> Result<(), Error> {
+        if let Some(decision) = self.store.take_decision() {
+            self.apply_decision(decision)?;
+        }
+        let due: Vec<&str> = FILES
+            .iter()
+            .copied()
+            .filter(|f| {
+                let (crc, since) = self.seen.get(*f).cloned().unwrap_or((None, now));
+                // waiting for the user, unless this Mac's copy changed since (which starts the merge again)
+                if let Some(p) = self.pending.as_ref().filter(|p| p.file == *f) {
+                    return crc != Some(p.local_crc) && now.duration_since(since) >= DEBOUNCE;
+                }
+                if self.check_all {
+                    return true;
+                }
+                // changed here since the last sync, and left alone for DEBOUNCE
+                let synced = self.store.state.files.get(*f).map(|s| s.crc);
+                crc.is_some() && crc != synced && now.duration_since(since) >= DEBOUNCE
+            })
+            .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        let info = self.client.info()?;
+        if info.state != client::STATE_READY && info.state != client::STATE_STRESSING {
+            // mounting or testing just after boot (try again next tick), or failed
+            if info.state == 5 {
+                return Err(Error::Status(5, "the keyboard's file system failed; see its config page".to_string()));
+            }
+            return Ok(());
+        }
+        for file in due {
+            if self.pending.as_ref().is_some_and(|p| p.file == file) {
+                self.pending = None; // this Mac's copy changed since: work the merge out again
+            }
+            self.sync_file(file)?;
+        }
+        self.check_all = false;
+        tracing::debug!("sync: keyboard {} of {} KB used", info.used_kb, info.total_kb);
+        Ok(())
+    }
+
+    fn sync_file(&mut self, file: &str) -> Result<(), Error> {
+        let local = self.store.read_local(file);
+        let local_crc = local.as_deref().map(crc32);
+        let meta = self.client.meta(file)?;
+        let base = self.store.state.files.get(file).map(|s| s.crc);
+        match decide(local_crc, meta.as_ref().map(|m| m.crc), base) {
+            Action::Nothing => {}
+            Action::InSync => {
+                let (local, meta) = (local.unwrap(), meta.unwrap());
+                if base != local_crc {
+                    self.store.set_synced(file, &local, meta.crc, meta.generation);
+                }
+                self.status("synced", format!("{file} is up to date"));
+            }
+            Action::Push => self.push(file, &local.unwrap())?,
+            Action::Pull => {
+                let meta = meta.unwrap();
+                let data = self.client.get(file, &meta, &mut |_| {})?;
+                self.store.replace_local(file, &data, "pull").map_err(|e| Error::Status(4, format!("couldn't write {file}: {e}")))?;
+                self.store.set_synced(file, &data, meta.crc, meta.generation);
+                tracing::info!("sync: pulled {file} from the keyboard (written by {})", meta.writer);
+                if file == "qmk-hid-host.json" {
+                    tracing::info!("sync: restart the host to use the pulled qmk-hid-host.json");
+                }
+                self.status("pulled", format!("{file} from {}", meta.writer));
+            }
+            Action::Merge => {
+                let meta = meta.unwrap();
+                let keyboard = self.client.get(file, &meta, &mut |_| {})?;
+                self.merge(file, local.unwrap(), keyboard, meta)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, file: &str, data: &[u8]) -> Result<(), Error> {
+        self.status("syncing", format!("{file} to the keyboard"));
+        let mtime = file_mtime(&self.store.local_path(file));
+        let machine = self.store.state.machine.clone();
+        let generation = self.client.put(file, data, mtime, &machine, &mut |_| {})?;
+        self.store.set_synced(file, data, crc32(data), generation);
+        tracing::info!("sync: backed up {file} to the keyboard ({} bytes, generation {generation})", data.len());
+        self.status("synced", format!("{file} backed up"));
+        Ok(())
+    }
+
+    // both sides changed: merge what can be, push the result, and hold any conflicts for the user
+    fn merge(&mut self, file: &str, local: Vec<u8>, keyboard: Vec<u8>, meta: Meta) -> Result<(), Error> {
+        let parse = |d: &[u8]| serde_json::from_slice::<serde_json::Value>(d).ok();
+        let base = self.store.read_base(file).and_then(|d| parse(&d));
+        let local_crc = crc32(&local);
+        let (l, k) = (parse(&local), parse(&keyboard));
+
+        let (merged, conflicts) = match (file, l, k) {
+            (PROFILES, Some(l), Some(k)) => {
+                let m = merge_profiles(base.as_ref(), &l, &k);
+                (m.value, m.conflicts)
+            }
+            (HISTORY, Some(l), Some(k)) => (merge_history(base.as_ref(), &l, &k, HISTORY_LIMIT), vec![]),
+            // qmk-hid-host.json, or something that isn't json: one side or the other, whole
+            _ => (serde_json::Value::Null, vec![Conflict { name: WHOLE_FILE.to_string(), local: None, keyboard: None }]),
+        };
+        if conflicts.is_empty() {
+            return self.finish_merge(file, &pretty(&merged));
+        }
+        tracing::info!("sync: {file} changed here and on {}; {} to decide", meta.writer, conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
+        self.pending = Some(Pending { file: file.to_string(), local_crc, merged, conflicts, keyboard, keyboard_meta: meta });
+        self.status("conflict", format!("{file} changed here and on another Mac"));
+        Ok(())
+    }
+
+    fn finish_merge(&mut self, file: &str, data: &[u8]) -> Result<(), Error> {
+        self.store.replace_local(file, data, "merge").map_err(|e| Error::Status(4, format!("couldn't write {file}: {e}")))?;
+        // what was just written is now this Mac's copy; don't take it for a fresh edit
+        self.seen.insert(file.to_string(), (Some(crc32(data)), Instant::now()));
+        self.push(file, data)
+    }
+
+    fn apply_decision(&mut self, decision: Decision) -> Result<(), Error> {
+        let Some(p) = self.pending.take() else {
+            tracing::warn!("sync: a decision for {} arrived, but nothing is waiting for one", decision.file);
+            return Ok(());
+        };
+        if p.file != decision.file {
+            tracing::warn!("sync: a decision for {} arrived, but {} is the one waiting", decision.file, p.file);
+            self.pending = Some(p);
+            return Ok(());
+        }
+        let keep = |name: &str| decision.keep_keyboard.iter().any(|n| n == name);
+        if p.conflicts.iter().any(|c| c.name == WHOLE_FILE) {
+            if keep(WHOLE_FILE) {
+                self.store.replace_local(&p.file, &p.keyboard, "decision").map_err(|e| Error::Status(4, e.to_string()))?;
+                self.store.set_synced(&p.file, &p.keyboard, p.keyboard_meta.crc, p.keyboard_meta.generation);
+                self.seen.insert(p.file.clone(), (Some(p.keyboard_meta.crc), Instant::now()));
+                self.status("pulled", format!("{} from {}", p.file, p.keyboard_meta.writer));
+                return Ok(());
+            }
+            let local = self.store.read_local(&p.file).unwrap_or_default();
+            return self.push(&p.file, &local);
+        }
+        let mut merged = p.merged.clone();
+        resolve_profiles(&mut merged, &p.conflicts, &keep);
+        self.finish_merge(&p.file, &pretty(&merged))
+    }
+}

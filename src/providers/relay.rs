@@ -40,6 +40,10 @@ impl Provider for RelayProvider {
                     if data.get(2) == Some(&crate::profiles::PROFILE_TYPE) {
                         continue;
                     }
+                    // nor are file replies, which are for the sync (sync/client.rs)
+                    if data.get(2) == Some(&crate::sync::FILES_TYPE) {
+                        continue;
+                    }
                     if let Err(e) = host_to_device_sender.send(data) {
                         tracing::error!("Relay Provider failed to send data: {:?}", e);
                     }

@@ -1,0 +1,229 @@
+// What to do with each synced file, and how to merge one that changed on both sides. Pure functions, so they're tested
+// here without a keyboard. The design is in the firmware's keyboard-files.md ("Host").
+
+use serde_json::{Map, Value};
+
+// what syncing one file should do, from the checksums of this Mac's copy, the keyboard's copy, and the copy both had
+// at this Mac's last sync (the base)
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Nothing, // neither side has it
+    InSync,  // both sides have the same bytes
+    Push,    // only this Mac's copy changed (or the keyboard has none)
+    Pull,    // only the keyboard's copy changed (or this Mac has none)
+    Merge,   // both changed since the base, or there's no base to tell
+}
+
+pub fn decide(local: Option<u32>, keyboard: Option<u32>, base: Option<u32>) -> Action {
+    match (local, keyboard) {
+        (None, None) => Action::Nothing,
+        (Some(_), None) => Action::Push,
+        (None, Some(_)) => Action::Pull,
+        (Some(l), Some(k)) if l == k => Action::InSync,
+        (Some(l), Some(_)) if base == Some(l) => Action::Pull,
+        (Some(_), Some(k)) if base == Some(k) => Action::Push,
+        _ => Action::Merge,
+    }
+}
+
+// one profile (or top-level key) that changed differently on both sides; the user picks which to keep
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conflict {
+    pub name: String,
+    pub local: Option<Value>,    // None: deleted on this Mac
+    pub keyboard: Option<Value>, // None: deleted on the other Mac
+}
+
+pub struct Merged {
+    pub value: Value,
+    pub conflicts: Vec<Conflict>, // the merged value holds this Mac's side for these until the user decides
+}
+
+// three-way merge of one json object's keys: a key changed on one side takes that side; changed the same way on both is
+// fine; changed differently on both is a conflict
+fn merge_keys(base: &Map<String, Value>, local: &Map<String, Value>, keyboard: &Map<String, Value>, out: &mut Map<String, Value>, conflicts: &mut Vec<Conflict>) {
+    let mut names: Vec<&String> = local.keys().chain(keyboard.keys()).chain(base.keys()).collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let (b, l, k) = (base.get(name), local.get(name), keyboard.get(name));
+        let take = if l == k {
+            l
+        } else if l == b {
+            k
+        } else if k == b {
+            l
+        } else {
+            conflicts.push(Conflict { name: name.clone(), local: l.cloned(), keyboard: k.cloned() });
+            l
+        };
+        if let Some(v) = take {
+            out.insert(name.clone(), v.clone());
+        }
+    }
+}
+
+fn object(v: &Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap_or_default()
+}
+
+// profiles.json: { "version": 1, "profiles": { name: profile } }. Merged per profile; the other top-level keys are
+// merged as wholes. A missing base (first sync on this Mac) counts as empty, so profiles only one side has are kept
+pub fn merge_profiles(base: Option<&Value>, local: &Value, keyboard: &Value) -> Merged {
+    let empty = Value::Object(Map::new());
+    let base = base.unwrap_or(&empty);
+    let mut conflicts = Vec::new();
+
+    let mut top = Map::new();
+    let strip = |v: &Value| {
+        let mut m = object(v);
+        m.remove("profiles");
+        m
+    };
+    merge_keys(&strip(base), &strip(local), &strip(keyboard), &mut top, &mut conflicts);
+    for c in conflicts.iter_mut() {
+        c.name = format!("({})", c.name); // a top-level setting, not a profile
+    }
+
+    let mut profiles = Map::new();
+    let section = |v: &Value| v.get("profiles").map(object).unwrap_or_default();
+    merge_keys(&section(base), &section(local), &section(keyboard), &mut profiles, &mut conflicts);
+    top.insert("profiles".to_string(), Value::Object(profiles));
+    Merged { value: Value::Object(top), conflicts }
+}
+
+// applies the user's choices to a merge: for each conflict name, true keeps the keyboard's side
+pub fn resolve_profiles(merged: &mut Value, conflicts: &[Conflict], keep_keyboard: &dyn Fn(&str) -> bool) {
+    for c in conflicts {
+        if !keep_keyboard(&c.name) {
+            continue; // the merge already holds this Mac's side
+        }
+        let (map, key) = match c.name.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
+            Some(top) => (merged.as_object_mut(), top.to_string()),
+            None => (merged.get_mut("profiles").and_then(|p| p.as_object_mut()), c.name.clone()),
+        };
+        if let Some(map) = map {
+            match &c.keyboard {
+                Some(v) => {
+                    map.insert(key, v.clone());
+                }
+                None => {
+                    map.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+// profiles-history.json: { name: [ { "savedAt": ..., "profile": {...} }, ... ] }, oldest first. Each entry is kept if
+// both sides have it, or if it's new on one side; one that the other side removed (Revert to Previous pops it) stays
+// gone. Never a conflict. Each list is then sorted by savedAt and cut to the newest `limit`
+pub fn merge_history(base: Option<&Value>, local: &Value, keyboard: &Value, limit: usize) -> Value {
+    let empty = Value::Object(Map::new());
+    let (base, local, keyboard) = (object(base.unwrap_or(&empty)), object(local), object(keyboard));
+    let list = |m: &Map<String, Value>, name: &str| -> Vec<Value> { m.get(name).and_then(|v| v.as_array()).cloned().unwrap_or_default() };
+
+    let mut names: Vec<&String> = local.keys().chain(keyboard.keys()).collect();
+    names.sort();
+    names.dedup();
+    let mut out = Map::new();
+    for name in names {
+        let (b, l, k) = (list(&base, name), list(&local, name), list(&keyboard, name));
+        let mut entries: Vec<Value> = Vec::new();
+        for e in l.iter().chain(k.iter()) {
+            if entries.contains(e) {
+                continue;
+            }
+            let in_both = l.contains(e) && k.contains(e);
+            if in_both || !b.contains(e) {
+                entries.push(e.clone());
+            }
+        }
+        entries.sort_by(|a, b| a.get("savedAt").and_then(|v| v.as_str()).cmp(&b.get("savedAt").and_then(|v| v.as_str())));
+        let start = entries.len().saturating_sub(limit);
+        let entries = entries.split_off(start);
+        if !entries.is_empty() {
+            out.insert(name.clone(), Value::Array(entries));
+        }
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decisions() {
+        assert_eq!(decide(None, None, None), Action::Nothing);
+        assert_eq!(decide(Some(1), None, Some(1)), Action::Push);
+        assert_eq!(decide(None, Some(1), None), Action::Pull);
+        assert_eq!(decide(Some(1), Some(1), Some(0)), Action::InSync);
+        assert_eq!(decide(Some(1), Some(2), Some(1)), Action::Pull); // only the keyboard changed
+        assert_eq!(decide(Some(2), Some(1), Some(1)), Action::Push); // only this Mac changed
+        assert_eq!(decide(Some(2), Some(3), Some(1)), Action::Merge); // both changed
+        assert_eq!(decide(Some(2), Some(3), None), Action::Merge); // first sync on this Mac
+    }
+
+    fn profiles(pairs: &[(&str, i64)]) -> Value {
+        let mut m = Map::new();
+        for (n, v) in pairs {
+            m.insert(n.to_string(), json!({ "label": v }));
+        }
+        json!({ "version": 1, "profiles": Value::Object(m) })
+    }
+
+    #[test]
+    fn profiles_merge_without_conflict() {
+        let base = profiles(&[("A", 1), ("B", 1), ("C", 1)]);
+        let local = profiles(&[("A", 2), ("B", 1), ("C", 1), ("D", 1)]); // edited A, added D
+        let keyboard = profiles(&[("A", 1), ("B", 3)]); // edited B, deleted C
+        let m = merge_profiles(Some(&base), &local, &keyboard);
+        assert!(m.conflicts.is_empty());
+        assert_eq!(m.value, profiles(&[("A", 2), ("B", 3), ("D", 1)]));
+    }
+
+    #[test]
+    fn profiles_conflict_and_resolve() {
+        let base = profiles(&[("A", 1), ("B", 1)]);
+        let local = profiles(&[("A", 2), ("B", 1)]);
+        let keyboard = profiles(&[("A", 3)]); // A edited differently, B deleted on the other Mac
+        let mut m = merge_profiles(Some(&base), &local, &keyboard);
+        assert_eq!(m.conflicts.len(), 1);
+        assert_eq!(m.conflicts[0].name, "A");
+        assert_eq!(m.value, profiles(&[("A", 2)])); // this Mac's side until decided; B's deletion merges cleanly
+        resolve_profiles(&mut m.value, &m.conflicts, &|name| name == "A");
+        assert_eq!(m.value, profiles(&[("A", 3)]));
+    }
+
+    #[test]
+    fn profiles_first_sync_keeps_both_sides() {
+        let local = profiles(&[("A", 1), ("B", 1)]);
+        let keyboard = profiles(&[("B", 2), ("C", 1)]);
+        let m = merge_profiles(None, &local, &keyboard);
+        assert_eq!(m.conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["B"]);
+        assert_eq!(m.value, profiles(&[("A", 1), ("B", 1), ("C", 1)]));
+    }
+
+    fn entry(at: &str) -> Value {
+        json!({ "savedAt": at, "profile": { "label": at } })
+    }
+
+    #[test]
+    fn history_merge() {
+        let base = json!({ "A": [entry("1"), entry("2")] });
+        let local = json!({ "A": [entry("1")] }); // reverted: popped 2
+        let keyboard = json!({ "A": [entry("1"), entry("2"), entry("3")], "B": [entry("4")] }); // added 3, and B
+        let m = merge_history(Some(&base), &local, &keyboard, 5);
+        assert_eq!(m, json!({ "A": [entry("1"), entry("3")], "B": [entry("4")] }));
+    }
+
+    #[test]
+    fn history_limit() {
+        let local = json!({ "A": [entry("1"), entry("2"), entry("3")] });
+        let keyboard = json!({ "A": [entry("4"), entry("5"), entry("6")] });
+        let m = merge_history(None, &local, &keyboard, 5);
+        assert_eq!(m, json!({ "A": [entry("2"), entry("3"), entry("4"), entry("5"), entry("6")] }));
+    }
+}

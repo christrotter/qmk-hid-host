@@ -8,6 +8,7 @@ mod data_type;
 mod keyboard;
 mod profiles;
 mod providers;
+mod sync;
 
 use config::load_config;
 use keyboard::Keyboard;
@@ -79,6 +80,8 @@ fn get_providers(
         MediaProvider::new(host_to_device_sender.clone()),
         RelayProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone()),
         AppSenseProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone(), config::profiles_path()),
+        // the host files that travel with the keyboard (profiles, history, config), see sync/mod.rs
+        sync::SyncProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone(), config::config_dir()),
     ];
 }
 
@@ -93,6 +96,8 @@ fn get_providers(
         // LayoutProvider::new(host_to_device_sender.clone()),
         RelayProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone()),
         AppSenseProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone(), config::profiles_path()),
+        // the host files that travel with the keyboard (profiles, history, config), see sync/mod.rs
+        sync::SyncProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone(), config::config_dir()),
     ];
 }
 

@@ -39,6 +39,15 @@ pub struct Device {
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
+// the folder holding the config, and the files that sit next to it
+pub fn config_dir() -> PathBuf {
+    let path = CONFIG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("./qmk-hid-host.json"));
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 // app profiles live next to the config file
 pub fn profiles_path() -> PathBuf {
     CONFIG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("./qmk-hid-host.json")).with_file_name("profiles.json")
