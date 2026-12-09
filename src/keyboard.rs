@@ -357,6 +357,10 @@ fn post_wled_state(name: &String, payload: &serde_json::Value) {
     }
 }
 
+// a write is tried this many times, WRITE_RETRY_DELAY apart, before the device counts as gone (issue 33)
+const WRITE_TRIES: u32 = 3;
+const WRITE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
 fn start_write(
     name: &String,
     device: HidDevice,
@@ -376,8 +380,24 @@ fn start_write(
 
             // Use try_recv() to prevent blocking indefinitely
             if let Ok(mut received) = host_to_device_receiver.try_recv() {
-                // Process data...
-                match device.write(received.as_mut()) {
+                // one failed write isn't taken for a disconnect (issue 33): reconnecting takes ~6s, long enough for the
+                // keyboard to miss its heartbeat. the packet is sent again, and only WRITE_TRIES failures in a row drop
+                // the device; a real unplug fails every try (and the read thread notices too)
+                let mut result = device.write(received.as_mut());
+                let mut tries = 1;
+                while let Err(err) = &result {
+                    if tries >= WRITE_TRIES || terminate_flag.load(Relaxed) {
+                        break;
+                    }
+                    tracing::warn!("{:?}: write failed ({}), trying again ({}/{})", name, err, tries + 1, WRITE_TRIES);
+                    std::thread::sleep(WRITE_RETRY_DELAY);
+                    tries += 1;
+                    result = device.write(received.as_mut());
+                }
+                if tries > 1 && result.is_ok() {
+                    tracing::warn!("{:?}: write went through on try {}", name, tries);
+                }
+                match result {
                     Ok(bytes_written) => {
                         // tracing::info!("{:?}: successfully wrote {} bytes", name, bytes_written);
                         // tracing::info!("{:?}: successfully wrote :{:?}", name, received);
