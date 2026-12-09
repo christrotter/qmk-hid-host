@@ -13,6 +13,7 @@ pub const SUBTYPE_BEGIN: u8 = 0x01;
 pub const SUBTYPE_ENTRIES: u8 = 0x02;
 pub const SUBTYPE_COMMIT: u8 = 0x03;
 pub const SUBTYPE_ACK: u8 = 0x04;
+pub const SUBTYPE_KEYCODE: u8 = 0x06;
 const PROTOCOL_VERSION: u8 = 1;
 const SOURCE_ID: [u8; 2] = [0xBA, 0xCE]; // the AppSense provider's
 const LABEL_LEN: usize = 8;
@@ -166,9 +167,12 @@ const MOD_WRAPPERS: &[(&str, u16)] = &[
     ("HYPR", 0x0F00),
 ];
 
-// a QMK keycode name with modifier wrappers (LGUI(LSFT(KC_P))), or a number. The keymap's custom keycodes aren't
-// known here: their numbers move whenever the keymap's enum changes
-pub fn keycode(text: &str) -> Result<u16, String> {
+// the keymap's own keycodes (ALT_TAB, KC_FINDER, ...) by name, as the keyboard reported them; their numbers move
+// whenever the keymap's enum changes, so they're asked for on every connect
+pub type CustomKeycodes = HashMap<String, u16>;
+
+// a QMK keycode name with modifier wrappers (LGUI(LSFT(KC_P))), one of the keyboard's custom keycodes, or a number
+pub fn keycode(text: &str, custom: &CustomKeycodes) -> Result<u16, String> {
     let s = text.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return u16::from_str_radix(hex, 16).map_err(|_| format!("bad number {s}"));
@@ -183,13 +187,14 @@ pub fn keycode(text: &str) -> Result<u16, String> {
             .find(|(n, _)| *n == wrapper)
             .map(|(_, m)| *m)
             .ok_or_else(|| format!("unknown modifier {wrapper} in {s}"))?;
-        return Ok(mods | keycode(&s[open + 1..s.len() - 1])?);
+        return Ok(mods | keycode(&s[open + 1..s.len() - 1], custom)?);
     }
     keycodes::KEYCODES
         .iter()
         .find(|(n, _)| *n == s)
         .map(|(_, v)| *v)
-        .ok_or_else(|| format!("unknown keycode {s} (custom keycodes aren't supported yet)"))
+        .or_else(|| custom.get(s).copied())
+        .ok_or_else(|| format!("unknown keycode {s} (not a QMK keycode, and the keyboard didn't list it as one of its own)"))
 }
 
 fn entry(slot: u8, keycode: u16, led: (u8, u8)) -> [u8; 8] {
@@ -197,7 +202,7 @@ fn entry(slot: u8, keycode: u16, led: (u8, u8)) -> [u8; 8] {
 }
 
 // one slot's entries: a key gives one, an encoder one per direction it sets
-fn slot_entries(name: &str, spec: &SlotSpec) -> Result<Vec<[u8; 8]>, String> {
+fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<Vec<[u8; 8]>, String> {
     let led = spec.led.as_ref().map(colour).transpose()?.unwrap_or(NO_COLOUR);
     if let Some((_, slot)) = KEY_SLOTS.iter().find(|(n, _)| *n == name) {
         if spec.ccw.is_some() || spec.cw.is_some() {
@@ -206,7 +211,7 @@ fn slot_entries(name: &str, spec: &SlotSpec) -> Result<Vec<[u8; 8]>, String> {
         if spec.keycode.is_none() && spec.led.is_none() {
             return Err("needs a keycode or a led".into());
         }
-        let kc = spec.keycode.as_deref().map(keycode).transpose()?.unwrap_or(KC_TRNS);
+        let kc = spec.keycode.as_deref().map(|k| keycode(k, custom)).transpose()?.unwrap_or(KC_TRNS);
         return Ok(vec![entry(*slot, kc, led)]);
     }
     if let Some(index) = ENCODERS.iter().position(|n| *n == name) {
@@ -217,7 +222,7 @@ fn slot_entries(name: &str, spec: &SlotSpec) -> Result<Vec<[u8; 8]>, String> {
         let mut entries = vec![];
         for (dir, kc) in [(0, &spec.ccw), (1, &spec.cw)] {
             if let Some(kc) = kc {
-                entries.push(entry(base + dir, keycode(kc)?, NO_COLOUR));
+                entries.push(entry(base + dir, keycode(kc, custom)?, NO_COLOUR));
             }
         }
         if entries.is_empty() {
@@ -243,7 +248,7 @@ impl Profiles {
 
     // Loads the file. A profile or slot with a mistake is skipped with a warning, so one typo doesn't drop the rest;
     // a file that isn't valid JSON, or of another version, is an error.
-    pub fn load(path: &Path) -> Result<Self, String> {
+    pub fn load(path: &Path, custom: &CustomKeycodes) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
         let file: File = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         if file.version != 1 {
@@ -272,7 +277,7 @@ impl Profiles {
             };
             let mut entries = vec![];
             for (slot, slot_spec) in &spec.slots {
-                match slot_entries(slot, slot_spec) {
+                match slot_entries(slot, slot_spec, custom) {
                     Ok(mut e) => entries.append(&mut e),
                     Err(e) => tracing::warn!("profiles: {name}: {slot}: {e}; skipped"),
                 }
@@ -352,17 +357,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{}.json", json.len()));
         std::fs::write(&path, json).unwrap();
-        Profiles::load(&path).unwrap()
+        Profiles::load(&path, &CustomKeycodes::new()).unwrap()
     }
 
     #[test]
     fn keycodes() {
-        assert_eq!(keycode("KC_A"), Ok(0x0004));
-        assert_eq!(keycode("LGUI(LALT(KC_LSFT))"), Ok(0x0CE1));
-        assert_eq!(keycode("LGUI(KC_TILD)"), Ok(0x0A35));
-        assert_eq!(keycode("0x0835"), Ok(0x0835));
-        assert!(keycode("ALT_TAB").is_err());
-        assert!(keycode("XYZ(KC_A)").is_err());
+        let none = CustomKeycodes::new();
+        assert_eq!(keycode("KC_A", &none), Ok(0x0004));
+        assert_eq!(keycode("LGUI(LALT(KC_LSFT))", &none), Ok(0x0CE1));
+        assert_eq!(keycode("LGUI(KC_TILD)", &none), Ok(0x0A35));
+        assert_eq!(keycode("0x0835", &none), Ok(0x0835));
+        assert!(keycode("ALT_TAB", &none).is_err());
+        assert!(keycode("XYZ(KC_A)", &none).is_err());
+        let custom = CustomKeycodes::from([("ALT_TAB".to_string(), 0x7E42)]);
+        assert_eq!(keycode("ALT_TAB", &custom), Ok(0x7E42));
+        assert_eq!(keycode("LSFT(ALT_TAB)", &custom), Ok(0x7E42 | 0x0200));
     }
 
     // the same bytes as claude-tools/app-profile-push.swift --dry-run in the firmware, which the keyboard accepted
@@ -411,7 +420,7 @@ mod dist_tests {
     // the profiles install.sh copies for a new install: today's four app layers, every slot valid
     #[test]
     fn dist_profiles_load() {
-        let p = Profiles::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/profiles.json"))).unwrap();
+        let p = Profiles::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/profiles.json")), &CustomKeycodes::new()).unwrap();
         assert_eq!(p.profiles.len(), 4);
         assert!(p.profiles.iter().all(|p| p.entries.len() == 1));
     }

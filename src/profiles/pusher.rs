@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::broadcast;
 
-use super::{packets, Focus, Profiles, PROFILE_TYPE, SUBTYPE_ACK};
+use super::{packets, CustomKeycodes, Focus, Profiles, PROFILE_TYPE, SUBTYPE_ACK, SUBTYPE_KEYCODE};
 
 const ACK_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_ATTEMPTS: u32 = 3;
@@ -59,6 +59,7 @@ struct Worker {
     focus: Focus,
     delivered: Option<(Option<String>, u64)>, // profile name (None = no profile) and file version last acked
     generation: u16,
+    custom: CustomKeycodes, // the keyboard's own keycodes, asked for on every connect
 }
 
 impl Worker {
@@ -75,6 +76,7 @@ impl Worker {
             focus: Focus::default(),
             delivered: None,
             generation: seed as u16,
+            custom: CustomKeycodes::new(),
         }
     }
 
@@ -96,6 +98,9 @@ impl Worker {
                     Request::Connected => force = true,
                 }
             }
+            if force {
+                self.fetch_custom_keycodes();
+            }
             self.reload_if_changed();
             if let Some(next) = self.push(force, &rx) {
                 pending = Some(next);
@@ -113,7 +118,7 @@ impl Worker {
                 tracing::info!("profiles: no {} ; every app gets the empty profile", self.path.display());
                 self.profiles = Profiles::empty();
             }
-            Some(_) => match Profiles::load(&self.path) {
+            Some(_) => match Profiles::load(&self.path, &self.custom) {
                 Ok(p) => {
                     tracing::info!("profiles: loaded {} profiles from {}", p.profiles.len(), self.path.display());
                     self.profiles = p;
@@ -125,6 +130,49 @@ impl Worker {
         }
         self.loaded = modified;
         self.file_version += 1;
+    }
+
+    // asks the keyboard for its custom keycodes, one per request (firmware 3.0.0 and later). A changed list reloads the
+    // profiles, since their keycodes were resolved with the old one. A keyboard that doesn't answer keeps the old list
+    fn fetch_custom_keycodes(&mut self) {
+        let mut custom = CustomKeycodes::new();
+        let mut index: u8 = 0;
+        loop {
+            self.generation = self.generation.wrapping_add(1);
+            while self.acks.try_recv().map(|_| true).unwrap_or_else(|e| matches!(e, broadcast::error::TryRecvError::Lagged(_))) {}
+            let mut request = vec![0u8; 32];
+            request[0..2].copy_from_slice(&super::SOURCE_ID);
+            request[2] = PROFILE_TYPE;
+            request[3] = SUBTYPE_KEYCODE;
+            request[4..6].copy_from_slice(&self.generation.to_be_bytes());
+            request[6] = index;
+            if self.host_to_device.send(request).is_err() {
+                return;
+            }
+            let Some(reply) = wait_reply(&mut self.acks, SUBTYPE_KEYCODE, self.generation) else {
+                if index == 0 {
+                    tracing::info!("profiles: the keyboard didn't list its custom keycodes (firmware older than 3.0.0?)");
+                } else {
+                    tracing::warn!("profiles: no reply for custom keycode {index}; keeping the list from before");
+                }
+                return;
+            };
+            let count = reply[7];
+            if reply[6] != index || index >= count {
+                break;
+            }
+            let name: String = reply[10..].iter().take_while(|b| **b != 0).map(|b| *b as char).collect();
+            custom.insert(name, u16::from_be_bytes([reply[8], reply[9]]));
+            index += 1;
+            if index >= count {
+                break;
+            }
+        }
+        if custom != self.custom {
+            tracing::info!("profiles: the keyboard has {} custom keycodes", custom.len());
+            self.custom = custom;
+            self.loaded = None; // reload with the new list
+        }
     }
 
     // pushes the focused app's profile unless it's already on the keyboard. Returns a request that arrived while
@@ -147,7 +195,7 @@ impl Worker {
                     return None;
                 }
             }
-            match wait_ack(&mut self.acks, self.generation) {
+            match wait_reply(&mut self.acks, SUBTYPE_ACK, self.generation).map(|d| d[6]) {
                 Some(ACK_APPLIED) | Some(ACK_STAGED) => {
                     tracing::info!("profiles: {:?} -> {shown}", self.focus);
                     self.delivered = Some(key);
@@ -171,14 +219,14 @@ impl Worker {
 
 }
 
-// the keyboard's ack for this generation, or None after ACK_TIMEOUT
-fn wait_ack(acks: &mut broadcast::Receiver<Vec<u8>>, generation: u16) -> Option<u8> {
+// the keyboard's reply of this subtype (an ack, or a custom keycode) for this generation, or None after ACK_TIMEOUT
+fn wait_reply(acks: &mut broadcast::Receiver<Vec<u8>>, subtype: u8, generation: u16) -> Option<Vec<u8>> {
     let deadline = Instant::now() + ACK_TIMEOUT;
     while Instant::now() < deadline {
         match acks.try_recv() {
             Ok(d) => {
-                if d.len() >= 9 && d[2] == PROFILE_TYPE && d[3] == SUBTYPE_ACK && u16::from_be_bytes([d[4], d[5]]) == generation {
-                    return Some(d[6]);
+                if d.len() >= 32 && d[2] == PROFILE_TYPE && d[3] == subtype && u16::from_be_bytes([d[4], d[5]]) == generation {
+                    return Some(d);
                 }
             }
             Err(broadcast::error::TryRecvError::Empty) => std::thread::sleep(ACK_POLL),
