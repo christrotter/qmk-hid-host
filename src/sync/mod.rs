@@ -35,9 +35,18 @@ const HISTORY: &str = "profiles-history.json";
 const HISTORY_LIMIT: usize = 5; // versions per profile; the menu-bar app's ProfileHistory.limit matches
 const WHOLE_FILE: &str = "(whole file)";
 
-const TICK: Duration = Duration::from_secs(2); // how often the files are checked for changes
-const DEBOUNCE: Duration = Duration::from_secs(5); // a changed file is backed up this long after its last change
-const RETRY: Duration = Duration::from_secs(30); // after no reply or an error, before trying again
+const TICK: Duration = Duration::from_millis(500); // how often the files are checked for changes
+// a changed file is backed up this long after its last change. the menu-bar app writes profiles.json and its history
+// within milliseconds of each other, so they still go in one sync
+const DEBOUNCE: Duration = Duration::from_millis(1500);
+// after no reply or an error, the next try waits RETRY_FIRST, doubling with each failure in a row up to RETRY_MAX. a
+// keyboard that's briefly busy or still mounting after a replug is tried again in a second; one that keeps failing (an
+// older firmware that never answers, a failing chip) isn't asked, or written to, every second
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+// packets between checks, mid-push, that this Mac's copy hasn't changed again; a changed one drops the push (each check
+// reads and checksums the file, a few KB)
+const RECHECK_EVERY: usize = 10;
 
 enum Event {
     Connected,
@@ -91,6 +100,7 @@ struct Worker {
     connected: bool,
     check_all: bool,             // compare every file at the next chance (after a connect)
     retry_at: Option<Instant>,   // after a failure, nothing is tried before this
+    retry_wait: Duration,        // the wait after the next failure
     seen: HashMap<String, (Option<u32>, Instant)>, // each file's checksum and when it was first seen that way
     pending: Option<Pending>,
     last_pull: Option<PullInfo>,
@@ -105,13 +115,24 @@ fn file_mtime(path: &std::path::Path) -> u32 {
         .unwrap_or(0)
 }
 
+// when a file changed, from its mtime: a save made during a sync is only noticed once it ends, and is already old by
+// then, so it shouldn't wait the whole DEBOUNCE again
+fn changed_at(path: &std::path::Path, now: Instant) -> Instant {
+    let age = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .unwrap_or(Duration::ZERO);
+    now.checked_sub(age).unwrap_or(now)
+}
+
 fn pretty(value: &serde_json::Value) -> Vec<u8> {
     serde_json::to_vec_pretty(value).unwrap_or_default()
 }
 
 impl Worker {
     fn new(client: Client, store: Store) -> Self {
-        Worker { client, store, connected: false, check_all: false, retry_at: None, seen: HashMap::new(), pending: None, last_pull: None }
+        Worker { client, store, connected: false, check_all: false, retry_at: None, retry_wait: RETRY_FIRST, seen: HashMap::new(), pending: None, last_pull: None }
     }
 
     fn status(&self, state: &str, detail: String) {
@@ -157,6 +178,7 @@ impl Worker {
                     self.connected = true;
                     self.check_all = true;
                     self.retry_at = None;
+                    self.retry_wait = RETRY_FIRST;
                 }
                 Ok(Event::Disconnected) => self.connected = false,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -173,7 +195,7 @@ impl Worker {
             let crc = self.store.read_local(file).map(|d| crc32(&d));
             let entry = self.seen.entry(file.to_string()).or_insert((crc, now));
             if entry.0 != crc {
-                *entry = (crc, now);
+                *entry = (crc, changed_at(&self.store.local_path(file), now));
             }
         }
         if !self.connected || self.retry_at.is_some_and(|t| now < t) {
@@ -181,16 +203,27 @@ impl Worker {
         }
         let result = self.work(now);
         match result {
-            Ok(()) => self.retry_at = None,
+            Ok(()) => {
+                self.retry_at = None;
+                self.retry_wait = RETRY_FIRST;
+            }
+            // not a failure: the next pass, once the new save has settled, syncs the latest under a new SYNC_BEGIN
+            Err(Error::Superseded) => {
+                self.retry_at = None;
+                self.retry_wait = RETRY_FIRST;
+                tracing::info!("sync: a file changed again mid-sync; starting over with the latest");
+                self.status("syncing", "changed again, starting over".to_string());
+            }
             Err(e) => {
                 let state = match &e {
                     Error::NoReply => "offline",
                     Error::Status(5, _) => "no-storage",
                     _ => "error",
                 };
-                tracing::warn!("sync: {e}; trying again in {}s", RETRY.as_secs());
+                tracing::warn!("sync: {e}; trying again in {}s", self.retry_wait.as_secs());
                 self.status(state, e.to_string());
-                self.retry_at = Some(now + RETRY);
+                self.retry_at = Some(now + self.retry_wait);
+                self.retry_wait = (self.retry_wait * 2).min(RETRY_MAX);
             }
         }
     }
@@ -250,11 +283,28 @@ impl Worker {
             }
         }
         if moving {
-            self.client.sync_end(result.is_ok());
+            self.end_sync(&result);
         }
         result?;
         self.check_all = false;
         tracing::debug!("sync: keyboard {} of {} KB used", info.used_kb, info.total_kb);
+        Ok(())
+    }
+
+    // a dropped sync gets no SYNC_END: the next pass's SYNC_BEGIN restarts the fins' bar, rather than them showing it
+    // done or failed. (should the next pass take more than 10 s to start, the keyboard counts it as failed)
+    fn end_sync(&mut self, result: &Result<(), Error>) {
+        if !matches!(result, Err(Error::Superseded)) {
+            self.client.sync_end(result.is_ok());
+        }
+    }
+
+    // this Mac's copy changed since the plan was made from it, so pushing, pulling or merging now would use or
+    // overwrite an out-of-date copy
+    fn stale(&self, file: &str, planned: Option<u32>) -> Result<(), Error> {
+        if self.store.read_local(file).as_deref().map(crc32) != planned {
+            return Err(Error::Superseded);
+        }
         Ok(())
     }
 
@@ -281,10 +331,14 @@ impl Worker {
                 }
                 self.status("synced", format!("{file} is up to date"));
             }
-            Action::Push => self.push(file, &local.unwrap())?,
+            Action::Push => {
+                self.stale(file, local_crc)?;
+                self.push(file, &local.unwrap())?
+            }
             Action::Pull => {
                 let meta = meta.unwrap();
                 let data = self.client.get(file, &meta, &mut |_| {})?;
+                self.stale(file, local_crc)?;
                 self.store.replace_local(file, &data, "pull").map_err(|e| Error::Status(4, format!("couldn't write {file}: {e}")))?;
                 self.store.set_synced(file, &data, meta.crc, meta.generation);
                 tracing::info!("sync: pulled {file} from the keyboard (written by {})", meta.writer);
@@ -296,6 +350,7 @@ impl Worker {
             Action::Merge => {
                 let meta = meta.unwrap();
                 let keyboard = self.client.get(file, &meta, &mut |_| {})?;
+                self.stale(file, local_crc)?;
                 self.merge(file, local.unwrap(), keyboard, meta)?;
             }
         }
@@ -306,7 +361,14 @@ impl Worker {
         self.status("syncing", format!("{file} to the keyboard"));
         let mtime = file_mtime(&self.store.local_path(file));
         let machine = self.store.state.machine.clone();
-        let generation = self.client.put(file, data, mtime, &machine, &mut |_| {})?;
+        // drop the push if this Mac's copy changes under it: what's being sent is already out of date
+        let (path, want) = (self.store.local_path(file), crc32(data));
+        let mut packets = 0usize;
+        let mut unchanged = |_: usize| {
+            packets += 1;
+            packets % RECHECK_EVERY != 0 || std::fs::read(&path).ok().map(|d| crc32(&d)) == Some(want)
+        };
+        let generation = self.client.put(file, data, mtime, &machine, &mut unchanged)?;
         self.store.set_synced(file, data, crc32(data), generation);
         tracing::info!("sync: backed up {file} to the keyboard ({} bytes, generation {generation})", data.len());
         self.status("synced", format!("{file} backed up"));
@@ -367,7 +429,7 @@ impl Worker {
             let local = self.store.read_local(&p.file).unwrap_or_default();
             self.client.sync_begin(local.len() as u32, 0);
             let result = self.push(&p.file, &local);
-            self.client.sync_end(result.is_ok());
+            self.end_sync(&result);
             return result;
         }
         let mut merged = p.merged.clone();
@@ -375,7 +437,7 @@ impl Worker {
         let merged = pretty(&merged);
         self.client.sync_begin(merged.len() as u32, 0);
         let result = self.finish_merge(&p.file, &merged);
-        self.client.sync_end(result.is_ok());
+        self.end_sync(&result);
         result
     }
 }

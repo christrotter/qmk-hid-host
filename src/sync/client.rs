@@ -19,7 +19,7 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(3); // a commit reads the
 const BUSY_WAIT: Duration = Duration::from_millis(20);
 const POLL: Duration = Duration::from_millis(2);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 enum Sub {
     Info = 1,
@@ -27,6 +27,7 @@ enum Sub {
     Begin = 4,
     Data = 5,
     Commit = 6,
+    Abort = 7,
     Read = 8,
     SyncBegin = 0x0B,
     SyncEnd = 0x0C,
@@ -47,6 +48,7 @@ pub enum Error {
     NoReply,            // no keyboard, or one with older firmware
     Status(u8, String), // the keyboard answered with an error
     Checksum,           // a read didn't match the file's checksum
+    Superseded,         // this Mac's copy changed mid-sync, so the sync was dropped to start again with the latest
 }
 
 impl std::fmt::Display for Error {
@@ -55,6 +57,7 @@ impl std::fmt::Display for Error {
             Error::NoReply => write!(f, "no reply from the keyboard"),
             Error::Status(_, what) => write!(f, "{what}"),
             Error::Checksum => write!(f, "read back with the wrong checksum"),
+            Error::Superseded => write!(f, "changed again mid-sync"),
         }
     }
 }
@@ -148,6 +151,7 @@ impl Client {
                 }
             }
         }
+        tracing::warn!("sync: no reply to {sub:?} within {}s", REQUEST_DEADLINE.as_secs());
         Err(Error::NoReply)
     }
 
@@ -188,8 +192,9 @@ impl Client {
         Ok(Some(Meta { size: get32(&r, 6), crc: get32(&r, 10), mtime: get32(&r, 14), generation: get32(&r, 18), writer }))
     }
 
-    // writes the whole file; the keyboard keeps the previous one as name~1. Returns the new generation
-    pub fn put(&mut self, name: &str, data: &[u8], mtime: u32, writer: &str, progress: &mut dyn FnMut(usize)) -> Result<u32, Error> {
+    // writes the whole file; the keyboard keeps the previous one as name~1. Returns the new generation. keep_going is
+    // asked after each packet; false drops the unfinished write (ABORT), and the keyboard keeps the file it had
+    pub fn put(&mut self, name: &str, data: &[u8], mtime: u32, writer: &str, keep_going: &mut dyn FnMut(usize) -> bool) -> Result<u32, Error> {
         let size = data.len() as u32;
         Self::check(self.request(Sub::Begin, |p| {
             put32(p, 6, size);
@@ -207,7 +212,10 @@ impl Client {
                 Self::check(r.clone(), &format!("write {name} at {offset}"))?;
             }
             offset = get24(&r, 6) as usize; // where the keyboard wants the next packet
-            progress(offset);
+            if !keep_going(offset) {
+                let _ = self.request(Sub::Abort, |_| {}); // a write left unfinished is dropped after 10 s anyway
+                return Err(Error::Superseded);
+            }
         }
         let crc = crc32(data);
         let r = Self::check(self.request(Sub::Commit, |p| {

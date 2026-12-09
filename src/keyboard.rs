@@ -360,6 +360,11 @@ fn post_wled_state(name: &String, payload: &serde_json::Value) {
 // a write is tried this many times, WRITE_RETRY_DELAY apart, before the device counts as gone (issue 33)
 const WRITE_TRIES: u32 = 3;
 const WRITE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+// how often the write thread looks for a packet: often while packets are flowing, so a file sync (one request in flight,
+// each waiting for its reply) isn't paced by this sleep, and slowly when idle, to keep wakeups down
+const WRITE_POLL_BUSY: Duration = Duration::from_millis(1);
+const WRITE_POLL_IDLE: Duration = Duration::from_millis(10);
+const WRITE_BUSY_FOR: Duration = Duration::from_millis(100); // busy polling lasts this long after the last packet
 
 fn start_write(
     name: &String,
@@ -373,13 +378,18 @@ fn start_write(
     let mut host_to_device_receiver = host_to_device_sender.subscribe();
 
     std::thread::spawn(move || {
+        let mut last_packet: Option<std::time::Instant> = None;
         // if the terminate_flag is true, thread exits
         while !terminate_flag.load(Relaxed) {
-            tracing::debug!("{:?}: waiting for data to send...", name);
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            let busy = last_packet.is_some_and(|t| t.elapsed() < WRITE_BUSY_FOR);
+            if !busy {
+                tracing::debug!("{:?}: waiting for data to send...", name);
+            }
+            std::thread::sleep(if busy { WRITE_POLL_BUSY } else { WRITE_POLL_IDLE });
 
             // Use try_recv() to prevent blocking indefinitely
             if let Ok(mut received) = host_to_device_receiver.try_recv() {
+                last_packet = Some(std::time::Instant::now());
                 // one failed write isn't taken for a disconnect (issue 33): reconnecting takes ~6s, long enough for the
                 // keyboard to miss its heartbeat. the packet is sent again, and only WRITE_TRIES failures in a row drop
                 // the device; a real unplug fails every try (and the read thread notices too)
@@ -431,7 +441,7 @@ fn start_read(
     std::thread::spawn(move || {
         while !terminate_flag.load(Relaxed) {
             tracing::debug!("{:?}: waiting for data from keyboard...", name);
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            // no sleep: read_timeout waits for the next packet, and a sleep here would delay every reply (file sync)
 
             // Set a timeout for device.read or use a non-blocking approach if available
             match device.read_timeout(data.as_mut(), 100) {
