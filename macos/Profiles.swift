@@ -26,10 +26,10 @@ let editorSlots: [Slot] = [
     Slot(name: "R_RING", title: "Right ring", base: "app switcher", encoder: true),
 ]
 
-/// QMK's colour names (quantum/color.h), as the host knows them.
+/// QMK's colour names (quantum/color.h), as the host knows them, alphabetical so the popups are easy to scan.
 let colourNames = [
-    "RED", "CORAL", "ORANGE", "GOLDENROD", "GOLD", "YELLOW", "CHARTREUSE", "GREEN", "SPRINGGREEN", "TURQUOISE",
-    "TEAL", "CYAN", "AZURE", "BLUE", "PURPLE", "MAGENTA", "PINK", "WHITE",
+    "AZURE", "BLUE", "CHARTREUSE", "CORAL", "CYAN", "GOLD", "GOLDENROD", "GREEN", "MAGENTA", "ORANGE", "PINK",
+    "PURPLE", "RED", "SPRINGGREEN", "TEAL", "TURQUOISE", "WHITE", "YELLOW",
 ]
 
 /// What was picked to customize: an app, and the active tab's site when it's a browser.
