@@ -7,6 +7,8 @@ use std::thread;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+use crate::profiles::pusher::ProfilePusher;
+use crate::profiles::Focus;
 use crate::providers::_base::Provider;
 
 // ============================================================================
@@ -25,7 +27,9 @@ pub struct AppSenseProvider {
     active_app: Arc<Mutex<String>>,
     running: Arc<Mutex<bool>>,
     thread_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
-    host_to_device_sender: broadcast::Sender<Vec<u8>>,
+    // pushes the focused app's profile to the keyboard (app profiles, replacing the app ID packets)
+    pusher: ProfilePusher,
+    focus: Arc<Mutex<Focus>>,
     // ========================================================================
     // CHROME TAB DETECTION - Flag to track if Chrome is currently focused
     // ========================================================================
@@ -38,12 +42,17 @@ static mut ACTIVE_APP_PTR: Option<*const Arc<Mutex<String>>> = None;
 static mut ACTIVE_APP_PROVIDER_PTR: Option<*const AppSenseProvider> = None;
 
 impl AppSenseProvider {
-    pub fn new(host_to_device_sender: broadcast::Sender<Vec<u8>>) -> Box<dyn Provider> {
+    pub fn new(
+        host_to_device_sender: broadcast::Sender<Vec<u8>>,
+        device_to_host_sender: broadcast::Sender<Vec<u8>>,
+        profiles_path: std::path::PathBuf,
+    ) -> Box<dyn Provider> {
         let provider = AppSenseProvider {
             active_app: Arc::new(Mutex::new(String::new())),
             running: Arc::new(Mutex::new(false)),
             thread_handle: Arc::new(Mutex::new(None)),
-            host_to_device_sender,
+            pusher: ProfilePusher::new(host_to_device_sender, device_to_host_sender, profiles_path),
+            focus: Arc::new(Mutex::new(Focus::default())),
             // ====================================================================
             // CHROME TAB DETECTION - Initialize chrome_focused flag to false
             // ====================================================================
@@ -52,40 +61,33 @@ impl AppSenseProvider {
         };
         return Box::new(provider);
     }
-    fn create_app_command(app_name: &str) -> Option<Vec<u8>> {
-        // Format: [DataType, 0xCE (command type), app_code, 0x00, 0x00...]
-        // 186,206 = 0xBACE, our pid for the app sense provider
-        match app_name {
-            "Code" => Some(vec![
-                186, 206, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ]),
-            "Google Chrome" => Some(vec![
-                186, 206, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ]),
-            "Fusion" => Some(vec![
-                186, 206, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ]),
-            "KiCad" => Some(vec![
-                186, 206, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ]),
-            "Other" => Some(vec![
-                186, 206, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ]),
-            _ => None,
+    // The focused app changed: push its profile, and poll Chrome's tabs while Chrome is focused
+    fn app_changed(&self, name: Option<String>, bundle_id: Option<String>) {
+        let is_chrome = bundle_id.as_deref() == Some(CHROME_BUNDLE_ID);
+        let focus = Focus { bundle_id, name, domain: None };
+        if let Ok(mut f) = self.focus.lock() {
+            *f = focus.clone();
         }
-    }
-
-    // Sends the packet for app_name (unknown apps send "Other") and records whether Chrome is focused,
-    // which turns the tab poller on or off.
-    fn send_app(&self, app_name: &str) {
-        let command = Self::create_app_command(app_name).unwrap_or_else(|| Self::create_app_command("Other").unwrap());
-        let _ = self.host_to_device_sender.send(command);
         if let Ok(mut focused) = self.chrome_focused.lock() {
-            *focused = app_name == "Google Chrome";
+            *focused = is_chrome;
         }
+        self.pusher.focus(focus);
     }
 
-    fn frontmost_app_name() -> Option<String> {
+    // Chrome's active tab changed: a profile matching its domain beats Chrome's own
+    fn tab_changed(&self, domain: String) {
+        let focus = match self.focus.lock() {
+            Ok(mut f) => {
+                f.domain = Some(domain);
+                f.clone()
+            }
+            Err(_) => return,
+        };
+        self.pusher.focus(focus);
+    }
+
+    // the focused app's name and bundle id
+    fn frontmost_app() -> Option<(Option<String>, Option<String>)> {
         unsafe {
             let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
             if workspace.is_null() {
@@ -95,58 +97,20 @@ impl AppSenseProvider {
             if app.is_null() {
                 return None;
             }
-            let name: *mut AnyObject = msg_send![app, localizedName];
-            if name.is_null() {
-                return None;
-            }
-            Some((*(name as *const NSString)).to_string())
+            Some(Self::app_identity(app))
         }
     }
 
-    // ========================================================================
-    // CHROME TAB DETECTION - Create command for Chrome tab changes
-    // Creates a command that includes a hash of the tab URL to identify
-    // different tabs. The hash is placed in bytes 4-11 (8 bytes).
-    //
-    // UPDATED: Now sends domain name instead of title for stability
-    //
-    // Format: [186, 206, 2, 2, hash[0..8], domain_bytes[0..20]]
-    // - Bytes 0-1: Provider ID (0xBACE = 186, 206)
-    // - Byte 2: Command type (2 = Chrome tab info)
-    // - Byte 3: App code (2 = Chrome)
-    // - Bytes 4-11: URL hash (8 bytes, u64)
-    // - Bytes 12-31: Domain name (e.g., "www.google.com", up to 20 bytes)
-    // ========================================================================
-    fn create_chrome_tab_command(url: &str, domain: &str) -> Vec<u8> {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut command = vec![186, 206, 2, 2]; // Provider ID, command type 2, Chrome app code
-
-        // Hash the URL to create a unique identifier (8 bytes)
-        let mut hasher = DefaultHasher::new();
-        url.hash(&mut hasher);
-        let url_hash = hasher.finish();
-        command.extend_from_slice(&url_hash.to_le_bytes());
-
-        // ====================================================================
-        // DOMAIN EXTRACTION - Send domain instead of title
-        // Add first 20 bytes of domain (truncate if needed)
-        // ====================================================================
-        let domain_bytes = domain.as_bytes();
-        let domain_len = std::cmp::min(20, domain_bytes.len());
-        command.extend_from_slice(&domain_bytes[..domain_len]);
-        // ====================================================================
-
-        // Pad to 32 bytes
-        while command.len() < 32 {
-            command.push(0);
-        }
-
-        command
+    // an NSRunningApplication's name and bundle id; either can be missing (e.g. a bare executable has no bundle id)
+    unsafe fn app_identity(app: *mut AnyObject) -> (Option<String>, Option<String>) {
+        let name: *mut AnyObject = msg_send![app, localizedName];
+        let bundle_id: *mut AnyObject = msg_send![app, bundleIdentifier];
+        let to_string = |s: *mut AnyObject| if s.is_null() { None } else { Some((*(s as *const NSString)).to_string()) };
+        (to_string(name), to_string(bundle_id))
     }
-    // ========================================================================
 }
+
+const CHROME_BUNDLE_ID: &str = "com.google.Chrome";
 
 impl Provider for AppSenseProvider {
     fn start(&self) {
@@ -224,21 +188,10 @@ impl Provider for AppSenseProvider {
                                 return;
                             }
 
-                            let app: *mut AnyObject = value;
-
-                            if !app.is_null() {
-                                let name: *mut AnyObject = msg_send![app, localizedName];
-                                // let bundle_id: *mut AnyObject = msg_send![app, bundleIdentifier];
-
-                                if !name.is_null() {
-                                    let name_str: &NSString = unsafe { &*(name as *const NSString) };
-                                    let app_name = name_str.to_string();
-                                    tracing::debug!("Application changed to: {:?}", app_name);
-
-                                    if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                        (&*ptr).send_app(&app_name);
-                                    }
-                                }
+                            let (name, bundle_id) = AppSenseProvider::app_identity(value);
+                            tracing::debug!("Application changed to: {:?} ({:?})", name, bundle_id);
+                            if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
+                                (&*ptr).app_changed(name, bundle_id);
                             }
                         }
                     }
@@ -291,40 +244,9 @@ impl Provider for AppSenseProvider {
                                 tracing::debug!("Chrome tab URL: {}", tab_info.url);
                                 // ====================================================
 
-                                // ====================================================
-                                // CHROME TAB MAPPING - Check if domain matches config
-                                // If a mapping exists, send the corresponding app command
-                                // Otherwise, send the "Google Chrome" app command
-                                // ====================================================
-                                let config = crate::config::get_config();
-                                let command = if let Some(mappings) = &config.chrome_tab_mappings {
-                                    if let Some(app_name) = mappings.get(&tab_info.domain) {
-                                        tracing::debug!("Chrome tab domain '{}' mapped to app '{}'", tab_info.domain, app_name);
-                                        AppSenseProvider::create_app_command(app_name).unwrap_or_else(|| {
-                                            tracing::warn!(
-                                                "No command found for mapped app '{}', falling back to Google Chrome command",
-                                                app_name
-                                            );
-                                            AppSenseProvider::create_app_command("Google Chrome").unwrap()
-                                        })
-                                    } else {
-                                        // No mapping found, send "Google Chrome" app command
-                                        AppSenseProvider::create_app_command("Google Chrome").unwrap()
-                                    }
-                                } else {
-                                    // No mappings configured, send "Google Chrome" app command
-                                    AppSenseProvider::create_app_command("Google Chrome").unwrap()
-                                };
-                                // ====================================================
-
-                                let _ = unsafe {
-                                    if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
-                                        let provider = &*ptr;
-                                        provider.host_to_device_sender.send(command)
-                                    } else {
-                                        Err(broadcast::error::SendError(vec![]))
-                                    }
-                                };
+                                if let Some(ptr) = ACTIVE_APP_PROVIDER_PTR {
+                                    (&*ptr).tab_changed(tab_info.domain.clone());
+                                }
                             }
                         } else {
                             // Chrome is not focused, reset the poller
@@ -354,11 +276,13 @@ impl Provider for AppSenseProvider {
             }
         }));
 
-        // The notification only fires on a switch, so send the app that's already focused (issue 16).
-        match Self::frontmost_app_name() {
-            Some(app_name) => {
-                tracing::debug!("Initial focused application: {:?}", app_name);
-                self.send_app(&app_name);
+        // start runs whenever a keyboard connects, and a keyboard that reset has lost its profile, so push again even if
+        // nothing changed. The notification only fires on a switch, so push for the app that's already focused (issue 16)
+        self.pusher.connected();
+        match Self::frontmost_app() {
+            Some((name, bundle_id)) => {
+                tracing::debug!("Initial focused application: {:?} ({:?})", name, bundle_id);
+                self.app_changed(name, bundle_id);
             }
             None => tracing::warn!("Couldn't read the focused application at start"),
         }

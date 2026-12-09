@@ -6,6 +6,7 @@
 mod config;
 mod data_type;
 mod keyboard;
+mod profiles;
 mod providers;
 
 use config::load_config;
@@ -30,6 +31,9 @@ struct Args {
     config: Option<std::path::PathBuf>,
 }
 
+// packets each broadcast channel holds for a receiver that hasn't read them yet
+const CHANNEL_CAPACITY: usize = 64;
+
 fn main() {
     let env_filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
@@ -38,8 +42,10 @@ fn main() {
     let _ = tracing::subscriber::set_global_default(tracing_subscriber);
 
     let (is_connected_sender, is_connected_receiver) = mpsc::channel::<bool>(1);
-    let (host_to_device_sender, _) = broadcast::channel::<Vec<u8>>(1);
-    let (device_to_host_sender, _) = broadcast::channel::<Vec<u8>>(1);
+    // room for a burst: an app profile is several packets sent back to back, and with one slot each new packet replaced
+    // the one before it (issue 2)
+    let (host_to_device_sender, _) = broadcast::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+    let (device_to_host_sender, _) = broadcast::channel::<Vec<u8>>(CHANNEL_CAPACITY);
 
     let heartbeat_sender = host_to_device_sender.clone();
     std::thread::spawn(move || loop {
@@ -72,7 +78,7 @@ fn get_providers(
         LayoutProvider::new(host_to_device_sender.clone()),
         MediaProvider::new(host_to_device_sender.clone()),
         RelayProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone()),
-        AppSenseProvider::new(host_to_device_sender.clone()),
+        AppSenseProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone(), config::profiles_path()),
     ];
 }
 
@@ -86,7 +92,7 @@ fn get_providers(
         // VolumeProvider::new(host_to_device_sender.clone()),
         // LayoutProvider::new(host_to_device_sender.clone()),
         RelayProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone()),
-        AppSenseProvider::new(host_to_device_sender.clone()),
+        AppSenseProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone(), config::profiles_path()),
     ];
 }
 

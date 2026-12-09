@@ -36,6 +36,10 @@ impl Provider for RelayProvider {
 
                 tracing::debug!("Relay Provider: waiting for data...");
                 if let Ok(mut data) = relay_subscriber.blocking_recv() {
+                    // app profile acks are for the host's profile pusher; the other devices have no use for them
+                    if data.get(2) == Some(&crate::profiles::PROFILE_TYPE) {
+                        continue;
+                    }
                     if let Err(e) = host_to_device_sender.send(data) {
                         tracing::error!("Relay Provider failed to send data: {:?}", e);
                     }

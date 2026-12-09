@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "profiles": {
+    "VS Code": {
+      "match": [{ "bundleId": "com.microsoft.VSCode" }],
+      "label": "VSCODE",
+      "colour": "PURPLE",
+      "slots": {
+        "L_DPAD_LEFT": { "keycode": "LGUI(LALT(KC_LSFT))", "led": "PURPLE" }
+      }
+    },
+    "Fusion": {
+      "match": [{ "bundleId": "com.autodesk.fusion360" }, { "domain": "cad.onshape.com" }],
+      "label": "FUSION",
+      "colour": "ORANGE",
+      "slots": {
+        "L_DPAD_LEFT": { "led": "ORANGE" }
+      }
+    },
+    "Chrome": {
+      "match": [{ "bundleId": "com.google.Chrome" }],
+      "label": "CHROME",
+      "colour": "CYAN",
+      "slots": {
+        "L_DPAD_LEFT": { "keycode": "LGUI(KC_TILD)", "led": "CYAN" }
+      }
+    },
+    "KiCad": {
+      "match": [{ "bundleId": "org.kicad.kicad" }],
+      "label": "KICAD",
+      "colour": "PINK",
+      "slots": {
+        "L_DPAD_LEFT": { "keycode": "LGUI(LSFT(KC_M))", "led": "PINK" }
+      }
+    }
+  }
+}

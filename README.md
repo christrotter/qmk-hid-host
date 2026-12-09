@@ -93,6 +93,8 @@ Default configuration is set to [stront](https://github.com/zzeneg/stront). For 
 - `layouts` - list of supported keyboard layouts in two-letter format (app sends layout's index, not name)
 - `reconnectDelay` - delay between reconnecting attempts in milliseconds (optional, default is 5000)
 
+- `profiles.json`, next to the config file: app profiles for keyboards with an `_APP` layer (arcboard mk22 firmware 2.8.0 and later). Each profile matches apps by `bundleId` or `name`, or Chrome tabs by `domain`, and sets keycodes and LED colours for the keyboard's slots, plus a label and colour. The format is in the firmware's `app-profiles.md`; `dist/profiles.json` is an example. Changes are picked up on the next app switch.
+
 #### Minimal config
 
 ```json

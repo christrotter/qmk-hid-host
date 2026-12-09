@@ -90,6 +90,13 @@ if [ ! -e "$config" ]; then
     echo "No config found, so created $config from the repo defaults."
 fi
 
+# App profiles live next to the config; an existing file is the user's and is kept.
+profiles="$INSTALL_DIR/profiles.json"
+if [ ! -e "$profiles" ]; then
+    cp "$REPO/dist/profiles.json" "$profiles"
+    echo "No profiles found, so created $profiles from the repo defaults."
+fi
+
 # Copy before stopping anything, so a failed copy leaves the old host running.
 # Renaming into place (not overwriting) avoids macOS killing the new binary over
 # a cached code signature.

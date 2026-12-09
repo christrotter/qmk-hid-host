@@ -1,0 +1,418 @@
+// App profiles: profiles.json, matched against the focused app or Chrome tab, and encoded as the keyboard's _PROFILE
+// packets. The formats are the firmware's app-profiles.md ("Formats (phase 0)"); the receiving side is the firmware's
+// keymaps/christrotter/app_profile.c.
+
+mod keycodes;
+pub mod pusher;
+
+use std::collections::HashMap;
+use std::path::Path;
+
+pub const PROFILE_TYPE: u8 = 0x0A;
+pub const SUBTYPE_BEGIN: u8 = 0x01;
+pub const SUBTYPE_ENTRIES: u8 = 0x02;
+pub const SUBTYPE_COMMIT: u8 = 0x03;
+pub const SUBTYPE_ACK: u8 = 0x04;
+const PROTOCOL_VERSION: u8 = 1;
+const SOURCE_ID: [u8; 2] = [0xBA, 0xCE]; // the AppSense provider's
+const LABEL_LEN: usize = 8;
+const ENTRIES_PER_PACKET: usize = 3;
+const ENTRY_KEYCODE: u8 = 1;
+const KC_TRNS: u16 = 0x0001;
+const NO_COLOUR: (u8, u8) = (255, 255);
+
+// slot names, as in app-profiles.md's Formats table: key slots are matrix row * 6 + column, encoders 0x90 + 2 * index
+// + direction (0 counter-clockwise, 1 clockwise)
+const KEY_SLOTS: &[(&str, u8)] = &[
+    ("L_DPAD_UP", 61),
+    ("L_DPAD_RIGHT", 63),
+    ("L_DPAD_DOWN", 62),
+    ("L_DPAD_LEFT", 60),
+    ("L_DPAD_PRESS", 64),
+    ("R_DPAD_UP", 127),
+    ("R_DPAD_RIGHT", 129),
+    ("R_DPAD_DOWN", 128),
+    ("R_DPAD_LEFT", 126),
+    ("R_DPAD_PRESS", 130),
+];
+const ENCODERS: &[&str] = &["L_TOP_LOWER", "L_TOP_UPPER", "L_RING", "R_TOP_LOWER", "R_TOP_UPPER", "R_RING"];
+
+// QMK's colour names (quantum/color.h), as hue and saturation
+const COLOURS: &[(&str, (u8, u8))] = &[
+    ("RED", (0, 255)),
+    ("CORAL", (11, 176)),
+    ("ORANGE", (21, 255)),
+    ("GOLDENROD", (30, 218)),
+    ("GOLD", (36, 255)),
+    ("YELLOW", (43, 255)),
+    ("CHARTREUSE", (64, 255)),
+    ("GREEN", (85, 255)),
+    ("SPRINGGREEN", (106, 255)),
+    ("TURQUOISE", (123, 90)),
+    ("TEAL", (128, 255)),
+    ("CYAN", (128, 255)),
+    ("AZURE", (132, 102)),
+    ("BLUE", (170, 255)),
+    ("PURPLE", (191, 255)),
+    ("MAGENTA", (213, 255)),
+    ("PINK", (234, 128)),
+    ("WHITE", (0, 0)),
+];
+
+// MARK: file format
+
+#[derive(serde::Deserialize)]
+struct File {
+    version: u32,
+    #[serde(default)]
+    profiles: HashMap<String, ProfileSpec>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileSpec {
+    #[serde(rename = "match")]
+    matches: Vec<MatchSpec>,
+    label: Option<String>,
+    colour: Option<ColourSpec>,
+    #[serde(default)]
+    slots: HashMap<String, SlotSpec>,
+    // reserved for later iterations; accepted and ignored
+    #[allow(dead_code)]
+    actions: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MatchSpec {
+    bundle_id: Option<String>,
+    name: Option<String>,
+    domain: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotSpec {
+    keycode: Option<String>,
+    ccw: Option<String>,
+    cw: Option<String>,
+    led: Option<ColourSpec>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ColourSpec {
+    Name(String),
+    HueSat([u8; 2]),
+}
+
+// MARK: loaded profiles
+
+pub enum Match {
+    BundleId(String),
+    Name(String),
+    Domain(String),
+}
+
+pub struct Profile {
+    pub name: String,
+    pub matches: Vec<Match>,
+    pub label: String,
+    pub colour: (u8, u8),
+    pub entries: Vec<[u8; 8]>,
+}
+
+pub struct Profiles {
+    pub profiles: Vec<Profile>,
+}
+
+// what's focused: the app, and the active tab's host when the app is a browser
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Focus {
+    pub bundle_id: Option<String>,
+    pub name: Option<String>,
+    pub domain: Option<String>,
+}
+
+fn colour(spec: &ColourSpec) -> Result<(u8, u8), String> {
+    match spec {
+        ColourSpec::HueSat([h, s]) => Ok((*h, *s)),
+        ColourSpec::Name(name) => COLOURS
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, c)| *c)
+            .ok_or_else(|| format!("unknown colour {name}")),
+    }
+}
+
+const MOD_WRAPPERS: &[(&str, u16)] = &[
+    ("LCTL", 0x0100),
+    ("C", 0x0100),
+    ("LSFT", 0x0200),
+    ("S", 0x0200),
+    ("LALT", 0x0400),
+    ("A", 0x0400),
+    ("LOPT", 0x0400),
+    ("LGUI", 0x0800),
+    ("G", 0x0800),
+    ("LCMD", 0x0800),
+    ("RCTL", 0x1100),
+    ("RSFT", 0x1200),
+    ("RALT", 0x1400),
+    ("ROPT", 0x1400),
+    ("RGUI", 0x1800),
+    ("RCMD", 0x1800),
+    ("MEH", 0x0700),
+    ("HYPR", 0x0F00),
+];
+
+// a QMK keycode name with modifier wrappers (LGUI(LSFT(KC_P))), or a number. The keymap's custom keycodes aren't
+// known here: their numbers move whenever the keymap's enum changes
+pub fn keycode(text: &str) -> Result<u16, String> {
+    let s = text.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u16::from_str_radix(hex, 16).map_err(|_| format!("bad number {s}"));
+    }
+    if let Ok(n) = s.parse::<u16>() {
+        return Ok(n);
+    }
+    if let (Some(open), true) = (s.find('('), s.ends_with(')')) {
+        let wrapper = &s[..open];
+        let mods = MOD_WRAPPERS
+            .iter()
+            .find(|(n, _)| *n == wrapper)
+            .map(|(_, m)| *m)
+            .ok_or_else(|| format!("unknown modifier {wrapper} in {s}"))?;
+        return Ok(mods | keycode(&s[open + 1..s.len() - 1])?);
+    }
+    keycodes::KEYCODES
+        .iter()
+        .find(|(n, _)| *n == s)
+        .map(|(_, v)| *v)
+        .ok_or_else(|| format!("unknown keycode {s} (custom keycodes aren't supported yet)"))
+}
+
+fn entry(slot: u8, keycode: u16, led: (u8, u8)) -> [u8; 8] {
+    [slot, ENTRY_KEYCODE, (keycode >> 8) as u8, keycode as u8, 0, 0, led.0, led.1]
+}
+
+// one slot's entries: a key gives one, an encoder one per direction it sets
+fn slot_entries(name: &str, spec: &SlotSpec) -> Result<Vec<[u8; 8]>, String> {
+    let led = spec.led.as_ref().map(colour).transpose()?.unwrap_or(NO_COLOUR);
+    if let Some((_, slot)) = KEY_SLOTS.iter().find(|(n, _)| *n == name) {
+        if spec.ccw.is_some() || spec.cw.is_some() {
+            return Err("a key takes keycode, not ccw/cw".into());
+        }
+        if spec.keycode.is_none() && spec.led.is_none() {
+            return Err("needs a keycode or a led".into());
+        }
+        let kc = spec.keycode.as_deref().map(keycode).transpose()?.unwrap_or(KC_TRNS);
+        return Ok(vec![entry(*slot, kc, led)]);
+    }
+    if let Some(index) = ENCODERS.iter().position(|n| *n == name) {
+        if spec.keycode.is_some() {
+            return Err("an encoder takes ccw and/or cw, not keycode".into());
+        }
+        let base = 0x90 + 2 * index as u8;
+        let mut entries = vec![];
+        for (dir, kc) in [(0, &spec.ccw), (1, &spec.cw)] {
+            if let Some(kc) = kc {
+                entries.push(entry(base + dir, keycode(kc)?, NO_COLOUR));
+            }
+        }
+        if entries.is_empty() {
+            return Err("needs ccw and/or cw".into());
+        }
+        return Ok(entries);
+    }
+    Err("unknown slot".into())
+}
+
+fn label(text: &str) -> String {
+    let ascii: String = text.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).collect();
+    if ascii.len() > LABEL_LEN {
+        tracing::warn!("profiles: label {:?} is longer than {} characters; cut to fit", text, LABEL_LEN);
+    }
+    ascii.chars().take(LABEL_LEN).collect()
+}
+
+impl Profiles {
+    pub fn empty() -> Self {
+        Profiles { profiles: vec![] }
+    }
+
+    // Loads the file. A profile or slot with a mistake is skipped with a warning, so one typo doesn't drop the rest;
+    // a file that isn't valid JSON, or of another version, is an error.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+        let file: File = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if file.version != 1 {
+            return Err(format!("{}: version {} isn't supported (expected 1)", path.display(), file.version));
+        }
+        let mut profiles = vec![];
+        let mut names: Vec<&String> = file.profiles.keys().collect();
+        names.sort();
+        for name in names {
+            let spec = &file.profiles[name];
+            let mut matches = vec![];
+            for m in &spec.matches {
+                match (&m.bundle_id, &m.name, &m.domain) {
+                    (Some(b), None, None) => matches.push(Match::BundleId(b.clone())),
+                    (None, Some(n), None) => matches.push(Match::Name(n.clone())),
+                    (None, None, Some(d)) => matches.push(Match::Domain(d.to_lowercase())),
+                    _ => tracing::warn!("profiles: {name}: each match needs exactly one of bundleId, name or domain"),
+                }
+            }
+            let colour = match spec.colour.as_ref().map(colour).transpose() {
+                Ok(c) => c.unwrap_or(NO_COLOUR),
+                Err(e) => {
+                    tracing::warn!("profiles: {name}: {e}; no colour");
+                    NO_COLOUR
+                }
+            };
+            let mut entries = vec![];
+            for (slot, slot_spec) in &spec.slots {
+                match slot_entries(slot, slot_spec) {
+                    Ok(mut e) => entries.append(&mut e),
+                    Err(e) => tracing::warn!("profiles: {name}: {slot}: {e}; skipped"),
+                }
+            }
+            entries.sort_by_key(|e| e[0]); // HashMap order is random; keep pushes repeatable
+            if entries.len() > 255 {
+                tracing::warn!("profiles: {name}: more than 255 entries; skipped");
+                continue;
+            }
+            profiles.push(Profile {
+                label: label(spec.label.as_deref().unwrap_or(name)),
+                name: name.clone(),
+                matches,
+                colour,
+                entries,
+            });
+        }
+        Ok(Profiles { profiles })
+    }
+
+    // A domain match beats an app match, so a site gets its own profile inside the browser
+    pub fn resolve(&self, focus: &Focus) -> Option<&Profile> {
+        let by_domain = focus.domain.as_ref().and_then(|d| {
+            let d = d.to_lowercase();
+            self.profiles.iter().find(|p| p.matches.iter().any(|m| matches!(m, Match::Domain(x) if *x == d)))
+        });
+        by_domain.or_else(|| {
+            self.profiles.iter().find(|p| {
+                p.matches.iter().any(|m| match m {
+                    Match::BundleId(b) => focus.bundle_id.as_deref() == Some(b.as_str()),
+                    Match::Name(n) => focus.name.as_deref() == Some(n.as_str()),
+                    Match::Domain(_) => false,
+                })
+            })
+        })
+    }
+}
+
+fn packet(subtype: u8, generation: u16, payload: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 32];
+    p[0..2].copy_from_slice(&SOURCE_ID);
+    p[2] = PROFILE_TYPE;
+    p[3] = subtype;
+    p[4..6].copy_from_slice(&generation.to_be_bytes());
+    p[6..6 + payload.len()].copy_from_slice(payload);
+    p
+}
+
+// begin, entries (3 per packet), commit. No profile is the empty one, which turns the keyboard's _APP layer off
+pub fn packets(profile: Option<&Profile>, generation: u16) -> Vec<Vec<u8>> {
+    let (label, colour, entries) = match profile {
+        Some(p) => (p.label.as_str(), p.colour, p.entries.as_slice()),
+        None => ("", NO_COLOUR, &[][..]),
+    };
+    let count = entries.len() as u8;
+    let mut begin = vec![PROTOCOL_VERSION, count, colour.0, colour.1, 0, 0];
+    let mut label_bytes = [0u8; LABEL_LEN];
+    label_bytes[..label.len()].copy_from_slice(label.as_bytes());
+    begin.extend_from_slice(&label_bytes);
+
+    let mut out = vec![packet(SUBTYPE_BEGIN, generation, &begin)];
+    for (i, chunk) in entries.chunks(ENTRIES_PER_PACKET).enumerate() {
+        let mut payload = vec![(i * ENTRIES_PER_PACKET) as u8, chunk.len() as u8];
+        chunk.iter().for_each(|e| payload.extend_from_slice(e));
+        out.push(packet(SUBTYPE_ENTRIES, generation, &payload));
+    }
+    out.push(packet(SUBTYPE_COMMIT, generation, &[count]));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(json: &str) -> Profiles {
+        let dir = std::env::temp_dir().join(format!("qmk-hid-host-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}.json", json.len()));
+        std::fs::write(&path, json).unwrap();
+        Profiles::load(&path).unwrap()
+    }
+
+    #[test]
+    fn keycodes() {
+        assert_eq!(keycode("KC_A"), Ok(0x0004));
+        assert_eq!(keycode("LGUI(LALT(KC_LSFT))"), Ok(0x0CE1));
+        assert_eq!(keycode("LGUI(KC_TILD)"), Ok(0x0A35));
+        assert_eq!(keycode("0x0835"), Ok(0x0835));
+        assert!(keycode("ALT_TAB").is_err());
+        assert!(keycode("XYZ(KC_A)").is_err());
+    }
+
+    // the same bytes as claude-tools/app-profile-push.swift --dry-run in the firmware, which the keyboard accepted
+    #[test]
+    fn packets_match_the_firmware_format() {
+        let profiles = load(
+            r#"{"version": 1, "profiles": {"VS Code": {"match": [{"bundleId": "com.microsoft.VSCode"}], "label": "VSCODE",
+            "colour": "PURPLE", "slots": {"L_DPAD_LEFT": {"keycode": "LGUI(LALT(KC_LSFT))", "led": "PURPLE"},
+            "L_DPAD_UP": {"keycode": "KC_TILD"}, "R_TOP_UPPER": {"cw": "KC_VOLU"}, "L_DPAD_DOWN": {"led": "CYAN"}}}}}"#,
+        );
+        let focus = Focus { bundle_id: Some("com.microsoft.VSCode".into()), ..Default::default() };
+        let p = packets(profiles.resolve(&focus), 0xC66A);
+        let hex: Vec<String> = p.iter().map(|p| p.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(hex.len(), 4);
+        assert_eq!(hex[0], "ba ce 0a 01 c6 6a 01 04 bf ff 00 00 56 53 43 4f 44 45 00 00 00 00 00 00 00 00 00 00 00 00 00 00");
+        // entries sorted by slot: L_DPAD_LEFT (60), L_DPAD_UP (61), L_DPAD_DOWN (62), R_TOP_UPPER cw (0x99)
+        assert_eq!(hex[1], "ba ce 0a 02 c6 6a 00 03 3c 01 0c e1 00 00 bf ff 3d 01 02 35 00 00 ff ff 3e 01 00 01 00 00 80 ff");
+        assert_eq!(hex[2], "ba ce 0a 02 c6 6a 03 01 99 01 00 a9 00 00 ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00");
+        assert_eq!(hex[3], "ba ce 0a 03 c6 6a 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00");
+    }
+
+    #[test]
+    fn domain_beats_app_and_no_match_is_empty() {
+        let profiles = load(
+            r#"{"version": 1, "profiles": {
+            "Chrome": {"match": [{"bundleId": "com.google.Chrome"}], "colour": "CYAN"},
+            "Fusion": {"match": [{"bundleId": "com.autodesk.fusion360"}, {"domain": "cad.onshape.com"}]}}}"#,
+        );
+        let chrome = Focus { bundle_id: Some("com.google.Chrome".into()), ..Default::default() };
+        assert_eq!(profiles.resolve(&chrome).unwrap().name, "Chrome");
+        let onshape = Focus { domain: Some("cad.onshape.com".into()), ..chrome.clone() };
+        assert_eq!(profiles.resolve(&onshape).unwrap().name, "Fusion");
+        assert_eq!(profiles.resolve(&onshape).unwrap().label, "Fusion");
+        let other = Focus { bundle_id: Some("com.apple.finder".into()), ..Default::default() };
+        assert!(profiles.resolve(&other).is_none());
+        let empty = packets(None, 1);
+        assert_eq!(empty.len(), 2);
+        assert_eq!(&empty[0][6..10], &[1, 0, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod dist_tests {
+    use super::*;
+
+    // the profiles install.sh copies for a new install: today's four app layers, every slot valid
+    #[test]
+    fn dist_profiles_load() {
+        let p = Profiles::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/profiles.json"))).unwrap();
+        assert_eq!(p.profiles.len(), 4);
+        assert!(p.profiles.iter().all(|p| p.entries.len() == 1));
+    }
+}

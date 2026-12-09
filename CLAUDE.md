@@ -16,8 +16,8 @@ Non-doc pushes to `arc-hid-host` trigger `pre-release.yml`, which replaces the p
 - `src/main.rs`: creates the channels, spawns the heartbeat thread, and starts/stops providers as devices connect/disconnect.
 - `src/keyboard.rs`: per device, a connect thread plus a write and a read thread. Also makes the WLED call when an incoming packet has `data[2] == 5`.
 - `src/providers/`: each implements `Provider` (`start`/`stop`). `stop` then `start` runs on every reconnect, so both must be repeatable.
-- `host_to_device` broadcast: providers, relay and heartbeat -> every device's write thread.
-- `device_to_host` broadcast: read threads -> relay, which forwards every packet to all devices, unfiltered.
+- `host_to_device` broadcast (64 packets): providers, the profile pusher, relay and heartbeat -> every device's write thread, one packet per 10ms.
+- `device_to_host` broadcast (64 packets): read threads -> relay, which forwards every packet to all devices except profile acks, and the profile pusher, which waits for acks.
 
 On macOS only Relay, AppSense and Time are enabled; Volume and Layout are commented out in `get_providers`.
 
@@ -32,9 +32,9 @@ Packet layout: `[2-byte source id][type][type id][data]`.
 - Screensaver, keyboard to host (`0x08`, no data): sent once when the keyboard's manual sleep key (`UI_SLEEP`) is pressed, not on its idle timeout. `start_read` runs `open -a ScreenSaverEngine` (the screensaver, not display sleep).
 - Clock, host to keyboard: `C1 0C 09 00 <year from 2000> <month> <day> <weekday, 1 = monday> <hour> <minute> <second>`, local time, zero-padded to 32 bytes. `providers/time.rs` sends it 1.5s after the providers start, then every minute. The firmware (`clock.c`) keeps it in each half's RTC and shows it on the slave. This replaces upstream's `AA <hour> <minute>` packet, which this firmware ignores.
 - Heartbeat: 32 bytes of `0x06`, every 1s. The firmware shows the host as gone after `UI_HEARTBEAT_TIMEOUT`, which must stay longer than the interval (issues 9, 10).
-- AppSense: `BA CE 01 <app>`, zero-padded to 32 bytes. Apps: 0 Other, 1 Code, 2 Google Chrome, 3 Fusion, 4 KiCad.
-- Chrome tabs reuse those app packets: the domain is looked up in `chromeTabMappings` (e.g. `cad.onshape.com` -> `Fusion`).
-- To add an app, update both `create_app_command` and the match in `handle_notification` in `src/providers/app_sense/macos.rs`, plus the firmware.
+- App profiles (`0x0A`, both ways), replacing the old AppSense app IDs (`BA CE 01 <app>`, no longer sent): AppSense tells `src/profiles/pusher.rs` the focused app (bundle id, name) and Chrome's tab domain; it resolves a profile from `profiles.json` (next to the config; a domain match beats an app match) and sends begin / entries / commit, then waits 250ms for the keyboard's ack and resends with a new generation, up to 3 times. It pushes again whenever a keyboard connects. No match sends the empty profile, which turns the keyboard's `_APP` layer off. The packet layout, slot names and file format are in the firmware's `app-profiles.md` ("Formats (phase 0)"); the encoder is `src/profiles/mod.rs`, with tests (`cargo test`). The relay doesn't forward acks.
+- To add an app, add a profile to `profiles.json` (the installed one is in `~/Documents/qmk-hid-host/`; `dist/profiles.json` is the default for new installs). No code or firmware change, and the file is reloaded on the next app switch after it changes.
+- Keycode names come from `src/profiles/keycodes.rs`, generated from qmk_firmware by `tools/gen-keycodes.py`; the keymap's custom keycodes aren't in it yet.
 - WLED, keyboard to host, handled in `start_read`; each half of the qmk strip has one owner, so neither undoes the other:
   - `_WLED` (`0x05`): `data[3]` is the highest layer, never the mouse layer; `data[4..7]` is its colour as RGB. The host sets the layer segment (`WLED_LAYER_SEGMENT`) to that colour with no transition. Layer colours are defined only in the firmware (`LAYER_<name>_COLOUR` in the keymap's `keymap.h`, shared with the layer fin), not here or in wled-pipeline.
   - `_WLED_MOUSE` (`0x07`): `data[3]` 1 turns the mouse segment (`WLED_MOUSE_SEGMENT`) on, solid; 2 turns it on, pulsing (Fade), while the automouse is toggled on; 0 turns it off over `data[4..6]` ms (big-endian).
@@ -67,7 +67,7 @@ If the change affects behaviour (threads, channels, HID I/O, provider lifecycle,
 
 ### Issues likely to affect other work
 
-- Adding or speeding up a sender, including the heartbeat: 2 (one-packet channels).
+- Adding or speeding up a sender, including the heartbeat: the channels hold 64 packets (issue 2, fixed).
 - Connect or provider lifecycle: 1, 3, 4, 6. Workaround for 1: restart the host.
 - Diagnosing from the heart icon: 8 (it doesn't show provider health).
 

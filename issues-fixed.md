@@ -8,3 +8,5 @@ Issues moved here from `issues.md` once fixed. Entries keep their ID, and their 
 
 | ID | Found | Type | Where | Issue | Confidence | Status |
 |---|---|---|---|---|---|---|
+| 14 | 2026-12-01 | cleanup | `app_sense/macos.rs`, `create_chrome_tab_command` | never called; tab changes send ordinary app packets | confirmed | fixed 2026-12-08: removed with the app ID packets when app profiles replaced them |
+| 2 | 2026-12-01 | bug | `main.rs`, `host_to_device_sender` and `device_to_host_sender` | both broadcast channels hold one packet, and receivers ignore lag errors, so closely spaced packets overwrite each other. The 1s heartbeat shares the outgoing channel. No lost packet has been observed | likely | fixed 2026-12-08: both channels hold 64 packets (`CHANNEL_CAPACITY`), needed for app profile pushes; confirmed on the keyboard (profiles pushed and acked on every switch) |
