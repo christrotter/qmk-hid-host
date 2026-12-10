@@ -222,7 +222,7 @@ fn wled_asleep() -> bool {
     wled_sleep_path().exists()
 }
 
-// the keyboard's KC_MACLOCK sleep: data[3] 1 = asleep, data[4] 1 = its rainbow palette, data[5..14] its palette as three
+// the keyboard's sleep (any: screen timeout, UI_SLEEP or KC_MACLOCK): data[3] 1 = asleep, data[4] 1 = its rainbow palette, data[5..14] its palette as three
 // rgb colours; 0 = awake. the keyboard resends its layer and mouse state after waking, since they're ignored meanwhile
 fn make_wled_sleep_call(name: &String, data: &[u8; 32]) {
     if data[3] == 0 {
