@@ -5,6 +5,8 @@
 #   ./pipeline.sh test        cargo test
 #   ./pipeline.sh deploy      check, test, release build, then install and restart it (install.sh --release)
 #   ./pipeline.sh rollback    reinstall the previous host binary; running it twice undoes it (install.sh --rollback)
+#   ./pipeline.sh verify      end to end on the installed host, keyboard and wled: switches apps (Finder, then an app
+#                             with a profile, then Finder) and checks wled's layer segment follows, then refocuses your app
 #   ./pipeline.sh logs [N]    last N lines of the host log (default 50)
 #
 # Each stage prints one result line, plus the errors if it fails; its full output is in target/pipeline/<stage>.log.
@@ -16,8 +18,9 @@ NAME=qmk-hid-host
 REPO="$(pwd)"
 OUT_DIR="$REPO/target/pipeline"
 LOG_FILE="${LOG_FILE:-$HOME/Library/Logs/$NAME.log}"
+INSTALL_DIR="${INSTALL_DIR:-$HOME/Documents/$NAME}"
 
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 2; }
 
 # run <stage> <command...>: runs the command with its output saved to target/pipeline/<stage>.log.
@@ -53,11 +56,90 @@ do_test() {
     run test cargo test --locked --message-format=short
 }
 
+# --- verify: app switch -> host pushes the app's profile -> keyboard turns _APP on or off -> keyboard sends its layer
+# colour (_WLED) -> host sets wled's layer segment. Finder must have no profile, so it shows the base layer's colour.
+
+FINDER=com.apple.finder
+VERIFY_WAIT_STEPS=25 # 0.2s apart: how long a switch gets to show on wled
+
+front_app() { lsappinfo info -only bundleid "$(lsappinfo front)" | grep -o 'bundleID="[^"]*"' | cut -d'"' -f2; }
+app_running() { [ -n "$(lsappinfo find bundleid="$1")" ]; }
+layer_colour() { curl -fsS --max-time 3 "$endpoint" | jq -ce '.seg[] | select(.id == 1) | .col[0][0:3]'; }
+profile_lines() { { grep -cF -- "-> $1 (" "$LOG_FILE" || true; }; }
+
+# wait_colour eq|ne <colour>: waits for the layer segment to equal / differ from the colour; prints the last one seen
+wait_colour() {
+    local c= same
+    for _ in $(seq "$VERIFY_WAIT_STEPS"); do
+        c="$(layer_colour 2>/dev/null || true)"
+        if [ -n "$c" ]; then
+            same=ne
+            [ "$c" != "$2" ] || same=eq
+            if [ "$same" = "$1" ]; then
+                echo "$c"
+                return 0
+            fi
+        fi
+        sleep 0.2
+    done
+    echo "${c:-nothing}"
+    return 1
+}
+
+verify_fail() { echo "FAIL: $*"; exit 1; }
+
+do_verify() {
+    local config="$INSTALL_DIR/$NAME.json" profiles="$INSTALL_DIR/profiles.json"
+    printf '==> verify: '
+    pgrep -x "$NAME" >/dev/null || verify_fail "the host isn't running (./pipeline.sh deploy)"
+    # each device's last connected/disconnected line in the log, which install.sh empties
+    local keyboards
+    keyboards="$(grep -E 'qmk_hid_host::keyboard: .*: (connected|disconnected)$' "$LOG_FILE" 2>/dev/null | sed 's/.*keyboard: //' |
+        awk -F': ' '{ s[$1] = $2 } END { for (d in s) if (s[d] == "connected") print d }' | sort | paste -sd, - || true)"
+    [ -n "$keyboards" ] || verify_fail "no keyboard connected, per $LOG_FILE"
+    endpoint="$(jq -r '.apiEndpoint // empty' "$config")"
+    [ -n "$endpoint" ] || verify_fail "no apiEndpoint in $config"
+    layer_colour >/dev/null 2>&1 || verify_fail "wled isn't answering at $endpoint, or has no segment 1"
+    [ ! -e "$INSTALL_DIR/wled-sleep.json" ] || verify_fail "wled is asleep (keyboard sleeping), which ignores layer colours; wake it and retry"
+    jq -e '[.profiles[].match[]? | select(.bundleId == "'$FINDER'" or .name == "Finder")] | length == 0' "$profiles" >/dev/null ||
+        verify_fail "Finder has a profile in $profiles; verify needs it to show the base layer"
+    # a running app with its own profile colour; not Chrome, where the tab's domain can pick another profile
+    local pname= pbundle= name bundle
+    while IFS=$'\t' read -r name bundle; do
+        if [ "$bundle" != com.google.Chrome ] && app_running "$bundle"; then
+            pname=$name pbundle=$bundle
+            break
+        fi
+    done < <(jq -r '.profiles | to_entries[] | select(.value.colour) | .key as $k | .value.match[]? | select(.bundleId) |
+        [$k, .bundleId] | @tsv' "$profiles")
+    [ -n "$pname" ] || verify_fail "no running app has a profile with a colour in $profiles (Chrome doesn't count); open one"
+
+    local base app_colour seen
+    # global, not local: the trap that refocuses it runs after this function has returned
+    orig="$(front_app || true)"
+    trap '[ -z "${orig:-}" ] || open -b "$orig"' EXIT
+    open -b "$FINDER"
+    sleep 1.5
+    base="$(layer_colour)"
+    seen="$(profile_lines "$pname")"
+    open -b "$pbundle"
+    if ! app_colour="$(wait_colour ne "$base")"; then
+        if [ "$(profile_lines "$pname")" = "$seen" ]; then
+            verify_fail "switched to $pname, but the host didn't log its profile (AppSense); see ./pipeline.sh logs"
+        fi
+        verify_fail "the host resolved $pname's profile, but wled's layer segment stayed $base: the keyboard didn't change layer or" \
+            "the wled call failed; see ./pipeline.sh logs"
+    fi
+    open -b "$FINDER"
+    seen="$(wait_colour eq "$base")" || verify_fail "back on Finder, wled's layer segment is $seen, not the base layer's $base"
+    echo "ok (keyboards: $keyboards; Finder $base, $pname $app_colour)"
+}
+
 [ $# -ge 1 ] || { usage >&2; exit 2; }
 cmd=$1
 shift
 case "$cmd" in
-    check|test|deploy|rollback) [ $# -eq 0 ] || die "$cmd takes no arguments" ;;
+    check|test|deploy|rollback|verify) [ $# -eq 0 ] || die "$cmd takes no arguments" ;;
 esac
 
 case "$cmd" in
@@ -73,6 +155,7 @@ case "$cmd" in
     rollback)
         run rollback ./install.sh --rollback
         install_summary rollback ;;
+    verify) do_verify ;;
     logs)
         [ $# -le 1 ] || die "logs takes at most one argument"
         lines=${1:-50}

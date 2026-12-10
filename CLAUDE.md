@@ -4,10 +4,11 @@ Rust host app that exchanges 32-byte Raw HID packets with QMK keyboards. This fo
 
 ## Commands
 
-- `./pipeline.sh check | test | deploy | rollback | logs [N]`: never prompts, prints one line per stage, and stops at the first failure (full output in `target/pipeline/<stage>.log`). `deploy` runs check and test, then `install.sh --release`, which restarts the running host. `rollback` swaps the installed host binary with the previous one.
+- `./pipeline.sh check | test | deploy | rollback | verify | logs [N]`: never prompts, prints one line per stage, and stops at the first failure (full output in `target/pipeline/<stage>.log`). `deploy` runs check and test, then `install.sh --release`, which restarts the running host. `rollback` swaps the installed host binary with the previous one.
+- `verify` checks the installed host end to end with the keyboard and WLED: it focuses Finder (which must have no profile), then a running app whose profile has a colour, then Finder, and checks WLED's layer segment changes and comes back, then refocuses the user's app. It needs the keyboard connected and awake, and takes the user's screen for about 2s. A FAIL says which hop broke (AppSense, or keyboard / WLED call). It doesn't cover the mouse segment, sleep or the keyboard's own display, so those still need the user.
 - `cargo check`: expect many existing warnings.
 - `cargo run`, or `RUST_LOG=debug cargo run` for per-packet logs.
-- `cargo test` runs, but there are no tests. Behavior changes need checking on a real keyboard, so say when that hasn't been done.
+- `cargo test`: the profile encoder, sync merge, the clock packet, and the WLED calls (`src/keyboard/tests.rs`: whole keyboard packets through `handle_packet` against a fake WLED, including sleep then wake). Behavior changes still need checking on a real keyboard (`verify` covers the layer path), so say when that hasn't been done.
 - Don't run `cargo fmt` across the repo: existing code isn't fmt-clean, so it creates unrelated diffs. Max line width is 140.
 
 Non-doc pushes to `arc-hid-host` trigger `pre-release.yml`, which replaces the public `latest` release. Treat a push as a release.
