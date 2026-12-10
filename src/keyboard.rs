@@ -171,13 +171,37 @@ impl Wled {
 }
 
 // what the host itself does with a packet from the keyboard, by its type (data[2], hid_functionality.h). the relay
-// forwards every packet as well
-fn handle_packet(wled: &Wled, name: &String, data: &[u8; 32]) {
+// forwards every packet as well. the wled calls go to the device's wled thread (start_wled), so a slow or unreachable
+// wled (5s timeout) doesn't stop the read thread reading profile acks and file replies (issue 5)
+fn handle_packet(wled: &std::sync::mpsc::Sender<[u8; 32]>, name: &String, data: &[u8; 32]) {
     // todo this will have to change to match the new pid paradigm
+    match data[2] {
+        5 | 7 | 11 => {
+            let _ = wled.send(*data);
+        }
+        8 => start_screensaver(name),
+        _ => {}
+    }
+}
+
+// the wled thread: makes the wled calls one at a time, in the order the packets came, so a sleep, the layer packets it
+// ignores and the wake keep their order. it ends once the read thread has dropped the sender and the queue is empty
+fn start_wled(name: &String, wled: Wled) -> (std::sync::mpsc::Sender<[u8; 32]>, std::thread::JoinHandle<()>) {
+    let name = name.clone();
+    let (sender, receiver) = std::sync::mpsc::channel::<[u8; 32]>();
+    let thread = std::thread::spawn(move || {
+        for data in receiver {
+            handle_wled_packet(&wled, &name, &data);
+        }
+        tracing::debug!("{:?}: wled thread terminated", name);
+    });
+    (sender, thread)
+}
+
+fn handle_wled_packet(wled: &Wled, name: &String, data: &[u8; 32]) {
     match data[2] {
         5 => make_wled_api_call(wled, name, data),
         7 => make_wled_mouse_call(wled, name, data),
-        8 => start_screensaver(name),
         11 => make_wled_sleep_call(wled, name, data),
         _ => {}
     }
@@ -468,7 +492,7 @@ fn start_read(
     let mut data = [0u8; 32];
 
     std::thread::spawn(move || {
-        let wled = Wled::from_config();
+        let (wled, _) = start_wled(&name, Wled::from_config());
         while !terminate_flag.load(Relaxed) {
             tracing::debug!("{:?}: waiting for data from keyboard...", name);
             // no sleep: read_timeout waits for the next packet, and a sleep here would delay every reply (file sync)

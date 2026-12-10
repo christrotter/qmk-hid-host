@@ -1,5 +1,5 @@
-// the wled calls, driven by whole packets as the firmware sends them (hid_functionality.c) through handle_packet, the
-// read thread's entry point, against a fake wled. the fake keeps segment state and merges each post into it by segment
+// the wled calls, driven by whole packets as the firmware sends them (hid_functionality.c) through handle_wled_packet,
+// the wled thread's entry point, against a fake wled. the fake keeps segment state and merges each post into it by segment
 // id, as wled's /json/state does, so a sleep then wake can be checked end to end. it isn't wled: it ignores "tt", and
 // replaces a segment's whole "col" where wled replaces only the colours given
 use super::*;
@@ -31,7 +31,7 @@ impl FakeWled {
     }
 
     fn send(&self, data: [u8; 32]) {
-        handle_packet(&self.wled, &String::from("test"), &data);
+        handle_wled_packet(&self.wled, &String::from("test"), &data);
     }
 
     fn posts(&self) -> Vec<Value> {
@@ -247,7 +247,7 @@ fn sleep_with_wled_unreachable_does_nothing() {
     // a port that was free a moment ago, so nothing answers on it
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let wled = Wled { endpoint: format!("http://127.0.0.1:{}/json/state", port), sleep_path: sleep_path("unreachable") };
-    handle_packet(&wled, &String::from("test"), &sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
+    handle_wled_packet(&wled, &String::from("test"), &sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
     assert!(!wled.sleep_path.exists());
     let _ = std::fs::remove_dir_all(wled.sleep_path.parent().unwrap());
 }
@@ -257,4 +257,46 @@ fn wake_when_awake_does_nothing() {
     let fake = FakeWled::start("wake-awake", wled_state());
     fake.send(packet(SLEEP, &[0]));
     assert_eq!(fake.posts(), Vec::<Value>::new());
+}
+
+// issue 5: the read thread hands wled packets to the wled thread and goes on, so a wled that never answers (each call
+// waits out its 5s timeout) doesn't hold up the packets behind them
+#[test]
+fn read_path_doesnt_wait_for_wled() {
+    // accepts connections (the os's backlog) but never answers
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let wled = Wled {
+        endpoint: format!("http://{}/json/state", listener.local_addr().unwrap()),
+        sleep_path: sleep_path("never-answers"),
+    };
+    let dir = wled.sleep_path.parent().unwrap().to_path_buf();
+    let (sender, _) = start_wled(&String::from("test"), wled);
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        handle_packet(&sender, &String::from("test"), &packet(LAYER, &[6, 255, 0, 255]));
+        handle_packet(&sender, &String::from("test"), &packet(MOUSE, &[1]));
+    }
+    assert!(started.elapsed() < Duration::from_millis(100), "took {:?}", started.elapsed());
+    drop(listener);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// the wled thread makes the calls in the order the packets came, so a layer packet between a sleep and a wake is
+// ignored, and it ends once the sender is dropped
+#[test]
+fn wled_thread_keeps_packet_order() {
+    let fake = FakeWled::start("thread-order", wled_state());
+    let wled = Wled { endpoint: fake.wled.endpoint.clone(), sleep_path: fake.wled.sleep_path.clone() };
+    let (sender, thread) = start_wled(&String::from("test"), wled);
+    let sleep = sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+    for data in [sleep, packet(LAYER, &[6, 255, 0, 255]), packet(SLEEP, &[0]), packet(LAYER, &[6, 1, 2, 3])] {
+        handle_packet(&sender, &String::from("test"), &data);
+    }
+    drop(sender);
+    thread.join().unwrap();
+    let posts = fake.posts();
+    // sleep, wake (mouse off at once, then the rest), then the last layer colour; the one sent while asleep is ignored
+    assert_eq!(posts.len(), 4);
+    assert_eq!(posts[3], json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]] }] }));
+    assert!(!fake.wled.sleep_path.exists());
 }
