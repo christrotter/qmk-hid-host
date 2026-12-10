@@ -55,7 +55,7 @@ enum StatusIcon {
             ctx.fillPath()
             ctx.setBlendMode(.clear)
             ctx.addPath(psi)
-            if image(for: badge) != nil { ctx.addPath(circle(badgeCentre, badgeRadius + badgeGap)) }
+            if StatusIcon.image(for: badge) != nil { ctx.addPath(circle(badgeCentre, badgeRadius + badgeGap)) }
             ctx.fillPath()
             if badge == .deviceMissing { // a gap either side of the slash, then the slash
                 ctx.setLineCap(.round)
