@@ -68,7 +68,7 @@ Packet layout: `[2-byte source id][type][type id][data]`.
 
 ## Issues
 
-- `issues.md`: running tally of open issues. Its header explains the format. Check it before changing a subsystem.
+- `issues.md`: running tally of open issues, ranked by priority (P1 first). Its header explains the format and the priorities; mention any open P1 when starting work here. Check it before changing a subsystem.
 - `issues-fixed.md`: fixed issues, moved out of `issues.md`.
 - `wont-do.md`: changes we've decided against, and why. Read it before proposing or starting a fix.
 - `APPSENSE_RECONNECT_FINDINGS.md`: evidence for issue 1. Read it before touching connect or provider lifecycle code.
