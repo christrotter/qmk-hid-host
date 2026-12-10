@@ -5,8 +5,11 @@
 // tab URL and title.
 // ============================================================================
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// How long a tab query may take before osascript is killed (issue 6)
+const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Represents information about the currently active Chrome tab
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,12 +73,35 @@ pub fn get_active_chrome_tab() -> ChromeTabResult {
     let script = "tell application \"Google Chrome\" to if it is running then if (count of windows) > 0 then return URL of active tab of front window";
 
     // Execute the AppleScript with optimized single-line format
-    let output = Command::new("osascript")
+    let mut child = Command::new("osascript")
         .arg("-ss") // Use strict mode for faster parsing
         .arg("-e")
         .arg(script)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| ChromeTabError::ExecutionError(format!("Failed to execute osascript: {}", e)))?;
+
+    // A hung Chrome holds osascript for the Apple Event timeout (~120s), which would block AppSense's stop() and the
+    // provider restart with it (issue 6), so give up after OSASCRIPT_TIMEOUT. The output is one URL, far below the
+    // pipe buffer, so waiting before reading can't deadlock
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() >= OSASCRIPT_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!("chrome tab: osascript gave no answer within {:?}, killed it", OSASCRIPT_TIMEOUT);
+                return Err(ChromeTabError::ExecutionError("osascript timed out".to_string()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => return Err(ChromeTabError::ExecutionError(format!("Failed to wait for osascript: {}", e))),
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| ChromeTabError::ExecutionError(format!("Failed to read osascript output: {}", e)))?;
 
     if !output.status.success() {
         // Check if it's just Chrome not running or no window
