@@ -56,7 +56,10 @@ fn main() {
     });
 
     let args = Args::parse();
-    let config = load_config(args.config.unwrap_or("./qmk-hid-host.json".into()));
+    let config_path: std::path::PathBuf = args.config.unwrap_or("./qmk-hid-host.json".into());
+    // marks the start of a run in the log, so a log covering several runs can be split (pipeline.sh status)
+    tracing::info!("host: started, pid {}, config {}", std::process::id(), config_path.display());
+    let config = load_config(config_path);
     let reconnect_delay = config.reconnect_delay.unwrap_or(1000);
     for device in &config.devices {
         let host_to_device_sender = host_to_device_sender.clone();

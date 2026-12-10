@@ -372,14 +372,15 @@ fn post_wled_state(wled: &Wled, name: &String, payload: &serde_json::Value) {
     let api_endpoint = &wled.endpoint;
     match client.post(api_endpoint).timeout(Duration::from_secs(5)).json(payload).send() {
         Ok(response) => {
+            // "wled: call ..." is fixed wording, for grep and pipeline.sh status
             if response.status().is_success() {
-                tracing::debug!("{}: API call succeeded: {:?}", name, response.text().unwrap_or_default());
+                tracing::debug!("{}: wled: call ok: {} -> {:?}", name, payload, response.text().unwrap_or_default());
             } else {
-                tracing::error!("{}: API call failed with status: {}", name, response.status());
+                tracing::error!("{}: wled: call failed with status {}: {}", name, response.status(), payload);
             }
         }
         Err(e) => {
-            tracing::error!("{}: API call error: {}", name, e);
+            tracing::error!("{}: wled: call failed: {}: {}", name, e, payload);
         }
     }
 }

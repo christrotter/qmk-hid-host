@@ -7,6 +7,7 @@
 #   ./pipeline.sh rollback    reinstall the previous host binary; running it twice undoes it (install.sh --rollback)
 #   ./pipeline.sh verify      end to end on the installed host, keyboard and wled: switches apps (Finder, then an app
 #                             with a profile, then Finder) and checks wled's layer segment follows, then refocuses your app
+#   ./pipeline.sh status      what's installed and running: host, keyboards, last profile, wled, errors this run
 #   ./pipeline.sh logs [N]    last N lines of the host log (default 50)
 #
 # Each stage prints one result line, plus the errors if it fails; its full output is in target/pipeline/<stage>.log.
@@ -20,7 +21,7 @@ OUT_DIR="$REPO/target/pipeline"
 LOG_FILE="${LOG_FILE:-$HOME/Library/Logs/$NAME.log}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/Documents/$NAME}"
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 2; }
 
 # run <stage> <command...>: runs the command with its output saved to target/pipeline/<stage>.log.
@@ -88,15 +89,102 @@ wait_colour() {
 
 verify_fail() { echo "FAIL: $*"; exit 1; }
 
+# the log since the host's last start ("host: started", src/main.rs); all of it for a host older than that line
+run_log() {
+    [ -f "$LOG_FILE" ] || return 0
+    local n
+    n="$({ grep -n ' host: started, pid ' "$LOG_FILE" || true; } | tail -n 1 | cut -d: -f1)"
+    tail -n +"${n:-1}" "$LOG_FILE"
+}
+
+# "<device> connected" / "<device> disconnected", each device's last state this run (src/keyboard.rs; the menu-bar app
+# parses the same lines)
+device_states() {
+    run_log | { grep -E 'qmk_hid_host::keyboard: .*: (connected|disconnected)$' || true; } | sed 's/.*keyboard: //' |
+        awk -F': ' '{ s[$1] = $2 } END { for (d in s) print d, s[d] }' | sort
+}
+connected_keyboards() { device_states | awk '$NF == "connected" { $NF = ""; sub(/ $/, ""); print }' | paste -sd, -; }
+
+# a stamp line's value (install.sh writes "<key> <value>" lines; the last one wins)
+stamp_value() { [ -f "$1" ] && awk -v k="$2" '$1 == k { $1 = ""; v = substr($0, 2) } END { print v }' "$1"; }
+describe_stamp() {
+    [ -f "$1" ] || { echo "unknown (installed before deploy stamps)"; return; }
+    local out profile deployed rb
+    out="$(stamp_value "$1" commit)"
+    profile="$(stamp_value "$1" profile)"
+    deployed="$(stamp_value "$1" deployed)"
+    rb="$(stamp_value "$1" rolledback)"
+    [ -z "$profile" ] || out="$out, $profile build"
+    [ -z "$deployed" ] || out="$out, deployed $deployed"
+    [ -z "$rb" ] || out="$out, reinstalled by rollback $rb"
+    echo "$out"
+}
+
+do_status() {
+    local problems=() pids stamp="$INSTALL_DIR/$NAME.deployed"
+    echo "==> status"
+    pids="$(pgrep -x "$NAME" | paste -sd' ' - || true)"
+    if [ -z "$pids" ]; then
+        echo "host:      NOT running"
+        problems+=("the host isn't running")
+    else
+        echo "host:      running, pid $pids, up $(ps -o etime= -p "${pids%% *}" | tr -d ' ')"
+        [ "$pids" = "${pids%% *}" ] || problems+=("more than one host is running ($pids); they share the keyboard")
+    fi
+    local installed repo
+    installed="$(stamp_value "$stamp" commit || true)"
+    repo="$(git describe --always --dirty --abbrev=7)"
+    printf 'installed: %s' "$(describe_stamp "$stamp")"
+    if [ -n "$installed" ] && [ "$installed" != "$repo" ]; then printf '; the repo is at %s' "$repo"; fi
+    echo
+    echo "previous:  $(describe_stamp "$stamp.prev")"
+
+    local states
+    states="$(device_states | paste -sd, - | sed 's/,/, /g')"
+    echo "keyboards: ${states:-none this run}"
+    [ -n "$(connected_keyboards)" ] || problems+=("no keyboard connected")
+
+    local profile
+    profile="$(run_log | { grep 'profiles: Focus ' || true; } | tail -n 1)"
+    if [ -n "$profile" ]; then
+        echo "profile:   ${profile##* -> } (keyboard acked at $(cut -c12-19 <<<"$profile") UTC)"
+    else
+        echo "profile:   none pushed this run"
+    fi
+
+    local state
+    endpoint="$(jq -r '.apiEndpoint // empty' "$INSTALL_DIR/$NAME.json" 2>/dev/null || true)"
+    if state="$(curl -fsS --max-time 3 "$endpoint" 2>/dev/null)"; then
+        printf 'wled:      %s at %s: ' "$([ -e "$INSTALL_DIR/wled-sleep.json" ] && echo asleep || echo awake)" "$endpoint"
+        jq -r '[(.seg[] | select(.id == 1) | "layer \(.col[0][0:3] | map(tostring) | join(","))"),
+                (.seg[] | select(.id == 2) | "mouse \(if .on then "on, fx \(.fx)" else "off" end)")] | join("; ")' <<<"$state"
+    else
+        echo "wled:      NOT answering at ${endpoint:-(no apiEndpoint in $INSTALL_DIR/$NAME.json)}"
+        problems+=("wled isn't answering")
+    fi
+
+    local log errors warnings
+    log="$(run_log)"
+    errors="$({ grep -c ' ERROR ' <<<"$log" || true; })"
+    warnings="$({ grep -c ' WARN ' <<<"$log" || true; })"
+    echo "log:       $errors errors, $warnings warnings this run ($LOG_FILE)"
+    [ "$errors" = 0 ] || echo "           last error: $(grep ' ERROR ' <<<"$log" | tail -n 1 | cut -c1-200)"
+
+    if [ ${#problems[@]} -eq 0 ]; then
+        echo "==> status: ok"
+    else
+        printf '==> status: PROBLEM: %s\n' "$(printf '%s; ' "${problems[@]}" | sed 's/; $//')"
+        exit 1
+    fi
+}
+
 do_verify() {
     local config="$INSTALL_DIR/$NAME.json" profiles="$INSTALL_DIR/profiles.json"
     printf '==> verify: '
     pgrep -x "$NAME" >/dev/null || verify_fail "the host isn't running (./pipeline.sh deploy)"
-    # each device's last connected/disconnected line in the log, which install.sh empties
     local keyboards
-    keyboards="$(grep -E 'qmk_hid_host::keyboard: .*: (connected|disconnected)$' "$LOG_FILE" 2>/dev/null | sed 's/.*keyboard: //' |
-        awk -F': ' '{ s[$1] = $2 } END { for (d in s) if (s[d] == "connected") print d }' | sort | paste -sd, - || true)"
-    [ -n "$keyboards" ] || verify_fail "no keyboard connected, per $LOG_FILE"
+    keyboards="$(connected_keyboards)"
+    [ -n "$keyboards" ] || verify_fail "no keyboard connected this run, per $LOG_FILE"
     endpoint="$(jq -r '.apiEndpoint // empty' "$config")"
     [ -n "$endpoint" ] || verify_fail "no apiEndpoint in $config"
     layer_colour >/dev/null 2>&1 || verify_fail "wled isn't answering at $endpoint, or has no segment 1"
@@ -139,7 +227,7 @@ do_verify() {
 cmd=$1
 shift
 case "$cmd" in
-    check|test|deploy|rollback|verify) [ $# -eq 0 ] || die "$cmd takes no arguments" ;;
+    check|test|deploy|rollback|verify|status) [ $# -eq 0 ] || die "$cmd takes no arguments" ;;
 esac
 
 case "$cmd" in
@@ -156,6 +244,7 @@ case "$cmd" in
         run rollback ./install.sh --rollback
         install_summary rollback ;;
     verify) do_verify ;;
+    status) do_status ;;
     logs)
         [ $# -le 1 ] || die "logs takes at most one argument"
         lines=${1:-50}

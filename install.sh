@@ -113,6 +113,17 @@ fi
 cp "$host_bin" "$tmp"
 ditto "$bundle" "$new_app"
 
+# What's installed, for pipeline.sh status: <binary>.deployed, moved to .prev with the binary. A rollback brings back
+# the previous binary's stamp.
+stamp="$INSTALL_DIR/$NAME.deployed"
+if [ "$host_bin" = "$INSTALL_DIR/$NAME.prev" ]; then
+    cp "$stamp.prev" "$work/stamp" 2>/dev/null || echo "commit unknown" >"$work/stamp"
+    echo "rolledback $(date '+%Y-%m-%d %H:%M:%S')" >>"$work/stamp"
+else
+    printf 'commit %s\nprofile %s\ndeployed %s\n' "$(git -C "$REPO" describe --always --dirty --abbrev=7 2>/dev/null || echo unknown)" \
+        "$profile" "$(date '+%Y-%m-%d %H:%M:%S')" >"$work/stamp"
+fi
+
 unload_agent
 # Also stop copies started by hand or by cargo run: two hosts would share the keyboard.
 pids="$(running)"
@@ -134,8 +145,10 @@ fi
 
 if [ -f "$INSTALL_DIR/$NAME" ]; then
     mv -f "$INSTALL_DIR/$NAME" "$INSTALL_DIR/$NAME.prev"
+    if [ -f "$stamp" ]; then mv -f "$stamp" "$stamp.prev"; else rm -f "$stamp.prev"; fi
 fi
 mv -f "$tmp" "$INSTALL_DIR/$NAME"
+mv -f "$work/stamp" "$stamp"
 rm -rf "${APP:?}"
 mv "$new_app" "$APP"
 
