@@ -180,7 +180,7 @@ fn sleep_then_wake_puts_wled_back() {
     let colours = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
     fake.send(sleep_packet(colours));
     assert!(fake.wled.sleep_path.exists());
-    let seg = |id| json!({ "id": id, "on": true, "bri": 128, "col": colours, "fx": 74, "sx": 64, "ix": 128, "pal": 5 });
+    let seg = |id| json!({ "id": id, "on": true, "bri": 64, "col": colours, "fx": 74, "sx": 0, "ix": 8, "pal": 5 });
     assert_eq!(fake.posts(), vec![json!({ "tt": 20, "seg": [seg(0), seg(1), seg(2)] })]);
 
     // asleep: layer and mouse packets are ignored

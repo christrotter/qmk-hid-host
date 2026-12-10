@@ -241,11 +241,12 @@ const WLED_FX_COLORTWINKLES: u8 = 74;
 // wled palettes: "* Colors Only" uses just the segment's three colours (the keyboard's palette); rainbow is wled's own
 const WLED_PAL_COLORS_ONLY: u8 = 5;
 const WLED_PAL_RAINBOW: u8 = 11;
-// colortwinkles speed and how many leds twinkle at once, 0-255
-const WLED_SLEEP_SPEED: u8 = 64;
-const WLED_SLEEP_DENSITY: u8 = 128;
+// colortwinkles fade speed and spawn speed (how often a new twinkle starts), 0-255. a twinkle fades by 8 + speed / 8 per
+// frame on the way down (most of its life), so 0 is the longest it lasts; only while wled's master brightness is over 28
+const WLED_SLEEP_SPEED: u8 = 0;
+const WLED_SLEEP_DENSITY: u8 = 8;
 // segment brightness while asleep, 0-255, on top of wled's master brightness
-const WLED_SLEEP_BRI: u8 = 128;
+const WLED_SLEEP_BRI: u8 = 64;
 // fade into the sparkle and back out of it, in wled's 100ms steps
 const WLED_SLEEP_FADE: u16 = 20;
 
