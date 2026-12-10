@@ -35,6 +35,10 @@ struct Args {
 // packets each broadcast channel holds for a receiver that hasn't read them yet
 const CHANNEL_CAPACITY: usize = 64;
 
+// set by `start` while the providers are running. the heartbeat is sent only while it's set, so the keyboard's APPSENSE
+// cell shows the providers are up, not just that the host can write (issue 8)
+static PROVIDERS_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() {
     let env_filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
@@ -51,7 +55,10 @@ fn main() {
     let heartbeat_sender = host_to_device_sender.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        tracing::debug!("Sending heartbeat [0x00; 32] to device(s)");
+        if !PROVIDERS_STARTED.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        tracing::debug!("Sending heartbeat [0x06; 32] to device(s)");
         let _ = heartbeat_sender.send(vec![0x06; 32]);
     });
 
@@ -148,6 +155,7 @@ fn start(
             // if new device is connected - restart providers to send all available data
             if is_started && (connected_count == 0 || is_connected) {
                 is_started = false;
+                PROVIDERS_STARTED.store(false, std::sync::atomic::Ordering::Relaxed);
                 providers.iter().for_each(|p| p.stop());
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
@@ -155,6 +163,7 @@ fn start(
             if !is_started && connected_count > 0 {
                 is_started = true;
                 providers.iter().for_each(|p| p.start());
+                PROVIDERS_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }

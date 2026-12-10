@@ -472,7 +472,6 @@ fn start_write(
                         break;
                     }
                 }
-                // every 1 second we want to broadcast a heartbeat message of 0x00
             }
         }
         tracing::debug!("{:?}: write thread terminated", name);
