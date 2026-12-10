@@ -108,6 +108,8 @@ fn get_providers(
         AppSenseProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone(), config::profiles_path()),
         // the host files that travel with the keyboard (profiles, history, config), see sync/mod.rs
         sync::SyncProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone(), config::config_dir()),
+        // the keyboard's meeting mute and camera keys, through the qmk-meeting helper, see providers/meeting.rs
+        providers::meeting::MeetingProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone()),
     ];
 }
 

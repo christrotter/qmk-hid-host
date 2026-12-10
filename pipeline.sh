@@ -51,6 +51,7 @@ install_summary() { sed -n '/^Installed and running/,$p' "$OUT_DIR/$1.log"; }
 do_check() {
     run check cargo check --locked --all-targets --message-format=short
     run check-swift swiftc -typecheck macos/*.swift
+    run check-meeting swiftc -typecheck macos/meeting/*.swift
 }
 
 do_test() {

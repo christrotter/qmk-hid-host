@@ -73,6 +73,8 @@ trap 'rm -rf "${work:?}" "${tmp:?}" "${new_app:?}"' EXIT
 bundle="$work/app.app"
 mkdir -p "$bundle/Contents/MacOS"
 swiftc -O -o "$bundle/Contents/MacOS/$TRAY" "$REPO"/macos/*.swift
+# the meeting keys' helper (src/providers/meeting.rs finds it here); inside the bundle, so it gets the app's permissions
+swiftc -O -o "$bundle/Contents/MacOS/qmk-meeting" "$REPO"/macos/meeting/*.swift
 info="$bundle/Contents/Info.plist"
 plutil -create xml1 "$info"
 set_key() { plutil -insert "$2" "$3" "$4" "$1"; }
@@ -81,7 +83,7 @@ set_key "$info" CFBundleName -string "QMK HID Host"
 set_key "$info" CFBundleExecutable -string "$TRAY"
 set_key "$info" CFBundlePackageType -string APPL
 set_key "$info" LSUIElement -bool YES
-set_key "$info" NSAppleEventsUsageDescription -string "Reads the active Chrome tab to switch keyboard layers."
+set_key "$info" NSAppleEventsUsageDescription -string "Reads the active Chrome tab to switch keyboard layers, and mutes Google Meet calls from the keyboard."
 set_key "$info" NSDocumentsFolderUsageDescription -string "The host and its configuration are stored in Documents."
 set_key "$info" HostPath -string "$INSTALL_DIR/$NAME"
 set_key "$info" ConfigPath -string "$INSTALL_DIR/$NAME.json"

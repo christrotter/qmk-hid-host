@@ -44,6 +44,10 @@ impl Provider for RelayProvider {
                     if data.get(2) == Some(&crate::sync::FILES_TYPE) {
                         continue;
                     }
+                    // nor are the meeting keys' toggles (providers/meeting.rs)
+                    if data.get(2) == Some(&super::meeting::MEETING_TYPE) {
+                        continue;
+                    }
                     if let Err(e) = host_to_device_sender.send(data) {
                         tracing::error!("Relay Provider failed to send data: {:?}", e);
                     }
