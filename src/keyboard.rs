@@ -7,6 +7,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::config::{get_config, wled_sleep_path, Device};
 use reqwest::blocking::Client;
 use serde_json::json;
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub struct Keyboard {
@@ -152,20 +153,50 @@ impl Keyboard {
     }
 }
 
+// where the wled calls go: wled's /json/state, and the file that marks it asleep. from the config, or a fake wled in
+// the tests
+struct Wled {
+    endpoint: String,
+    sleep_path: PathBuf,
+}
+
+impl Wled {
+    fn from_config() -> Self {
+        Wled { endpoint: get_config().api_endpoint.clone(), sleep_path: wled_sleep_path() }
+    }
+
+    fn asleep(&self) -> bool {
+        self.sleep_path.exists()
+    }
+}
+
+// what the host itself does with a packet from the keyboard, by its type (data[2], hid_functionality.h). the relay
+// forwards every packet as well
+fn handle_packet(wled: &Wled, name: &String, data: &[u8; 32]) {
+    // todo this will have to change to match the new pid paradigm
+    match data[2] {
+        5 => make_wled_api_call(wled, name, data),
+        7 => make_wled_mouse_call(wled, name, data),
+        8 => start_screensaver(name),
+        11 => make_wled_sleep_call(wled, name, data),
+        _ => {}
+    }
+}
+
 // wled segment id of the qmk-layer segment (wled-pipeline's create_qmk_segment)
 const WLED_LAYER_SEGMENT: u8 = 1;
 
 // the keyboard's layer: data[3] is the highest layer (never the mouse layer), data[4..7] its colour as rgb. the colour
 // is the firmware's (LAYER_<name>_COLOUR), so it's set straight on the layer segment, instantly. only that segment is
 // touched, so the mouse segment (make_wled_mouse_call's) keeps its state
-fn make_wled_api_call(name: &String, data: &[u8; 32]) {
-    if wled_asleep() {
+fn make_wled_api_call(wled: &Wled, name: &String, data: &[u8; 32]) {
+    if wled.asleep() {
         tracing::debug!("{}: wled asleep, layer colour ignored", name);
         return;
     }
     let rgb = [data[4], data[5], data[6]];
     tracing::debug!("{}: layer {} colour {:?}", name, data[3], rgb);
-    post_wled_state(name, &json!({ "tt": 0, "seg": [{ "id": WLED_LAYER_SEGMENT, "col": [rgb] }] }));
+    post_wled_state(wled, name, &json!({ "tt": 0, "seg": [{ "id": WLED_LAYER_SEGMENT, "col": [rgb] }] }));
 }
 
 // wled segment id of the qmk-mouse segment (wled-pipeline's create_mouse_segment)
@@ -182,8 +213,8 @@ const WLED_MOUSE_PULSE_SPEED: u8 = 128;
 // the keyboard's mouse fin: data[3] 1 = active, snap the mouse segment on, solid; 2 = toggled on, snap it on, pulsing;
 // 0 = turn it off, fading over data[4..6] ms (0 ms when the mouse layer drops early). "tt" is wled's transition for this
 // call only, in 100ms steps. the off call leaves the effect alone, so a fade looks like what was showing
-fn make_wled_mouse_call(name: &String, data: &[u8; 32]) {
-    if wled_asleep() {
+fn make_wled_mouse_call(wled: &Wled, name: &String, data: &[u8; 32]) {
+    if wled.asleep() {
         tracing::debug!("{}: wled asleep, mouse state ignored", name);
         return;
     }
@@ -196,7 +227,7 @@ fn make_wled_mouse_call(name: &String, data: &[u8; 32]) {
         }
     };
     tracing::debug!("{}: mouse segment state {}: {}", name, data[3], payload);
-    post_wled_state(name, &payload);
+    post_wled_state(wled, name, &payload);
 }
 
 // wled segment id of the base segment, the rest of the strip (wled-pipeline's create_base_segment)
@@ -218,23 +249,19 @@ const WLED_SLEEP_BRI: u8 = 128;
 // fade into the sparkle and back out of it, in wled's 100ms steps
 const WLED_SLEEP_FADE: u16 = 20;
 
-fn wled_asleep() -> bool {
-    wled_sleep_path().exists()
-}
-
 // the keyboard's sleep (any: screen timeout, UI_SLEEP or KC_MACLOCK): data[3] 1 = asleep, data[4] 1 = its rainbow palette, data[5..14] its palette as three
 // rgb colours; 0 = awake. the keyboard resends its layer and mouse state after waking, since they're ignored meanwhile
-fn make_wled_sleep_call(name: &String, data: &[u8; 32]) {
+fn make_wled_sleep_call(wled: &Wled, name: &String, data: &[u8; 32]) {
     if data[3] == 0 {
-        wled_wake(name);
+        wled_wake(wled, name);
         return;
     }
-    let path = wled_sleep_path();
+    let path = &wled.sleep_path;
     // already asleep (e.g. the wake was missed): the saved state is still the awake one, so keep it
     if !path.exists() {
         // without a saved state waking couldn't put wled back, so don't sleep
-        let Some(saved) = get_wled_segments(name) else { return };
-        if let Err(e) = std::fs::write(&path, saved.to_string()) {
+        let Some(saved) = get_wled_segments(wled, name) else { return };
+        if let Err(e) = std::fs::write(path, saved.to_string()) {
             tracing::error!("{}: couldn't save wled's state to {:?}, not sleeping it: {}", name, path, e);
             return;
         }
@@ -249,13 +276,13 @@ fn make_wled_sleep_call(name: &String, data: &[u8; 32]) {
         })
         .collect();
     tracing::debug!("{}: wled asleep, colours {:?} pal {}", name, colours, pal);
-    post_wled_state(name, &json!({ "tt": WLED_SLEEP_FADE, "seg": segs }));
+    post_wled_state(wled, name, &json!({ "tt": WLED_SLEEP_FADE, "seg": segs }));
 }
 
 // the sleep segments as they are now, with only the keys the sleep sparkle changes
-fn get_wled_segments(name: &String) -> Option<serde_json::Value> {
+fn get_wled_segments(wled: &Wled, name: &String) -> Option<serde_json::Value> {
     let state: serde_json::Value = match Client::new()
-        .get(&get_config().api_endpoint)
+        .get(&wled.endpoint)
         .timeout(Duration::from_secs(5))
         .send()
         .and_then(|r| r.error_for_status())
@@ -292,9 +319,9 @@ fn get_wled_segments(name: &String) -> Option<serde_json::Value> {
 
 // puts back what the sleep sparkle replaced. the saved state is dropped even if wled can't be reached, since keeping it
 // would keep ignoring the keyboard's layer and mouse packets
-fn wled_wake(name: &String) {
-    let path = wled_sleep_path();
-    let saved = match std::fs::read(&path) {
+fn wled_wake(wled: &Wled, name: &String) {
+    let path = &wled.sleep_path;
+    let saved = match std::fs::read(path) {
         Ok(saved) => saved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::debug!("{}: wled wasn't asleep", name);
@@ -312,13 +339,13 @@ fn wled_wake(name: &String) {
             // shows, so with the fade it would keep sparkling until the fade ended
             let (off, on): (Vec<_>, Vec<_>) = segs.into_iter().partition(|seg| seg["on"] == json!(false));
             if !off.is_empty() {
-                post_wled_state(name, &json!({ "tt": 0, "seg": off }));
+                post_wled_state(wled, name, &json!({ "tt": 0, "seg": off }));
             }
-            post_wled_state(name, &json!({ "tt": WLED_SLEEP_FADE, "seg": on }));
+            post_wled_state(wled, name, &json!({ "tt": WLED_SLEEP_FADE, "seg": on }));
         }
         Err(e) => tracing::error!("{}: wled's saved state in {:?} isn't json: {}", name, path, e),
     }
-    if let Err(e) = std::fs::remove_file(&path) {
+    if let Err(e) = std::fs::remove_file(path) {
         tracing::error!("{}: couldn't remove {:?}: {}", name, path, e);
     }
 }
@@ -337,12 +364,12 @@ fn start_screensaver(name: &String) {
     });
 }
 
-fn post_wled_state(name: &String, payload: &serde_json::Value) {
+fn post_wled_state(wled: &Wled, name: &String, payload: &serde_json::Value) {
     // Create a blocking HTTP client
     let client = Client::new();
 
     // Make the API call
-    let api_endpoint = &get_config().api_endpoint;
+    let api_endpoint = &wled.endpoint;
     match client.post(api_endpoint).timeout(Duration::from_secs(5)).json(payload).send() {
         Ok(response) => {
             if response.status().is_success() {
@@ -439,6 +466,7 @@ fn start_read(
     let mut data = [0u8; 32];
 
     std::thread::spawn(move || {
+        let wled = Wled::from_config();
         while !terminate_flag.load(Relaxed) {
             tracing::debug!("{:?}: waiting for data from keyboard...", name);
             // no sleep: read_timeout waits for the next packet, and a sleep here would delay every reply (file sync)
@@ -446,20 +474,7 @@ fn start_read(
             // Set a timeout for device.read or use a non-blocking approach if available
             match device.read_timeout(data.as_mut(), 100) {
                 Ok(result) if result > 0 => {
-                    // Process data...
-                    if result > 0 {
-                        // todo this will have to change to match the new pid paradigm
-                        if data[2] == 5 {
-                            // tracing::debug!("{:?}: CE found {:?}", name, data);
-                            make_wled_api_call(&name, &data);
-                        } else if data[2] == 7 {
-                            make_wled_mouse_call(&name, &data);
-                        } else if data[2] == 8 {
-                            start_screensaver(&name);
-                        } else if data[2] == 11 {
-                            make_wled_sleep_call(&name, &data);
-                        }
-                    }
+                    handle_packet(&wled, &name, &data);
                     let _ = device_to_host_sender.send(data.to_vec());
                 }
                 Err(err) => {
@@ -474,3 +489,6 @@ fn start_read(
         tracing::debug!("{:?}: read thread terminated", name);
     })
 }
+
+#[cfg(test)]
+mod tests;

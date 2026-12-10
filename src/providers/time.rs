@@ -74,3 +74,18 @@ impl Provider for TimeProvider {
         self.generation.fetch_add(1, Relaxed);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn clock_packet_matches_the_firmware_layout() {
+        // a wednesday
+        let now = Local.with_ymd_and_hms(2026, 12, 9, 19, 4, 5).unwrap();
+        let mut expected = vec![0u8; 32];
+        expected[..11].copy_from_slice(&[0xC1, 0x0C, 0x09, 0x00, 26, 12, 9, 3, 19, 4, 5]);
+        assert_eq!(make_packet(&now), expected);
+    }
+}

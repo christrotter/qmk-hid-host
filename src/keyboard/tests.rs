@@ -1,0 +1,260 @@
+// the wled calls, driven by whole packets as the firmware sends them (hid_functionality.c) through handle_packet, the
+// read thread's entry point, against a fake wled. the fake keeps segment state and merges each post into it by segment
+// id, as wled's /json/state does, so a sleep then wake can be checked end to end. it isn't wled: it ignores "tt", and
+// replaces a segment's whole "col" where wled replaces only the colours given
+use super::*;
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
+
+struct FakeWled {
+    state: Arc<Mutex<Value>>,
+    posts: Arc<Mutex<Vec<Value>>>,
+    wled: Wled,
+}
+
+impl FakeWled {
+    // a fake wled on a free local port, with its sleep file in a fresh folder named after the test
+    fn start(test: &str, state: Value) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/json/state", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(state));
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let (s, p) = (state.clone(), posts.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                serve(stream, &s, &p);
+            }
+        });
+        FakeWled { state, posts, wled: Wled { endpoint, sleep_path: sleep_path(test) } }
+    }
+
+    fn send(&self, data: [u8; 32]) {
+        handle_packet(&self.wled, &String::from("test"), &data);
+    }
+
+    fn posts(&self) -> Vec<Value> {
+        self.posts.lock().unwrap().clone()
+    }
+
+    fn seg(&self, id: u64) -> Value {
+        seg_by_id(&self.state.lock().unwrap(), id).clone()
+    }
+}
+
+impl Drop for FakeWled {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.wled.sleep_path.parent().unwrap());
+    }
+}
+
+fn sleep_path(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("qmk-hid-host-test-{}-{}", std::process::id(), test));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("wled-sleep.json")
+}
+
+// one request per connection: GET returns the state, POST merges its segments into it and returns success
+fn serve(mut stream: TcpStream, state: &Mutex<Value>, posts: &Mutex<Vec<Value>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request = String::new();
+    reader.read_line(&mut request).unwrap();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = v.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let reply = if request.starts_with("POST") {
+        let post: Value = serde_json::from_slice(&body).unwrap();
+        let mut state = state.lock().unwrap();
+        for update in post["seg"].as_array().unwrap() {
+            let id = update["id"].as_u64().unwrap();
+            if let Some(seg) = state["seg"].as_array_mut().unwrap().iter_mut().find(|s| s["id"] == id) {
+                for (k, v) in update.as_object().unwrap() {
+                    seg[k] = v.clone();
+                }
+            }
+        }
+        posts.lock().unwrap().push(post);
+        json!({ "success": true })
+    } else {
+        state.lock().unwrap().clone()
+    };
+    let body = reply.to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+}
+
+fn seg_by_id(state: &Value, id: u64) -> &Value {
+    state["seg"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap()
+}
+
+// wled-pipeline's three segments, the mouse one off: base, qmk-layer, qmk-mouse. start/stop aren't touched by any call
+fn wled_state() -> Value {
+    json!({ "on": true, "bri": 128, "seg": [
+        { "id": 0, "start": 0, "stop": 40, "on": true, "bri": 255, "col": [[66, 205, 255], [0, 0, 0], [0, 0, 0]],
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+        { "id": 1, "start": 40, "stop": 50, "on": true, "bri": 255, "col": [[192, 192, 192], [0, 0, 0], [0, 0, 0]],
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+        { "id": 2, "start": 50, "stop": 60, "on": false, "bri": 255, "col": [[255, 128, 0], [76, 38, 0], [0, 0, 0]],
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+    ]})
+}
+
+// a keyboard packet: [source id][type][type id and data...], zero-padded to 32 bytes
+fn packet(kind: u8, rest: &[u8]) -> [u8; 32] {
+    let mut data = [0u8; 32];
+    data[0..2].copy_from_slice(&[0xA4, 0x22]);
+    data[2] = kind;
+    data[3..3 + rest.len()].copy_from_slice(rest);
+    data
+}
+
+const LAYER: u8 = 0x05;
+const MOUSE: u8 = 0x07;
+const SLEEP: u8 = 0x0B;
+
+// _WLED_SLEEP, asleep: the keyboard's palette (not rainbow) as three rgb colours
+fn sleep_packet(colours: [[u8; 3]; 3]) -> [u8; 32] {
+    packet(SLEEP, &[[1, 0].as_slice(), &colours.concat()].concat())
+}
+
+#[test]
+fn layer_packet_sets_only_the_layer_segment() {
+    let fake = FakeWled::start("layer", wled_state());
+    fake.send(packet(LAYER, &[6, 255, 0, 255]));
+    assert_eq!(fake.posts(), vec![json!({ "tt": 0, "seg": [{ "id": 1, "col": [[255, 0, 255]] }] })]);
+    assert_eq!(fake.seg(1)["col"][0], json!([255, 0, 255]));
+    let before = wled_state();
+    assert_eq!(fake.seg(0), *seg_by_id(&before, 0));
+    assert_eq!(fake.seg(2), *seg_by_id(&before, 2));
+}
+
+#[test]
+fn mouse_packets_set_only_the_mouse_segment() {
+    let fake = FakeWled::start("mouse", wled_state());
+    fake.send(packet(MOUSE, &[1]));
+    fake.send(packet(MOUSE, &[2]));
+    fake.send(packet(MOUSE, &[0, 0x05, 0xA9])); // 1449 ms
+    fake.send(packet(MOUSE, &[0, 0x05, 0xAA])); // 1450 ms
+    fake.send(packet(MOUSE, &[0, 0, 0]));
+    assert_eq!(
+        fake.posts(),
+        vec![
+            json!({ "tt": 0, "seg": [{ "id": 2, "on": true, "fx": 0 }] }),
+            json!({ "tt": 0, "seg": [{ "id": 2, "on": true, "fx": 12, "sx": 128 }] }),
+            json!({ "tt": 14, "seg": [{ "id": 2, "on": false }] }),
+            json!({ "tt": 15, "seg": [{ "id": 2, "on": false }] }),
+            json!({ "tt": 0, "seg": [{ "id": 2, "on": false }] }),
+        ]
+    );
+    assert_eq!(fake.seg(1), *seg_by_id(&wled_state(), 1));
+}
+
+#[test]
+fn other_packets_dont_call_wled() {
+    let fake = FakeWled::start("other", wled_state());
+    // heartbeat, a profile ack, a keyboard file reply (0x08, the screensaver, isn't sent: it would start it)
+    for kind in [0x06, 0x0A, 0x0C] {
+        fake.send(packet(kind, &[1, 2, 3, 4]));
+    }
+    assert_eq!(fake.posts(), Vec::<Value>::new());
+}
+
+#[test]
+fn sleep_then_wake_puts_wled_back() {
+    let fake = FakeWled::start("sleep-wake", wled_state());
+    let colours = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+    fake.send(sleep_packet(colours));
+    assert!(fake.wled.sleep_path.exists());
+    let seg = |id| json!({ "id": id, "on": true, "bri": 128, "col": colours, "fx": 74, "sx": 64, "ix": 128, "pal": 5 });
+    assert_eq!(fake.posts(), vec![json!({ "tt": 20, "seg": [seg(0), seg(1), seg(2)] })]);
+
+    // asleep: layer and mouse packets are ignored
+    fake.send(packet(LAYER, &[6, 255, 0, 255]));
+    fake.send(packet(MOUSE, &[1]));
+    assert_eq!(fake.posts().len(), 1);
+
+    fake.send(packet(SLEEP, &[0]));
+    assert!(!fake.wled.sleep_path.exists());
+    let posts = fake.posts();
+    assert_eq!(posts.len(), 3);
+    // the segment that was off (mouse) goes off at once, the rest fade back
+    assert_eq!(posts[1]["tt"], 0);
+    assert_eq!(posts[1]["seg"].as_array().unwrap().iter().map(|s| s["id"].clone()).collect::<Vec<_>>(), [json!(2)]);
+    assert_eq!(posts[2]["tt"], 20);
+    assert_eq!(posts[2]["seg"].as_array().unwrap().iter().map(|s| s["id"].clone()).collect::<Vec<_>>(), [json!(0), json!(1)]);
+    let before = wled_state();
+    for id in 0..3 {
+        assert_eq!(fake.seg(id), *seg_by_id(&before, id), "segment {}", id);
+    }
+
+    // awake again: layer packets go through
+    fake.send(packet(LAYER, &[6, 255, 0, 255]));
+    assert_eq!(fake.posts().len(), 4);
+}
+
+#[test]
+fn rainbow_sleep_uses_wleds_rainbow_palette() {
+    let fake = FakeWled::start("rainbow", wled_state());
+    fake.send(packet(SLEEP, &[1, 1]));
+    for seg in fake.posts()[0]["seg"].as_array().unwrap() {
+        assert_eq!(seg["pal"], 11);
+    }
+}
+
+#[test]
+fn second_sleep_keeps_the_awake_state() {
+    let fake = FakeWled::start("sleep-twice", wled_state());
+    fake.send(sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
+    let saved = std::fs::read(&fake.wled.sleep_path).unwrap();
+    // a missed wake: the second sleep must not save the sparkle as the state to wake to
+    fake.send(sleep_packet([[9, 9, 9], [9, 9, 9], [9, 9, 9]]));
+    assert_eq!(std::fs::read(&fake.wled.sleep_path).unwrap(), saved);
+    assert_eq!(fake.seg(0)["col"][0], json!([9, 9, 9]));
+    fake.send(packet(SLEEP, &[0]));
+    let before = wled_state();
+    for id in 0..3 {
+        assert_eq!(fake.seg(id), *seg_by_id(&before, id), "segment {}", id);
+    }
+}
+
+#[test]
+fn sleep_without_a_mouse_segment_does_nothing() {
+    let mut state = wled_state();
+    state["seg"].as_array_mut().unwrap().pop();
+    let fake = FakeWled::start("no-mouse-seg", state);
+    fake.send(sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
+    assert!(!fake.wled.sleep_path.exists());
+    assert_eq!(fake.posts(), Vec::<Value>::new());
+}
+
+#[test]
+fn sleep_with_wled_unreachable_does_nothing() {
+    // a port that was free a moment ago, so nothing answers on it
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let wled = Wled { endpoint: format!("http://127.0.0.1:{}/json/state", port), sleep_path: sleep_path("unreachable") };
+    handle_packet(&wled, &String::from("test"), &sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
+    assert!(!wled.sleep_path.exists());
+    let _ = std::fs::remove_dir_all(wled.sleep_path.parent().unwrap());
+}
+
+#[test]
+fn wake_when_awake_does_nothing() {
+    let fake = FakeWled::start("wake-awake", wled_state());
+    fake.send(packet(SLEEP, &[0]));
+    assert_eq!(fake.posts(), Vec::<Value>::new());
+}
