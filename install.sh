@@ -166,10 +166,17 @@ set_key "$PLIST" ProcessType -string Interactive
 
 launchctl bootstrap "$DOMAIN" "$PLIST"
 
-sleep 2
-pid="$(agent_pid)"
-host="$([ -z "$pid" ] || pgrep -P "$pid" -x "$NAME" || true)"
-sleep 2
+# The app can take a few seconds to start the host (a newly signed app's first launch), so wait up to 10 s for it,
+# then check it's the same host 3 s later (issue 23)
+pid=
+host=
+for _ in {1..100}; do
+    pid="$(agent_pid)"
+    host="$([ -z "$pid" ] || pgrep -P "$pid" -x "$NAME" || true)"
+    [ -z "$host" ] || break
+    sleep 0.1
+done
+[ -z "$host" ] || sleep 3
 if [ -z "$host" ] || [ "$(pgrep -P "$pid" -x "$NAME" || true)" != "$host" ]; then
     tail -n +"$log_from" "$LOG_FILE" | tail -n 20 >&2
     unload_agent
