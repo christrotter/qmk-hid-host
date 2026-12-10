@@ -102,7 +102,8 @@ fn seg_by_id(state: &Value, id: u64) -> &Value {
     state["seg"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap()
 }
 
-// wled-pipeline's three segments, the mouse one off: base, qmk-layer, qmk-mouse. start/stop aren't touched by any call
+// wled-pipeline's segments the host names, the mouse and dragscroll ones off: base, qmk-layer, qmk-mouse, qmk-dragscroll.
+// start/stop aren't touched by any call
 fn wled_state() -> Value {
     json!({ "on": true, "bri": 128, "seg": [
         { "id": 0, "start": 0, "stop": 40, "on": true, "bri": 255, "col": [[66, 205, 255], [0, 0, 0], [0, 0, 0]],
@@ -110,6 +111,8 @@ fn wled_state() -> Value {
         { "id": 1, "start": 40, "stop": 50, "on": true, "bri": 255, "col": [[192, 192, 192], [0, 0, 0], [0, 0, 0]],
           "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
         { "id": 2, "start": 50, "stop": 60, "on": false, "bri": 255, "col": [[255, 128, 0], [76, 38, 0], [0, 0, 0]],
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+        { "id": 5, "start": 60, "stop": 70, "on": false, "bri": 255, "col": [[255, 140, 40], [77, 42, 12], [0, 0, 0]],
           "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
     ]})
 }
@@ -126,6 +129,7 @@ fn packet(kind: u8, rest: &[u8]) -> [u8; 32] {
 const LAYER: u8 = 0x05;
 const MOUSE: u8 = 0x07;
 const SLEEP: u8 = 0x0B;
+const DRAGSCROLL: u8 = 0x0D;
 
 // _WLED_SLEEP, asleep: the keyboard's palette (not rainbow) as three rgb colours
 fn sleep_packet(colours: [[u8; 3]; 3]) -> [u8; 32] {
@@ -165,6 +169,25 @@ fn mouse_packets_set_only_the_mouse_segment() {
 }
 
 #[test]
+fn dragscroll_packets_set_only_the_dragscroll_segment() {
+    let fake = FakeWled::start("dragscroll", wled_state());
+    fake.send(packet(DRAGSCROLL, &[1]));
+    assert_eq!(fake.seg(5)["on"], json!(true));
+    fake.send(packet(DRAGSCROLL, &[0]));
+    assert_eq!(
+        fake.posts(),
+        vec![
+            json!({ "tt": 0, "seg": [{ "id": 5, "on": true, "fx": 12, "sx": 128 }] }),
+            json!({ "tt": 0, "seg": [{ "id": 5, "on": false }] }),
+        ]
+    );
+    let before = wled_state();
+    for id in [0, 1, 2] {
+        assert_eq!(fake.seg(id), *seg_by_id(&before, id));
+    }
+}
+
+#[test]
 fn other_packets_dont_call_wled() {
     let fake = FakeWled::start("other", wled_state());
     // heartbeat, a profile ack, a keyboard file reply (0x08, the screensaver, isn't sent: it would start it)
@@ -183,9 +206,10 @@ fn sleep_then_wake_puts_wled_back() {
     let seg = |id| json!({ "id": id, "on": true, "bri": 64, "col": colours, "fx": 74, "sx": 0, "ix": 8, "pal": 5 });
     assert_eq!(fake.posts(), vec![json!({ "tt": 20, "seg": [seg(0), seg(1), seg(2)] })]);
 
-    // asleep: layer and mouse packets are ignored
+    // asleep: layer, mouse and dragscroll packets are ignored
     fake.send(packet(LAYER, &[6, 255, 0, 255]));
     fake.send(packet(MOUSE, &[1]));
+    fake.send(packet(DRAGSCROLL, &[1]));
     assert_eq!(fake.posts().len(), 1);
 
     fake.send(packet(SLEEP, &[0]));
@@ -235,7 +259,7 @@ fn second_sleep_keeps_the_awake_state() {
 #[test]
 fn sleep_without_a_mouse_segment_does_nothing() {
     let mut state = wled_state();
-    state["seg"].as_array_mut().unwrap().pop();
+    state["seg"].as_array_mut().unwrap().retain(|s| s["id"] != 2);
     let fake = FakeWled::start("no-mouse-seg", state);
     fake.send(sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
     assert!(!fake.wled.sleep_path.exists());

@@ -176,7 +176,7 @@ impl Wled {
 fn handle_packet(wled: &std::sync::mpsc::Sender<[u8; 32]>, name: &String, data: &[u8; 32]) {
     // todo this will have to change to match the new pid paradigm
     match data[2] {
-        5 | 7 | 11 => {
+        5 | 7 | 11 | 13 => {
             let _ = wled.send(*data);
         }
         8 => start_screensaver(name),
@@ -203,6 +203,7 @@ fn handle_wled_packet(wled: &Wled, name: &String, data: &[u8; 32]) {
         5 => make_wled_api_call(wled, name, data),
         7 => make_wled_mouse_call(wled, name, data),
         11 => make_wled_sleep_call(wled, name, data),
+        13 => make_wled_dragscroll_call(wled, name, data),
         _ => {}
     }
 }
@@ -251,6 +252,26 @@ fn make_wled_mouse_call(wled: &Wled, name: &String, data: &[u8; 32]) {
         }
     };
     tracing::debug!("{}: mouse segment state {}: {}", name, data[3], payload);
+    post_wled_state(wled, name, &payload);
+}
+
+// wled segment id of the qmk-dragscroll segment (wled-pipeline's create_dragscroll_segment)
+const WLED_DRAGSCROLL_SEGMENT: u8 = 5;
+// the same pulse as a toggled mouse; wled-pipeline sets the segment's second colour to 30% of its orange
+const WLED_DRAGSCROLL_PULSE_SPEED: u8 = WLED_MOUSE_PULSE_SPEED;
+
+// the keyboard's drag-scroll (DRG_TOG): data[3] 1 = on, the dragscroll segment pulses; 0 = off, at once
+fn make_wled_dragscroll_call(wled: &Wled, name: &String, data: &[u8; 32]) {
+    if wled.asleep() {
+        tracing::debug!("{}: wled asleep, dragscroll state ignored", name);
+        return;
+    }
+    let payload = if data[3] == 1 {
+        json!({ "tt": 0, "seg": [{ "id": WLED_DRAGSCROLL_SEGMENT, "on": true, "fx": WLED_FX_FADE, "sx": WLED_DRAGSCROLL_PULSE_SPEED }] })
+    } else {
+        json!({ "tt": 0, "seg": [{ "id": WLED_DRAGSCROLL_SEGMENT, "on": false }] })
+    };
+    tracing::debug!("{}: dragscroll segment state {}: {}", name, data[3], payload);
     post_wled_state(wled, name, &payload);
 }
 
