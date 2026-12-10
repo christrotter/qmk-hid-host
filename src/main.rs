@@ -149,8 +149,10 @@ fn start(
     // this loop runs until all devices are connected
     loop {
         if let Some(is_connected) = is_connected_receiver.blocking_recv() {
-            // this doesn't work properly...slowly accumulates, incorrectly
+            // every event arrives: the connect threads use blocking_send (issue 1)
             connected_count += if is_connected { 1 } else { -1 };
+            // not ending in ": connected", which pipeline.sh and the menu-bar app read as a keyboard's own line
+            tracing::info!("host: keyboards connected: {}", connected_count);
 
             // if new device is connected - restart providers to send all available data
             if is_started && (connected_count == 0 || is_connected) {

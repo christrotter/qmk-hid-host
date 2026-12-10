@@ -133,12 +133,14 @@ impl Keyboard {
                     }
                     tracing::info!("{}: connected", name);
                     is_connected.store(true, Relaxed);
-                    let _ = is_connected_sender.try_send(true);
+                    // a blocking send, so the event waits while main's start is busy instead of being dropped; a dropped
+                    // event left connected_count wrong until the host restarted (issue 1)
+                    let _ = is_connected_sender.blocking_send(true);
 
                     loop {
                         if !is_connected.load(Relaxed) {
                             tracing::warn!("{}: disconnected", name);
-                            let _ = is_connected_sender.try_send(false);
+                            let _ = is_connected_sender.blocking_send(false);
                             terminate_flag.store(true, Relaxed); // Set immediately
                             break;
                         }
