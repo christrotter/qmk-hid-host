@@ -279,8 +279,18 @@ fn make_wled_dragscroll_call(wled: &Wled, name: &String, data: &[u8; 32]) {
 
 // wled segment id of the base segment, the rest of the strip (wled-pipeline's create_base_segment)
 const WLED_BASE_SEGMENT: u8 = 0;
-// the sleep sparkle covers the whole strip
-const WLED_SLEEP_SEGMENTS: [u8; 3] = [WLED_BASE_SEGMENT, WLED_LAYER_SEGMENT, WLED_MOUSE_SEGMENT];
+// wled segment ids of the rest of the bezel (wled-pipeline's BEZEL_SEGMENTS), which only the sleep sparkle touches
+const WLED_BEZEL_TOP_SEGMENT: u8 = 3;
+const WLED_BEZEL_LEFT_SEGMENT: u8 = 4;
+// the sleep sparkle covers the whole strip: every segment of wled-pipeline's layout, so a segment added there goes here too
+const WLED_SLEEP_SEGMENTS: [u8; 6] = [
+    WLED_BASE_SEGMENT,
+    WLED_LAYER_SEGMENT,
+    WLED_MOUSE_SEGMENT,
+    WLED_BEZEL_TOP_SEGMENT,
+    WLED_BEZEL_LEFT_SEGMENT,
+    WLED_DRAGSCROLL_SEGMENT,
+];
 // what the sleep sparkle changes on a segment, so what's saved before it and put back on waking
 const WLED_SLEEP_KEYS: [&str; 7] = ["on", "bri", "col", "fx", "sx", "ix", "pal"];
 // colortwinkles: random leds fade up and back down in the palette's colours, like the keyboard's own sleep sparkle

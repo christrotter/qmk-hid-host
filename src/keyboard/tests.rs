@@ -102,8 +102,8 @@ fn seg_by_id(state: &Value, id: u64) -> &Value {
     state["seg"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap()
 }
 
-// wled-pipeline's segments the host names, the mouse and dragscroll ones off: base, qmk-layer, qmk-mouse, qmk-dragscroll.
-// start/stop aren't touched by any call
+// wled-pipeline's segments, the mouse and dragscroll ones off: bezel-right (base), qmk-layer, qmk-mouse, bezel-top,
+// bezel-left, qmk-dragscroll. start/stop aren't touched by any call
 fn wled_state() -> Value {
     json!({ "on": true, "bri": 128, "seg": [
         { "id": 0, "start": 0, "stop": 40, "on": true, "bri": 255, "col": [[66, 205, 255], [0, 0, 0], [0, 0, 0]],
@@ -111,6 +111,10 @@ fn wled_state() -> Value {
         { "id": 1, "start": 40, "stop": 50, "on": true, "bri": 255, "col": [[192, 192, 192], [0, 0, 0], [0, 0, 0]],
           "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
         { "id": 2, "start": 50, "stop": 60, "on": false, "bri": 255, "col": [[255, 128, 0], [76, 38, 0], [0, 0, 0]],
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+        { "id": 3, "start": 70, "stop": 110, "on": true, "bri": 255, "col": [[66, 205, 255], [0, 0, 0], [0, 0, 0]],
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+        { "id": 4, "start": 110, "stop": 150, "on": true, "bri": 255, "col": [[66, 205, 255], [0, 0, 0], [0, 0, 0]],
           "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
         { "id": 5, "start": 60, "stop": 70, "on": false, "bri": 255, "col": [[255, 140, 40], [77, 42, 12], [0, 0, 0]],
           "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
@@ -204,7 +208,8 @@ fn sleep_then_wake_puts_wled_back() {
     fake.send(sleep_packet(colours));
     assert!(fake.wled.sleep_path.exists());
     let seg = |id| json!({ "id": id, "on": true, "bri": 64, "col": colours, "fx": 74, "sx": 0, "ix": 8, "pal": 5 });
-    assert_eq!(fake.posts(), vec![json!({ "tt": 20, "seg": [seg(0), seg(1), seg(2)] })]);
+    // every segment, so the whole bezel sparkles
+    assert_eq!(fake.posts(), vec![json!({ "tt": 20, "seg": [seg(0), seg(1), seg(2), seg(3), seg(4), seg(5)] })]);
 
     // asleep: layer, mouse and dragscroll packets are ignored
     fake.send(packet(LAYER, &[6, 255, 0, 255]));
@@ -216,13 +221,16 @@ fn sleep_then_wake_puts_wled_back() {
     assert!(!fake.wled.sleep_path.exists());
     let posts = fake.posts();
     assert_eq!(posts.len(), 3);
-    // the segment that was off (mouse) goes off at once, the rest fade back
+    // the segments that were off (mouse, dragscroll) go off at once, the rest fade back
     assert_eq!(posts[1]["tt"], 0);
-    assert_eq!(posts[1]["seg"].as_array().unwrap().iter().map(|s| s["id"].clone()).collect::<Vec<_>>(), [json!(2)]);
+    assert_eq!(posts[1]["seg"].as_array().unwrap().iter().map(|s| s["id"].clone()).collect::<Vec<_>>(), [json!(2), json!(5)]);
     assert_eq!(posts[2]["tt"], 20);
-    assert_eq!(posts[2]["seg"].as_array().unwrap().iter().map(|s| s["id"].clone()).collect::<Vec<_>>(), [json!(0), json!(1)]);
+    assert_eq!(
+        posts[2]["seg"].as_array().unwrap().iter().map(|s| s["id"].clone()).collect::<Vec<_>>(),
+        [json!(0), json!(1), json!(3), json!(4)]
+    );
     let before = wled_state();
-    for id in 0..3 {
+    for id in 0..6 {
         assert_eq!(fake.seg(id), *seg_by_id(&before, id), "segment {}", id);
     }
 
