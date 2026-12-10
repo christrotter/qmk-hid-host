@@ -4,6 +4,7 @@ Rust host app that exchanges 32-byte Raw HID packets with QMK keyboards. This fo
 
 ## Commands
 
+- `./pipeline.sh check | test | deploy | rollback | logs [N]`: never prompts, prints one line per stage, and stops at the first failure (full output in `target/pipeline/<stage>.log`). `deploy` runs check and test, then `install.sh --release`, which restarts the running host. `rollback` swaps the installed host binary with the previous one.
 - `cargo check`: expect many existing warnings.
 - `cargo run`, or `RUST_LOG=debug cargo run` for per-packet logs.
 - `cargo test` runs, but there are no tests. Behavior changes need checking on a real keyboard, so say when that hasn't been done.

@@ -4,6 +4,7 @@
 #
 #   ./install.sh              debug build
 #   ./install.sh --release    optimized build
+#   ./install.sh --rollback   no build: reinstall the previous host binary (swaps it with the current one)
 #   ./install.sh --uninstall  stop it and remove the LaunchAgent (keeps the files)
 #
 # Overrides: INSTALL_DIR, LOG_FILE, LABEL, PLIST
@@ -40,20 +41,29 @@ unload_agent() {
 
 profile=debug
 build_args=(--locked --target-dir "$REPO/target")
+host_bin=
 case "${1:-}" in
     "") ;;
     --release) profile=release; build_args+=(--release) ;;
+    --rollback)
+        host_bin="$INSTALL_DIR/$NAME.prev"
+        [ -f "$host_bin" ] || die "no previous binary to roll back to: $host_bin" ;;
     --uninstall)
         unload_agent
         rm -f "$PLIST"
         echo "Stopped and removed $LABEL."
         exit 0 ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) die "unknown option: $1" ;;
 esac
 
-echo "Building ($profile)..."
-(cd "$REPO" && cargo build "${build_args[@]}")
+if [ -z "$host_bin" ]; then
+    echo "Building ($profile)..."
+    (cd "$REPO" && cargo build "${build_args[@]}")
+    host_bin="$REPO/target/$profile/$NAME"
+else
+    echo "Rolling back to $host_bin"
+fi
 
 echo "Building menu bar app..."
 work="$(mktemp -d)"
@@ -100,7 +110,7 @@ fi
 # Copy before stopping anything, so a failed copy leaves the old host running.
 # Renaming into place (not overwriting) avoids macOS killing the new binary over
 # a cached code signature.
-cp "$REPO/target/$profile/$NAME" "$tmp"
+cp "$host_bin" "$tmp"
 ditto "$bundle" "$new_app"
 
 unload_agent
