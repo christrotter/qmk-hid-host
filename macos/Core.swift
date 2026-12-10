@@ -108,7 +108,9 @@ final class Supervisor {
 
     private(set) var state: State = .stopped { didSet { onChange?() } }
     /// Names from the host's "<name>: connected" log lines, in connect order. A list, as names can repeat.
-    private(set) var connectedDevices: [String] = []
+    private(set) var connectedDevices: [String] = [] { didSet { onChange?() } }
+    /// Devices that connected since the host started and have disconnected since, for the icon's slash.
+    private(set) var missingDevices: [String] = [] { didSet { onChange?() } }
     var onChange: (() -> Void)?
     private let host: String, config: String, log: LogStore
     private var process: Process?
@@ -162,6 +164,7 @@ final class Supervisor {
             DispatchQueue.main.async { self?.exited(child) }
         }
         connectedDevices = []
+        missingDevices = []
         do {
             try child.run()
             process = child
@@ -210,6 +213,7 @@ final class Supervisor {
         guard process === child else { return }
         process = nil
         connectedDevices = []
+        missingDevices = []
         let reason = child.terminationReason == .uncaughtSignal ? "signal" : "status"
         log.append("[tray] host exited, \(reason) \(child.terminationStatus)")
         if state == .stopping {
@@ -230,10 +234,15 @@ final class Supervisor {
         guard let range = line.range(of: "qmk_hid_host::keyboard: ") else { return }
         let message = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
         if message.hasSuffix(": connected") {
-            connectedDevices.append(String(message.dropLast(": connected".count)))
+            let name = String(message.dropLast(": connected".count))
+            connectedDevices.append(name)
+            if let index = missingDevices.firstIndex(of: name) { missingDevices.remove(at: index) }
         } else if message.hasSuffix(": disconnected") {
             let name = String(message.dropLast(": disconnected".count))
-            if let index = connectedDevices.firstIndex(of: name) { connectedDevices.remove(at: index) }
+            if let index = connectedDevices.firstIndex(of: name) {
+                connectedDevices.remove(at: index)
+                missingDevices.append(name)
+            }
         }
     }
 

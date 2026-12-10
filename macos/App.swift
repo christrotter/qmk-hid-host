@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let picker = Picker(), profilesWindow: ProfilesWindow
     private let sync: SyncMonitor, backupWindow: BackupHistoryWindow
     private var statusItem: NSStatusItem!
+    private let badgeView = NSImageView() // over the button, so the logo can stay a template image
     private var signals: [DispatchSourceSignal] = []
     private var quitWithoutAsking = false
 
@@ -27,6 +28,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         menu.autoenablesItems = false
         statusItem.menu = menu
+        if let button = statusItem.button {
+            badgeView.translatesAutoresizingMaskIntoConstraints = false
+            badgeView.setAccessibilityElement(false)
+            button.addSubview(badgeView)
+            NSLayoutConstraint.activate([
+                badgeView.centerXAnchor.constraint(equalTo: button.centerXAnchor),
+                badgeView.centerYAnchor.constraint(equalTo: button.centerYAnchor),
+                badgeView.widthAnchor.constraint(equalToConstant: StatusIcon.size),
+                badgeView.heightAnchor.constraint(equalToConstant: StatusIcon.size),
+            ])
+        }
         supervisor.onChange = { [weak self] in self?.updateIcon() }
         sync.onChange = { [weak self] in self?.updateIcon() }
         sync.onNewConflict = { [weak self] status in
@@ -72,18 +84,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateIcon() {
         guard let button = statusItem?.button else { return }
-        var name = "exclamationmark.triangle"
+        var badge = StatusIcon.Badge.none
         var dimmed = false
         switch supervisor.state {
-        case .running: name = sync.hasConflict ? "keyboard.badge.exclamationmark" : "keyboard"
-        case .stopped, .stopping: name = "keyboard"; dimmed = true
-        case .waiting: break
+        case .running:
+            let missing = supervisor.connectedDevices.isEmpty || !supervisor.missingDevices.isEmpty
+            badge = sync.hasConflict ? .conflict : missing ? .deviceMissing : .none
+        case .stopped, .stopping: dimmed = true
+        case .waiting: badge = .hostDown
         }
-        button.image = NSImage(systemSymbolName: name, accessibilityDescription: "QMK HID Host")
-            ?? NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "QMK HID Host")
-        button.image?.isTemplate = true
+        button.image = StatusIcon.logo(for: badge)
+        badgeView.image = StatusIcon.image(for: badge)
         button.appearsDisabled = dimmed
         button.toolTip = "QMK HID Host: \(statusText)" + (sync.hasConflict ? "\nKeyboard backup needs a decision" : "")
+            + (supervisor.connectedDevices.isEmpty ? "\nNo devices connected" : "")
+            + (supervisor.missingDevices.isEmpty ? "" : "\nDisconnected: " + supervisor.missingDevices.joined(separator: ", "))
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
