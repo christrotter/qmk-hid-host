@@ -93,10 +93,7 @@ config="$INSTALL_DIR/$NAME.json"
 new_config=
 if [ ! -e "$config" ]; then
     new_config=1
-    cp "$REPO/dist/$NAME.json" "$work/config.json"
-    # The host refuses to start with the blank apiEndpoint in dist, but fills in a missing one.
-    plutil -remove apiEndpoint "$work/config.json"
-    mv "$work/config.json" "$config"
+    cp "$REPO/dist/$NAME.json" "$config"
     echo "No config found, so created $config from the repo defaults."
 fi
 
