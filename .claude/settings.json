@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cargo check *)",
+      "Bash(cargo test *)",
+      "Bash(cargo build *)",
+      "Bash(./pipeline.sh check)",
+      "Bash(./pipeline.sh test)",
+      "Bash(./pipeline.sh status)",
+      "Bash(./pipeline.sh verify)",
+      "Bash(./pipeline.sh logs *)",
+      "Bash(./pipeline.sh --help)"
+    ],
+    "ask": [
+      "Bash(./pipeline.sh deploy *)",
+      "Bash(./pipeline.sh rollback *)",
+      "Bash(./install.sh *)",
+      "Bash(git push *)"
+    ]
+  }
+}

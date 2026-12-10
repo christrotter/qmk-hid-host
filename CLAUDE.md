@@ -4,14 +4,35 @@ Rust host app that exchanges 32-byte Raw HID packets with QMK keyboards. This fo
 
 ## Commands
 
-- `./pipeline.sh check | test | deploy | rollback | verify | logs [N]`: never prompts, prints one line per stage, and stops at the first failure (full output in `target/pipeline/<stage>.log`). `deploy` runs check and test, then `install.sh --release`, which restarts the running host. `rollback` swaps the installed host binary with the previous one.
-- `verify` checks the installed host end to end with the keyboard and WLED: it focuses Finder (which must have no profile), then a running app whose profile has a colour, then Finder, and checks WLED's layer segment changes and comes back, then refocuses the user's app. It needs the keyboard connected and awake, and takes the user's screen for about 2s. A FAIL says which hop broke (AppSense, or keyboard / WLED call). It doesn't cover the mouse segment, sleep or the keyboard's own display, so those still need the user.
+- `./pipeline.sh`: see "Build, deploy and check" below.
 - `cargo check`: expect many existing warnings.
 - `cargo run`, or `RUST_LOG=debug cargo run` for per-packet logs.
 - `cargo test`: the profile encoder, sync merge, the clock packet, and the WLED calls (`src/keyboard/tests.rs`: whole keyboard packets through `handle_packet` against a fake WLED, including sleep then wake). Behavior changes still need checking on a real keyboard (`verify` covers the layer path), so say when that hasn't been done.
 - Don't run `cargo fmt` across the repo: existing code isn't fmt-clean, so it creates unrelated diffs. Max line width is 140.
 
 Non-doc pushes to `arc-hid-host` trigger `pre-release.yml`, which replaces the public `latest` release. Treat a push as a release.
+
+## Build, deploy and check
+
+Use `./pipeline.sh` rather than running `cargo`, `install.sh` or `launchctl` by hand. It never prompts, prints one line per stage, stops at the first failure, and exits 0 ok / 1 failed / 2 bad usage. A failing stage prints its errors and the end of `target/pipeline/<stage>.log`; read that log before guessing.
+
+| Command | What it does | Proves |
+|---|---|---|
+| `check` | `cargo check` all targets, typechecks the Swift menu-bar app | it compiles |
+| `test` | `cargo test` | packet layouts and the WLED calls against a fake WLED (`src/keyboard/tests.rs`), profile encoding, sync merge |
+| `deploy` | check, test, release build, `install.sh --release`: restarts the host and menu-bar app; writes `qmk-hid-host.deployed` (commit, build, time) | the host starts and stays up |
+| `status` | host pid and uptime, installed and previous commit, keyboards, last acked profile, WLED's segments, errors this run | what's running now; exits 1 if the host is down, no keyboard is connected or WLED doesn't answer |
+| `verify` | focuses Finder, an app with a profile colour, Finder, and checks WLED's layer segment follows; refocuses the user's app | the layer path end to end: AppSense -> profile push -> keyboard -> `_WLED` -> WLED |
+| `rollback` | reinstalls the previous binary (`.prev`), swapping it with the current one | |
+| `logs [N]` | last N lines of `~/Library/Logs/qmk-hid-host.log` | |
+
+The flow for a change: `check`, `test`, `deploy`, then `status` and `verify`. If `verify` or `status` fails after a deploy, run `rollback`, confirm with `status` and `verify` that the old build works, and report what failed; don't redeploy on a guess.
+
+- `deploy`, `rollback`, `install.sh` and `git push` always ask first (`.claude/settings.json`): they restart the host the user is typing through, or publish a release. `check`, `test`, `status`, `verify` and `logs` don't ask.
+- `verify` takes the user's screen for about 2s. It needs the keyboard connected and awake (WLED not asleep), Finder without a profile, and a running app other than Chrome with a profile colour. Run it after a deploy that touches packets, AppSense, profiles or the WLED calls, not on every change.
+- `verify` passing still isn't the user's confirmation for a behaviour issue (see "Fixing issues"). It doesn't cover the mouse segment, WLED sleep, the heartbeat icon or the keyboard's display. Say which of those a change touches and ask the user to check them.
+- `status` splits the log into runs at `host: started` (logged by `main.rs`). The keyboard lines it reads (`<name>: connected` / `disconnected`) are also parsed by the menu-bar app (`macos/Core.swift`), so don't reword them. WLED call failures read `wled: call failed ...`.
+- Each deploy moves the current binary to `.prev`. A test of a deliberately broken build should be followed by two deploys, so `.prev` isn't the broken one.
 
 ## Data flow
 
