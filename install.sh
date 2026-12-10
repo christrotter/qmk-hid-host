@@ -155,7 +155,10 @@ mv "$new_app" "$APP"
 # SuccessfulExit false: restart the app after a crash, but let Quit quit.
 # ProcessType Interactive: background jobs can have their timers and CPU throttled.
 mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$PLIST")"
-: >"$LOG_FILE"
+# The log is kept across installs (the menu-bar app appends and rotates it to .log.1 at 5 MB); this line marks where
+# this install's run starts, for the failure check below.
+echo "[install] $(date '+%Y-%m-%d %H:%M:%S') $(paste -sd ' ' "$stamp")" >>"$LOG_FILE"
+log_from="$(wc -l <"$LOG_FILE")"
 plutil -create xml1 "$PLIST"
 set_key "$PLIST" Label -string "$LABEL"
 set_key "$PLIST" ProgramArguments -json '[]'
@@ -171,7 +174,7 @@ pid="$(agent_pid)"
 host="$([ -z "$pid" ] || pgrep -P "$pid" -x "$NAME" || true)"
 sleep 2
 if [ -z "$host" ] || [ "$(pgrep -P "$pid" -x "$NAME" || true)" != "$host" ]; then
-    tail -n 20 "$LOG_FILE" >&2
+    tail -n +"$log_from" "$LOG_FILE" | tail -n 20 >&2
     unload_agent
     rm -f "$PLIST"
     die "$NAME did not stay running, so $LABEL was removed. Previous binary, if any: $INSTALL_DIR/$NAME.prev"
