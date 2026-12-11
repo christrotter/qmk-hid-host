@@ -438,7 +438,8 @@ func poll() {
     }
 }
 
-if !AXIsProcessTrusted() {
+let trustedAtStart = AXIsProcessTrusted()
+if !trustedAtStart {
     log("Accessibility isn't granted to QMK HID Host, so only Meet can be found")
 }
 emit("state 0 0 0")
@@ -462,6 +463,14 @@ Thread {
 
 let timer = DispatchSource.makeTimerSource(queue: work)
 timer.schedule(deadline: .now(), repeating: pollInterval)
-timer.setEventHandler { poll() }
+timer.setEventHandler {
+    // granted while running (install.sh asks after each install): start again to use it, as Accessibility calls can
+    // still fail for a while in a process that started without it; the host restarts this
+    if !trustedAtStart, AXIsProcessTrusted() {
+        log("Accessibility granted, restarting to use it")
+        exit(0)
+    }
+    poll()
+}
 timer.resume()
 dispatchMain()

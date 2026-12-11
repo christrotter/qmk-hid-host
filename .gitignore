@@ -20,3 +20,6 @@ target/
 
 qmk-hid-host.json
 wled-sleep.json
+
+# signing certificates with their private keys (install.sh SIGN_P12)
+*.p12

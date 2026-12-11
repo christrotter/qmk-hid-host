@@ -9,7 +9,18 @@
 #   ./install.sh --rollback   no build: reinstall the previous host binary (swaps it with the current one)
 #   ./install.sh --uninstall  stop it and remove the LaunchAgent (keeps the files)
 #
-# Overrides: INSTALL_DIR, APP_DIR, LOG_FILE, LABEL, PLIST
+# Signing: with a stable identity, so macOS keeps the app's permissions (Accessibility, Documents, Automation) across
+# builds. It uses SIGN_IDENTITY if set (a name or SHA-1 from `security find-identity -v -p codesigning`, or - for ad
+# hoc), else a Developer ID Application certificate, else an Apple Development one (free: Xcode > Settings > Accounts >
+# Manage Certificates > + > Apple Development), else ad hoc, where each build has a new identity and the grants go.
+# Without a valid certificate, it first adds Apple's intermediate (dist/AppleWWDRCAG3.cer, which Xcode doesn't always
+# add) and imports SIGN_P12 (default INSTALL_DIR/signing.p12) if it's there: a certificate and key exported with
+# tools/export-signing-cert.sh on a Mac that has them, so another Mac can sign the same way without Xcode or an Apple
+# ID. If there's no such file on a first install (or the certificate the last one used has gone), a dialog asks for it,
+# with Not Now (ask next time) and Always Ad Hoc. macOS asks for the .p12's password once. What was used is kept in
+# INSTALL_DIR/signing.state. The .p12 is a private key: keep it out of the repo, which is public.
+#
+# Overrides: INSTALL_DIR, APP_DIR, LOG_FILE, LABEL, PLIST, SIGN_IDENTITY, SIGN_P12
 set -euo pipefail
 
 NAME=qmk-hid-host
@@ -24,8 +35,120 @@ APP="$APP_DIR/QMK HID Host.app"
 OLD_APP="$INSTALL_DIR/QMK HID Host.app" # where installs before APP_DIR put it
 DOMAIN="gui/$(id -u)"
 MACOS_MIN=13.0 # the oldest macOS the menu-bar app and the meeting helper are built for
+SIGN_P12="${SIGN_P12:-$INSTALL_DIR/signing.p12}"
+SIGN_STATE="$INSTALL_DIR/signing.state"
+sign_source= # where the certificate came from: keychain, "imported from <file>", chosen (ad hoc) or later
+KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+SIGN_KINDS='"(Developer ID Application|Apple Development):'
+sign_note= # what setting up signing did, for the summary at the end
 
 die() { echo "error: $*" >&2; exit 1; }
+# grep without -q throughout: -q stops reading early, and pipefail counts the writer's SIGPIPE as a failure
+has_identity() { security find-identity ${1:-} -p codesigning 2>/dev/null | grep -E "$SIGN_KINDS" >/dev/null; }
+
+# signing.state: what the last install signed with, where its certificate came from, and whether you chose ad hoc.
+# Without it (a first install), an install with no usable certificate asks for the .p12.
+state_get() { awk -v k="$1" '$1 == k { sub(/^[^ ]+ /, ""); print; exit }' "$SIGN_STATE" 2>/dev/null || true; }
+state_set() { # status, identity, source
+    mkdir -p "$INSTALL_DIR"
+    printf 'status %s\nidentity %s\nsource %s\nupdated %s\n' "$1" "$2" "$3" "$(date '+%Y-%m-%d %H:%M:%S')" >"$SIGN_STATE"
+}
+
+# Asks for the .p12 in a dialog (pipeline.sh sends this script's output to a file, so a terminal question wouldn't be
+# seen). Prints its path, "adhoc" (don't ask again) or "later" (ask on the next install).
+ask_for_p12() {
+    osascript <<'OSA' 2>/dev/null || echo later
+activate
+set reply to display dialog "QMK HID Host has no signing certificate on this Mac, so it would be signed ad hoc, and macOS would ask again for its permissions (Accessibility, Documents) after every install.
+
+Choose the signing .p12 exported with tools/export-signing-cert.sh on a Mac that has the certificate, and macOS keeps the permissions across installs." with title "QMK HID Host install" buttons {"Not Now", "Always Ad Hoc", "Choose File…"} default button 3 with icon caution giving up after 300
+if gave up of reply then return "later"
+if button returned of reply is "Not Now" then return "later"
+if button returned of reply is "Always Ad Hoc" then return "adhoc"
+try
+    return POSIX path of (choose file with prompt "The signing .p12:" of type {"p12", "com.rsa.pkcs-12"})
+on error
+    return "later"
+end try
+OSA
+}
+
+# Makes a signing certificate valid if it can: adds Apple's intermediate, then imports SIGN_P12, or on a first install
+# (and after a recorded certificate goes missing) the .p12 it asks for. Records what happened in sign_source.
+setup_signing() {
+    sign_source=keychain
+    [ -z "${SIGN_IDENTITY:-}" ] && ! has_identity -v || return 0
+    if has_identity; then
+        # there but not valid: usually the intermediate that issued it is missing
+        security add-certificates -k "$KEYCHAIN" "$REPO/dist/AppleWWDRCAG3.cer" >/dev/null 2>&1 || true
+        if has_identity -v; then sign_note="added Apple's WWDR G3 intermediate, which the certificate needed"; return 0; fi
+    fi
+    local p12=
+    if [ -f "$SIGN_P12" ]; then
+        p12="$SIGN_P12"
+    elif [ ! -f "$SIGN_STATE" ] || [ "$(state_get status)" = installed ]; then
+        echo "No signing certificate: asking for the .p12 in a dialog..."
+        p12="$(ask_for_p12)"
+        case "$p12" in
+            adhoc) sign_source=chosen; sign_note="you chose ad hoc; to use a certificate later, put the .p12 at $SIGN_P12"; return 0 ;;
+            later|"") sign_source=later; sign_note="no .p12 chosen; the next install asks again"; return 0 ;;
+        esac
+    else
+        [ "$(state_get status)" != adhoc ] || sign_source=chosen
+        return 0
+    fi
+    echo "Importing the signing certificate from $p12 (macOS asks for its password)..."
+    security add-certificates -k "$KEYCHAIN" "$REPO/dist/AppleWWDRCAG3.cer" >/dev/null 2>&1 || true
+    # -T: codesign may use the key without asking on each install
+    if ! security import "$p12" -k "$KEYCHAIN" -T /usr/bin/codesign; then
+        sign_source=later
+        sign_note="couldn't import $p12 (wrong password, or cancelled?), so signed ad hoc; the next install asks again"
+    elif has_identity -v; then
+        sign_source="imported from $p12"
+        sign_note="imported the certificate from $p12; the keychain has it now, so delete that file"
+    else
+        sign_source=later
+        sign_note="imported $p12, but it holds no valid Developer ID Application or Apple Development certificate"
+    fi
+}
+
+# what this install signed with, for the next one
+record_signing() {
+    if [ -n "${SIGN_IDENTITY:-}" ]; then
+        return # a one-off override; the recorded state stays
+    elif [ "$sign_id" != - ]; then
+        # an identity already recorded keeps where it came from
+        [ "$sign_source" != keychain ] || [ "$(state_get identity)" != "$sign_id $sign_name" ] || sign_source="$(state_get source)"
+        state_set installed "$sign_id $sign_name" "$sign_source"
+    elif [ "$sign_source" = chosen ]; then
+        state_set adhoc - "you chose ad hoc"
+    elif [ "$(state_get status)" = installed ]; then
+        sign_note="the certificate the last install used ($(state_get identity | cut -d' ' -f2-)) is gone or no longer valid, so signed ad hoc${sign_note:+; $sign_note}"
+    fi
+    # "later": nothing recorded, so the next install asks again
+}
+
+# prints the SHA-1 of the signing identity to use and its name on the next line, or "-" and "ad hoc"
+sign_identity() {
+    local ids line
+    if [ -n "${SIGN_IDENTITY:-}" ]; then
+        printf '%s\n%s\n' "$SIGN_IDENTITY" "${SIGN_IDENTITY/#-/ad hoc}"
+        return
+    fi
+    ids="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    for kind in "Developer ID Application" "Apple Development"; do
+        line="$(echo "$ids" | grep -F "\"$kind:" | head -1 || true)"
+        if [ -n "$line" ]; then
+            echo "$line" | awk '{ print $2 }'
+            echo "$line" | sed -E 's/^[^"]*"(.*)"$/\1/'
+            return
+        fi
+    done
+    if has_identity && [ -z "$sign_note" ]; then
+        sign_note="a signing certificate is in the keychain but isn't valid (expired or revoked?), so signed ad hoc"
+    fi
+    printf '%s\n%s\n' - "ad hoc"
+}
 running() { pgrep -U "$(id -u)" -x "$NAME|$TRAY" || true; }
 loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
 agent_pid() { launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '$1 == "pid" && !seen++ { print $3 }' || true; }
@@ -97,7 +220,16 @@ set_key "$info" NSDocumentsFolderUsageDescription -string "The host and its conf
 set_key "$info" HostPath -string "$INSTALL_DIR/$NAME"
 set_key "$info" ConfigPath -string "$INSTALL_DIR/$NAME.json"
 set_key "$info" LogPath -string "$LOG_FILE"
-codesign --force --sign - "$bundle"
+setup_signing
+# not < <(...): that runs sign_identity in a subshell, and its sign_note would be lost
+sign_identity >"$work/identity"
+{ read -r sign_id; read -r sign_name; } <"$work/identity"
+record_signing
+echo "Signing: $sign_name"
+[ "$sign_id" != - ] || echo "  (ad hoc: each build has a new identity, so macOS asks for its permissions again after every install)"
+# the helper first, as nested code; the first signing with a certificate may ask to use its key: Always Allow
+codesign --force --sign "$sign_id" "$bundle/Contents/MacOS/qmk-meeting"
+codesign --force --sign "$sign_id" "$bundle"
 
 mkdir -p "$INSTALL_DIR" "$APP_DIR"
 config="$INSTALL_DIR/$NAME.json"
@@ -128,8 +260,8 @@ if [ "$host_bin" = "$INSTALL_DIR/$NAME.prev" ]; then
     cp "$stamp.prev" "$work/stamp" 2>/dev/null || echo "commit unknown" >"$work/stamp"
     echo "rolledback $(date '+%Y-%m-%d %H:%M:%S')" >>"$work/stamp"
 else
-    printf 'commit %s\nprofile %s\ndeployed %s\n' "$(git -C "$REPO" describe --always --dirty --abbrev=7 2>/dev/null || echo unknown)" \
-        "$profile" "$(date '+%Y-%m-%d %H:%M:%S')" >"$work/stamp"
+    printf 'commit %s\nprofile %s\nsigned %s\ndeployed %s\n' "$(git -C "$REPO" describe --always --dirty --abbrev=7 2>/dev/null || echo unknown)" \
+        "$profile" "$sign_name" "$(date '+%Y-%m-%d %H:%M:%S')" >"$work/stamp"
 fi
 
 unload_agent
@@ -200,4 +332,30 @@ fi
 
 echo "Installed and running (app pid $pid, host pid $host). Look for the keyboard icon in the menu bar."
 echo "Logs: $LOG_FILE"
+if [ "$sign_id" = - ]; then
+    echo "Signed: ad hoc, so macOS asks for the app's permissions again after every install (see install.sh's header)"
+else
+    echo "Signed: $sign_name"
+fi
+[ -z "$sign_note" ] || echo "  ($sign_note)"
 [ -z "$new_config" ] || echo "Using the default config: set your keyboard's productId and apiEndpoint from the menu bar icon (Edit Configuration)."
+
+# Accessibility, for the meeting keys in Zoom, Teams and Slack and the App Profiles picker. A grant matches the app's
+# signing identity: with a certificate it lasts across builds, but signed ad hoc (or when the certificate changes) it
+# only matches the build it was added for. The old entry stays switched on in Settings, and switching it off and on
+# keeps the old identity: only removing it starts over. So if this build isn't trusted, remove the entry and have macOS
+# ask again (its prompt adds the app to the right list for this macOS). The meeting helper restarts itself once it's
+# granted. meeting-doctor.sh checks all of this in detail.
+ax_status="$work/accessibility"
+open -n "$APP" --args --accessibility-status "$ax_status" 2>/dev/null || true
+for _ in {1..100}; do [ -s "$ax_status" ] && break; sleep 0.1; done
+case "$(cat "$ax_status" 2>/dev/null)" in
+    granted) echo "Accessibility: granted." ;;
+    "not granted")
+        tccutil reset Accessibility "$LABEL" >/dev/null 2>&1 || true
+        open -n "$APP" --args --request-accessibility 2>/dev/null || true
+        echo "Accessibility: not granted to this build, so its old entry was removed and macOS is asking again."
+        echo "  Choose Open System Settings in the prompt and switch QMK HID Host on (the meeting keys need it for Zoom,"
+        echo "  Teams and Slack). If no prompt comes up, run ./meeting-doctor.sh." ;;
+    *) echo "Accessibility: couldn't check it; run ./meeting-doctor.sh to." ;;
+esac
