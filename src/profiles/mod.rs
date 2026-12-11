@@ -37,6 +37,9 @@ const KEY_SLOTS: &[(&str, u8)] = &[
     ("R_DPAD_PRESS", 130),
 ];
 const ENCODERS: &[&str] = &["L_TOP_LOWER", "L_TOP_UPPER", "L_RING", "R_TOP_LOWER", "R_TOP_UPPER", "R_RING"];
+// an encoder's own colour (its leds while still, firmware 5.9.0) is slot 0xF0 + index; its turn colours ride on the
+// direction slots' leds
+const ENCODER_LED_FIRST: u8 = 0xF0;
 // the foot pedals' (arcpedals_mk2) slots, 0xE0 + row * 4 + column: row 0 the left foot, 1 the right; columns left,
 // toe, ball, right. They ride in the same push as the keyboard's, which ignores them. Their keycodes are plain QMK ones:
 // the custom keycodes the keyboard lists are its own, with numbers that mean something else on the pedals
@@ -115,6 +118,11 @@ struct SlotSpec {
     ccw: Option<String>,
     cw: Option<String>,
     led: Option<ColourSpec>,
+    // an encoder's colour while turning that way (firmware 5.9.0)
+    #[serde(rename = "ccwLed")]
+    ccw_led: Option<ColourSpec>,
+    #[serde(rename = "cwLed")]
+    cw_led: Option<ColourSpec>,
 }
 
 #[derive(serde::Deserialize)]
@@ -255,8 +263,8 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
     let no_custom = CustomKeycodes::new();
     let pedal = PEDAL_SLOTS.iter().find(|(n, _)| *n == name).map(|(_, s)| (*s, &no_custom));
     if let Some((slot, custom)) = key.or(pedal) {
-        if spec.ccw.is_some() || spec.cw.is_some() {
-            return Err("a key takes keycode, not ccw/cw".into());
+        if spec.ccw.is_some() || spec.cw.is_some() || spec.ccw_led.is_some() || spec.cw_led.is_some() {
+            return Err("a key takes keycode and led, not ccw/cw or their leds".into());
         }
         if spec.keycode.is_none() && spec.led.is_none() {
             return Err("needs a keycode or a led".into());
@@ -270,13 +278,19 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
         }
         let base = 0x90 + 2 * index as u8;
         let mut entries = vec![];
-        for (dir, kc) in [(0, &spec.ccw), (1, &spec.cw)] {
-            if let Some(kc) = kc {
-                entries.push(entry(base + dir, keycode(kc, custom)?, NO_COLOUR));
+        // a direction with only a colour keeps its base function (KC_TRNS)
+        for (dir, kc, turn_led) in [(0, &spec.ccw, &spec.ccw_led), (1, &spec.cw, &spec.cw_led)] {
+            let turn_led = turn_led.as_ref().map(colour).transpose()?;
+            if kc.is_some() || turn_led.is_some() {
+                let kc = kc.as_deref().map(|k| keycode(k, custom)).transpose()?.unwrap_or(KC_TRNS);
+                entries.push(entry(base + dir, kc, turn_led.unwrap_or(NO_COLOUR)));
             }
         }
+        if spec.led.is_some() {
+            entries.push(entry(ENCODER_LED_FIRST + index as u8, KC_TRNS, led));
+        }
         if entries.is_empty() {
-            return Err("needs ccw and/or cw".into());
+            return Err("needs ccw, cw or a led".into());
         }
         return Ok(entries);
     }
@@ -469,11 +483,37 @@ mod tests {
     #[test]
     fn pedal_slots() {
         let custom = CustomKeycodes::from([("ALT_TAB".to_string(), 0x7E42)]);
-        let spec = |kc: &str| SlotSpec { keycode: Some(kc.into()), ccw: None, cw: None, led: Some(ColourSpec::Name("WHITE".into())) };
+        let spec = |kc: &str| SlotSpec {
+            keycode: Some(kc.into()),
+            ccw: None,
+            cw: None,
+            led: Some(ColourSpec::Name("WHITE".into())),
+            ccw_led: None,
+            cw_led: None,
+        };
         assert_eq!(slot_entries("PEDAL_L_TOE", &spec("KC_LGUI"), &custom), Ok(vec![[0xE1, 1, 0x00, 0xE3, 0, 0, 0, 0]]));
         assert_eq!(slot_entries("PEDAL_R_RIGHT", &spec("MS_BTN3"), &custom), Ok(vec![[0xE7, 1, 0x00, 0xD3, 0, 0, 0, 0]]));
         assert!(slot_entries("PEDAL_L_LEFT", &spec("ALT_TAB"), &custom).is_err());
         assert_eq!(slot_entries("L_DPAD_LEFT", &spec("ALT_TAB"), &custom).map(|e| e[0][2..4].to_vec()), Ok(vec![0x7E, 0x42]));
+    }
+
+    // an encoder's colours (firmware 5.9.0): each turn's on its direction slot, a turn with only a colour keeping its
+    // base function, and the encoder's own on 0xF0 + index
+    #[test]
+    fn encoder_colours() {
+        let none = CustomKeycodes::new();
+        let name = |n: &str| Some(ColourSpec::Name(n.into()));
+        let spec = SlotSpec { keycode: None, ccw: None, cw: Some("KC_VOLU".into()), led: name("GREEN"), ccw_led: name("RED"), cw_led: name("CYAN") };
+        assert_eq!(
+            slot_entries("L_RING", &spec, &none),
+            Ok(vec![[0x94, 1, 0x00, 0x01, 0, 0, 0, 255], [0x95, 1, 0x00, 0xA9, 0, 0, 128, 255], [0xF2, 1, 0x00, 0x01, 0, 0, 85, 255]])
+        );
+        let still_only = SlotSpec { keycode: None, ccw: None, cw: None, led: name("WHITE"), ccw_led: None, cw_led: None };
+        assert_eq!(slot_entries("R_RING", &still_only, &none), Ok(vec![[0xF5, 1, 0x00, 0x01, 0, 0, 0, 0]]));
+        let nothing = SlotSpec { keycode: None, ccw: None, cw: None, led: None, ccw_led: None, cw_led: None };
+        assert!(slot_entries("R_RING", &nothing, &none).is_err());
+        let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None };
+        assert!(slot_entries("L_DPAD_UP", &key_turn, &none).is_err());
     }
 
     #[test]

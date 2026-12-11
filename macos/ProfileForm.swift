@@ -141,6 +141,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private let file: ProfilesFile
     private var baseline: (String, NSDictionary) = ("", [:])
     private var rows: [Row] = []
+    // each encoder's own colour, its leds while it isn't turning (the turn colours are on its two rows), by slot name
+    private var stillLeds: [String: NSPopUpButton] = [:]
     private var shortcuts: [MenuShortcut] = []
     private let custom: [String: Int]
     private var recordingRow: Int?
@@ -269,10 +271,15 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 let turn = direction == "ccw" ? "  ⟲" : direction == "cw" ? "  ⟳" : ""
                 let title = NSTextField(labelWithString: slot.title + turn)
                 title.toolTip = "Without a profile: \(slot.base)" + (direction == "ccw" ? " (counter-clockwise)" : direction == "cw" ? " (clockwise)" : "")
-                // an encoder's leds light the whole encoder, so it has no colour per turn (the firmware ignores one);
-                // its popup stays out of the grid, since a grid shows a hidden view again when it's moved into a cell
-                grid.addRow(with: [title, row.action, slot.encoder ? NSView() : row.led, row.record])
+                if direction != nil { row.led.toolTip = Self.turnLedHelp }
+                grid.addRow(with: [title, row.action, row.led, row.record])
                 rows.append(row)
+            }
+            if slot.encoder {
+                let still = ledPopup()
+                still.toolTip = Self.stillLedHelp
+                stillLeds[slot.name] = still
+                grid.addRow(with: [NSTextField(labelWithString: slot.title + "  ◯"), NSView(), still, NSView()])
             }
         }
 
@@ -297,6 +304,20 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         view.spacing = 12
         view.edgeInsets = NSEdgeInsets(top: Theme.paneInset, left: Theme.paneInset, bottom: 8, right: Theme.paneInset)
         for v in [form, shortcutBar, modeSwitch, board, grid, status] as [NSView] { view.addArrangedSubview(v) }
+    }
+
+    // firmware 5.9.0: an encoder lights its top or bottom leds in the turn's colour for a moment after each step, and
+    // shows its own colour the rest of the time; "No change" keeps the keyboard's colours from its config.h
+    private static let turnLedHelp = "The encoder's leds on the side it's turning towards, for a moment after each step this way"
+    private static let stillLedHelp = "The encoder's leds while it isn't turning"
+
+    private func ledPopup() -> NSPopUpButton {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.target = self
+        popup.action = #selector(changed)
+        popup.addItem(withTitle: "No change")
+        popup.addItems(withTitles: colourNames)
+        return popup
     }
 
     private func bold(_ text: String) -> NSTextField {
@@ -338,10 +359,14 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     /// each action does, for the tooltip.
     private func boardState(_ slot: String) -> BoardView.ControlState {
         let slotRows = rows.filter { $0.slot.name == slot }
-        let led = slotRows.first { !$0.slot.encoder && $0.led.indexOfSelectedItem > 0 }.flatMap { Theme.qmkColour($0.led.titleOfSelectedItem) }
-        let summary = slotRows.map { row in
+        // a key shows its led; an encoder its own colour, the one it has while still
+        let ledPopup = stillLeds[slot] ?? slotRows.first { !$0.slot.encoder }?.led
+        let led = ledPopup.flatMap { $0.indexOfSelectedItem > 0 ? Theme.qmkColour($0.titleOfSelectedItem) : nil }
+        var summary = slotRows.map { row in
             (row.direction == "ccw" ? "⟲ " : row.direction == "cw" ? "⟳ " : "") + (row.action.titleOfSelectedItem ?? "")
+                + (row.direction != nil && row.led.indexOfSelectedItem > 0 ? " (\(row.led.titleOfSelectedItem ?? ""))" : "")
         }
+        if let still = stillLeds[slot], still.indexOfSelectedItem > 0 { summary.append("◯ \(still.titleOfSelectedItem ?? "")") }
         return BoardView.ControlState(set: slotRows.contains { $0.selection != nil }, led: led, summary: summary.joined(separator: "\n"))
     }
 
@@ -357,14 +382,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             if let direction = row.direction {
                 views.append(NSTextField(labelWithString: direction == "ccw" ? "⟲  counter-clockwise" : "⟳  clockwise"))
             }
-            for v in (row.slot.encoder ? [row.action, row.record] : [row.action, row.led, row.record]) as [NSView] {
-                if let cell = listGrid.cell(for: v) {
-                    borrowed.append((cell, v))
-                    cell.contentView = nil
-                }
-                views.append(v)
+            for v in [row.action, row.led, row.record] as [NSView] {
+                views.append(borrow(v))
             }
             grid.addRow(with: views)
+        }
+        if let still = stillLeds[slot] {
+            grid.addRow(with: [NSTextField(labelWithString: "◯  still"), NSView(), borrow(still)])
         }
         let title = NSTextField(labelWithString: rows[first].slot.title)
         title.font = Theme.heading
@@ -384,6 +408,15 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         popoverGrid = grid
         board.openSlot = slot
         popover.show(relativeTo: rect, of: board, preferredEdge: .maxY)
+    }
+
+    /// Takes a control out of its list cell for the popover; returnBorrowed puts it back.
+    private func borrow(_ view: NSView) -> NSView {
+        if let cell = listGrid.cell(for: view) {
+            borrowed.append((cell, view))
+            cell.contentView = nil
+        }
+        return view
     }
 
     /// Closes the control's editor, if one is open, and puts its controls back in the list.
@@ -507,8 +540,14 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             let spec = slots[rows[i].slot.name] ?? [:]
             rows[i].current = spec[rows[i].direction ?? "keycode"] as? String
             rows[i].selection = rows[i].current
-            if let led = spec["led"] as? String, colourNames.contains(led.uppercased()) {
+            let ledKey = rows[i].direction.map { $0 + "Led" } ?? "led"
+            if let led = spec[ledKey] as? String, colourNames.contains(led.uppercased()) {
                 rows[i].led.selectItem(withTitle: led.uppercased())
+            }
+        }
+        for (name, popup) in stillLeds {
+            if let led = slots[name]?["led"] as? String, colourNames.contains(led.uppercased()) {
+                popup.selectItem(withTitle: led.uppercased())
             }
         }
         rebuildActionMenus()
@@ -528,8 +567,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         for row in rows {
             var spec = slots[row.slot.name] ?? [:]
             spec[row.direction ?? "keycode"] = row.selection
-            if !row.slot.encoder, row.led.indexOfSelectedItem > 0 { spec["led"] = row.led.titleOfSelectedItem }
+            if row.led.indexOfSelectedItem > 0 { spec[row.direction.map { $0 + "Led" } ?? "led"] = row.led.titleOfSelectedItem }
             if !spec.isEmpty { slots[row.slot.name] = spec }
+        }
+        for (name, popup) in stillLeds where popup.indexOfSelectedItem > 0 {
+            var spec = slots[name] ?? [:]
+            spec["led"] = popup.titleOfSelectedItem
+            slots[name] = spec
         }
         profile["slots"] = slots
         return profile

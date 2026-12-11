@@ -8,7 +8,7 @@ struct Slot {
     let name: String      // as in profiles.json
     let title: String     // shown in the editor
     let base: String      // what the control does without a profile
-    let encoder: Bool     // encoders take ccw and cw; keys take keycode and led
+    let encoder: Bool     // encoders take ccw and cw, a colour for each (ccwLed, cwLed) and their own (led); keys take keycode and led
     var pedal = false     // a foot pedal (arcpedals_mk2): plain QMK keycodes only, since the keyboard's own are its own
 }
 
