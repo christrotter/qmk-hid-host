@@ -23,6 +23,7 @@ APP_DIR="${APP_DIR:-$HOME/Applications}"
 APP="$APP_DIR/QMK HID Host.app"
 OLD_APP="$INSTALL_DIR/QMK HID Host.app" # where installs before APP_DIR put it
 DOMAIN="gui/$(id -u)"
+MACOS_MIN=13.0 # the oldest macOS the menu-bar app and the meeting helper are built for
 
 die() { echo "error: $*" >&2; exit 1; }
 running() { pgrep -U "$(id -u)" -x "$NAME|$TRAY" || true; }
@@ -76,9 +77,12 @@ new_app="$APP_DIR/.$NAME.new.app"
 trap 'rm -rf "${work:?}" "${tmp:?}" "${new_app:?}"' EXIT
 bundle="$work/app.app"
 mkdir -p "$bundle/Contents/MacOS"
-swiftc -O -o "$bundle/Contents/MacOS/$TRAY" "$REPO"/macos/*.swift
+# built for MACOS_MIN, not swiftc's default (the SDK's version): developer tools newer than the Mac's macOS made an app
+# that macOS refused to open ("you can't use this app on this version of macOS")
+target="$(uname -m)-apple-macos$MACOS_MIN"
+swiftc -target "$target" -O -o "$bundle/Contents/MacOS/$TRAY" "$REPO"/macos/*.swift
 # the meeting keys' helper (src/providers/meeting.rs finds it here); inside the bundle, so it gets the app's permissions
-swiftc -O -o "$bundle/Contents/MacOS/qmk-meeting" "$REPO"/macos/meeting/*.swift
+swiftc -target "$target" -O -o "$bundle/Contents/MacOS/qmk-meeting" "$REPO"/macos/meeting/*.swift
 info="$bundle/Contents/Info.plist"
 plutil -create xml1 "$info"
 set_key() { plutil -insert "$2" "$3" "$4" "$1"; }
@@ -87,6 +91,7 @@ set_key "$info" CFBundleName -string "QMK HID Host"
 set_key "$info" CFBundleExecutable -string "$TRAY"
 set_key "$info" CFBundlePackageType -string APPL
 set_key "$info" LSUIElement -bool YES
+set_key "$info" LSMinimumSystemVersion -string "$MACOS_MIN"
 set_key "$info" NSAppleEventsUsageDescription -string "Reads the active Chrome tab to switch keyboard layers, and mutes Google Meet calls from the keyboard."
 set_key "$info" NSDocumentsFolderUsageDescription -string "The host and its configuration are stored in Documents."
 set_key "$info" HostPath -string "$INSTALL_DIR/$NAME"
