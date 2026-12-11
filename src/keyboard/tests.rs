@@ -11,6 +11,8 @@ use std::sync::Mutex;
 struct FakeWled {
     state: Arc<Mutex<Value>>,
     posts: Arc<Mutex<Vec<Value>>>,
+    // what /json/info reports as wled's uptime, in seconds; lowering it is a reboot
+    uptime: Arc<Mutex<u64>>,
     wled: Wled,
 }
 
@@ -21,13 +23,14 @@ impl FakeWled {
         let endpoint = format!("http://{}/json/state", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(state));
         let posts = Arc::new(Mutex::new(Vec::new()));
-        let (s, p) = (state.clone(), posts.clone());
+        let uptime = Arc::new(Mutex::new(1000));
+        let (s, p, u) = (state.clone(), posts.clone(), uptime.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                serve(stream, &s, &p);
+                serve(stream, &s, &p, &u);
             }
         });
-        FakeWled { state, posts, wled: Wled { endpoint, sleep_path: sleep_path(test) } }
+        FakeWled { state, posts, uptime, wled: Wled { endpoint, sleep_path: sleep_path(test) } }
     }
 
     fn send(&self, data: [u8; 32]) {
@@ -56,8 +59,9 @@ fn sleep_path(test: &str) -> PathBuf {
     dir.join("wled-sleep.json")
 }
 
-// one request per connection: GET returns the state, POST merges its segments into it and returns success
-fn serve(mut stream: TcpStream, state: &Mutex<Value>, posts: &Mutex<Vec<Value>>) {
+// one request per connection: GET /json/info returns the uptime, any other GET the state, POST merges its segments into
+// the state and returns success
+fn serve(mut stream: TcpStream, state: &Mutex<Value>, posts: &Mutex<Vec<Value>>, uptime: &Mutex<u64>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request = String::new();
     reader.read_line(&mut request).unwrap();
@@ -86,6 +90,8 @@ fn serve(mut stream: TcpStream, state: &Mutex<Value>, posts: &Mutex<Vec<Value>>)
         }
         posts.lock().unwrap().push(post);
         json!({ "success": true })
+    } else if request.starts_with("GET /json/info ") {
+        json!({ "uptime": *uptime.lock().unwrap() })
     } else {
         state.lock().unwrap().clone()
     };
@@ -407,6 +413,88 @@ fn meeting_check_with_wled_unreachable_is_none() {
     let fake = FakeWled::start("meeting-check-down", wled_state());
     let wled = Wled { endpoint: String::from("http://127.0.0.1:9/json/state"), sleep_path: fake.wled.sleep_path.clone() };
     assert_eq!(wled_meeting_segments_match(&wled, &Client::new(), [0, 0]), None);
+}
+
+// a wled reboot (its uptime going back) posts the keyboard's last layer colour and the mouse and dragscroll segments that
+// were on, once; a check with wled still up posts nothing
+#[test]
+fn wled_reboot_posts_the_keyboards_state_again() {
+    let fake = FakeWled::start("reboot", wled_state());
+    let (client, name) = (Client::new(), String::from("test"));
+    let mut replay = WledReplay::default();
+    for data in [packet(LAYER, &[6, 255, 0, 255]), packet(MOUSE, &[2]), packet(DRAGSCROLL, &[1])] {
+        replay.remember(&data);
+        fake.send(data);
+    }
+    replay.check(&fake.wled, &client, &name);
+    replay.check(&fake.wled, &client, &name);
+    assert_eq!(fake.posts().len(), 3);
+    // the boot preset: layer segment on its fixed colour, mouse and dragscroll off
+    *fake.state.lock().unwrap() = wled_state();
+    *fake.uptime.lock().unwrap() = 3;
+    replay.check(&fake.wled, &client, &name);
+    assert_eq!(fake.posts().len(), 6);
+    assert_eq!(fake.seg(1)["col"][0], json!([255, 0, 255]));
+    assert_eq!((fake.seg(2)["on"].clone(), fake.seg(2)["fx"].clone()), (json!(true), json!(WLED_FX_FADE)));
+    assert_eq!((fake.seg(5)["on"].clone(), fake.seg(5)["fx"].clone()), (json!(true), json!(WLED_FX_FADE)));
+    replay.check(&fake.wled, &client, &name);
+    assert_eq!(fake.posts().len(), 6);
+}
+
+// segments the keyboard last turned off aren't posted: the boot preset has them off already
+#[test]
+fn wled_reboot_leaves_off_segments_alone() {
+    let fake = FakeWled::start("reboot-off", wled_state());
+    let (client, name) = (Client::new(), String::from("test"));
+    let mut replay = WledReplay::default();
+    for data in [packet(LAYER, &[6, 1, 2, 3]), packet(MOUSE, &[0, 0, 0]), packet(DRAGSCROLL, &[0])] {
+        replay.remember(&data);
+    }
+    replay.check(&fake.wled, &client, &name);
+    *fake.uptime.lock().unwrap() = 3;
+    replay.check(&fake.wled, &client, &name);
+    assert_eq!(fake.posts(), vec![json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]] }] })]);
+}
+
+// a reboot while asleep runs the sparkle again and keeps the awake state saved before it, so the wake still puts it back
+#[test]
+fn wled_reboot_while_asleep_sparkles_again() {
+    let fake = FakeWled::start("reboot-asleep", wled_state());
+    let (client, name) = (Client::new(), String::from("test"));
+    let mut replay = WledReplay::default();
+    for data in [packet(LAYER, &[6, 255, 0, 255]), sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]])] {
+        replay.remember(&data);
+        fake.send(data);
+    }
+    let saved = std::fs::read(&fake.wled.sleep_path).unwrap();
+    replay.check(&fake.wled, &client, &name);
+    *fake.state.lock().unwrap() = wled_state();
+    *fake.uptime.lock().unwrap() = 3;
+    replay.check(&fake.wled, &client, &name);
+    let posts = fake.posts();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[2], posts[1]);
+    assert_eq!(fake.seg(0)["fx"], json!(WLED_FX_COLORTWINKLES));
+    assert_eq!(std::fs::read(&fake.wled.sleep_path).unwrap(), saved);
+}
+
+// unreachable wled (rebooting) changes nothing; it coming back with a lower uptime is the reboot. no packet yet (the
+// foot pedals) means no read at all
+#[test]
+fn wled_reboot_check_rides_out_an_outage() {
+    let fake = FakeWled::start("reboot-outage", wled_state());
+    let (client, name) = (Client::new(), String::from("test"));
+    let down = Wled { endpoint: String::from("http://127.0.0.1:9/json/state"), sleep_path: fake.wled.sleep_path.clone() };
+    let mut replay = WledReplay::default();
+    replay.check(&fake.wled, &client, &name);
+    assert!(replay.uptime.is_none());
+    replay.remember(&packet(LAYER, &[6, 1, 2, 3]));
+    replay.check(&fake.wled, &client, &name);
+    replay.check(&down, &client, &name);
+    assert_eq!(replay.uptime.map(|(u, _)| u), Some(1000));
+    *fake.uptime.lock().unwrap() = 5;
+    replay.check(&fake.wled, &client, &name);
+    assert_eq!(fake.posts(), vec![json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]] }] })]);
 }
 
 // _PALETTE: the keyboard's sparkle palette, saved for the menu-bar app; written only when it changes

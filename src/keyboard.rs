@@ -223,17 +223,121 @@ fn save_keyboard_palette(path: &std::path::Path, name: &String, data: &[u8; 32])
 }
 
 // the wled thread: makes the wled calls one at a time, in the order the packets came, so a sleep, the layer packets it
-// ignores and the wake keep their order. it ends once the read thread has dropped the sender and the queue is empty
+// ignores and the wake keep their order. between packets it checks whether wled has rebooted, and if so posts the
+// keyboard's state again (WledReplay); doing that here keeps it in order with the packets. it ends once the read thread
+// has dropped the sender and the queue is empty
 fn start_wled(name: &String, wled: Wled) -> (std::sync::mpsc::Sender<[u8; 32]>, std::thread::JoinHandle<()>) {
     let name = name.clone();
     let (sender, receiver) = std::sync::mpsc::channel::<[u8; 32]>();
     let thread = std::thread::spawn(move || {
-        for data in receiver {
-            handle_wled_packet(&wled, &name, &data);
+        let client = Client::new();
+        let mut replay = WledReplay::default();
+        let check_every = Duration::from_millis(WLED_REBOOT_CHECK_MS);
+        let mut last_check = std::time::Instant::now();
+        loop {
+            match receiver.recv_timeout(check_every) {
+                Ok(data) => {
+                    replay.remember(&data);
+                    handle_wled_packet(&wled, &name, &data);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if last_check.elapsed() >= check_every {
+                last_check = std::time::Instant::now();
+                replay.check(&wled, &client, &name);
+            }
         }
         tracing::debug!("{:?}: wled thread terminated", name);
     });
     (sender, thread)
+}
+
+// how often the wled thread asks wled for its uptime, to spot a reboot (a power dip resets the board, which comes back on
+// its boot preset). a reboot takes seconds, so this adds at most a second to it
+const WLED_REBOOT_CHECK_MS: u64 = 1000;
+// how long that read waits; short, since the wled thread can't make the keyboard's calls while it waits
+const WLED_REBOOT_CHECK_TIMEOUT: Duration = Duration::from_millis(400);
+// how far wled's uptime (whole seconds) may fall behind the time passed on this mac before it counts as a reboot
+const WLED_REBOOT_SLACK_SECS: u64 = 2;
+
+// the keyboard's last layer, mouse, dragscroll and sleep packets, posted again when wled reboots: its boot preset
+// (wled-pipeline's `boot`) has the layer segment on a fixed colour and the mouse and dragscroll segments off, and the
+// keyboard only sends a state when it changes, so without this the strip stays wrong until the next change (firmware
+// issue 22). the meeting segments recover by their own check (providers/meeting.rs, host #26)
+#[derive(Default)]
+struct WledReplay {
+    layer: Option<[u8; 32]>,
+    mouse: Option<[u8; 32]>,
+    dragscroll: Option<[u8; 32]>,
+    sleep: Option<[u8; 32]>,
+    // wled's uptime at the last read, and when that was
+    uptime: Option<(u64, std::time::Instant)>,
+}
+
+impl WledReplay {
+    fn remember(&mut self, data: &[u8; 32]) {
+        match data[2] {
+            5 => self.layer = Some(*data),
+            7 => self.mouse = Some(*data),
+            13 => self.dragscroll = Some(*data),
+            11 => self.sleep = if data[3] == 1 { Some(*data) } else { None },
+            _ => {}
+        }
+    }
+
+    // reads wled's uptime and, if it went back, posts the state again. nothing to post (no packet yet, e.g. the foot
+    // pedals, which have no wled state) means no read either
+    fn check(&mut self, wled: &Wled, client: &Client, name: &String) {
+        if self.layer.is_none() && self.mouse.is_none() && self.dragscroll.is_none() && self.sleep.is_none() {
+            return;
+        }
+        let Some(uptime) = read_wled_uptime(wled, client) else { return };
+        let now = std::time::Instant::now();
+        // compared with what the uptime should be by now, so a reboot during an outage longer than the uptime before it
+        // still counts
+        let rebooted =
+            self.uptime.is_some_and(|(before, at)| uptime + WLED_REBOOT_SLACK_SECS < before + now.duration_since(at).as_secs());
+        if rebooted {
+            let before = self.uptime.map_or(0, |(before, _)| before);
+            tracing::info!("{}: wled rebooted (uptime {}s, was {}s); posting the keyboard's state again", name, uptime, before);
+            self.replay(wled, name);
+        }
+        self.uptime = Some((uptime, now));
+    }
+
+    // asleep, the sparkle again (it keeps the saved awake state, since wled-sleep.json is still there); awake, the layer
+    // colour, and the mouse and dragscroll segments if they were on (the boot preset already has them off)
+    fn replay(&self, wled: &Wled, name: &String) {
+        if wled.asleep() {
+            if let Some(sleep) = &self.sleep {
+                handle_wled_packet(wled, name, sleep);
+            }
+            return;
+        }
+        if let Some(layer) = &self.layer {
+            handle_wled_packet(wled, name, layer);
+        }
+        if let Some(mouse) = self.mouse.as_ref().filter(|m| m[3] != 0) {
+            handle_wled_packet(wled, name, mouse);
+        }
+        if let Some(dragscroll) = self.dragscroll.as_ref().filter(|d| d[3] == 1) {
+            handle_wled_packet(wled, name, dragscroll);
+        }
+    }
+}
+
+// wled's uptime in seconds, from /json/info beside the configured /json/state. None if it can't be read
+fn read_wled_uptime(wled: &Wled, client: &Client) -> Option<u64> {
+    let info = format!("{}/info", wled.endpoint.trim_end_matches('/').trim_end_matches("/state"));
+    let read = client.get(&info).timeout(WLED_REBOOT_CHECK_TIMEOUT).send().and_then(|r| r.error_for_status());
+    match read.and_then(|r| r.json::<serde_json::Value>()) {
+        Ok(info) => info["uptime"].as_u64(),
+        Err(e) => {
+            tracing::debug!("wled: couldn't read its uptime: {}", e);
+            None
+        }
+    }
 }
 
 fn handle_wled_packet(wled: &Wled, name: &String, data: &[u8; 32]) {
