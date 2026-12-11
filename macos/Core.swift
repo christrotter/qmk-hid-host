@@ -137,6 +137,12 @@ final class Supervisor {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: host)
         child.arguments = ["--config", config]
+        // the meeting helper is in this bundle, which isn't next to the host (src/providers/meeting.rs)
+        var environment = ProcessInfo.processInfo.environment
+        if let helper = Bundle.main.url(forAuxiliaryExecutable: "qmk-meeting") {
+            environment["QMK_MEETING_HELPER"] = helper.path
+        }
+        child.environment = environment
         child.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         child.standardOutput = pipe

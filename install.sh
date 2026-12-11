@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Build and install qmk-hid-host on macOS with its menu bar app, and (re)load the app as a
 # LaunchAgent. The app starts at login and runs the host. An existing config is kept.
+# The host and its files go in INSTALL_DIR; the app goes in APP_DIR, where Launch Services registers it, so it can be
+# added in Privacy & Security (an app in Documents can't be).
 #
 #   ./install.sh              debug build
 #   ./install.sh --release    optimized build
 #   ./install.sh --rollback   no build: reinstall the previous host binary (swaps it with the current one)
 #   ./install.sh --uninstall  stop it and remove the LaunchAgent (keeps the files)
 #
-# Overrides: INSTALL_DIR, LOG_FILE, LABEL, PLIST
+# Overrides: INSTALL_DIR, APP_DIR, LOG_FILE, LABEL, PLIST
 set -euo pipefail
 
 NAME=qmk-hid-host
@@ -17,7 +19,9 @@ INSTALL_DIR="${INSTALL_DIR:-$HOME/Documents/$NAME}"
 LOG_FILE="${LOG_FILE:-$HOME/Library/Logs/$NAME.log}"
 LABEL="${LABEL:-local.$NAME}"
 PLIST="${PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
-APP="$INSTALL_DIR/QMK HID Host.app"
+APP_DIR="${APP_DIR:-$HOME/Applications}"
+APP="$APP_DIR/QMK HID Host.app"
+OLD_APP="$INSTALL_DIR/QMK HID Host.app" # where installs before APP_DIR put it
 DOMAIN="gui/$(id -u)"
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -68,7 +72,7 @@ fi
 echo "Building menu bar app..."
 work="$(mktemp -d)"
 tmp="$INSTALL_DIR/.$NAME.new"
-new_app="$INSTALL_DIR/.$NAME.new.app"
+new_app="$APP_DIR/.$NAME.new.app"
 trap 'rm -rf "${work:?}" "${tmp:?}" "${new_app:?}"' EXIT
 bundle="$work/app.app"
 mkdir -p "$bundle/Contents/MacOS"
@@ -90,7 +94,7 @@ set_key "$info" ConfigPath -string "$INSTALL_DIR/$NAME.json"
 set_key "$info" LogPath -string "$LOG_FILE"
 codesign --force --sign - "$bundle"
 
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" "$APP_DIR"
 config="$INSTALL_DIR/$NAME.json"
 new_config=
 if [ ! -e "$config" ]; then
@@ -150,6 +154,9 @@ mv -f "$tmp" "$INSTALL_DIR/$NAME"
 mv -f "$work/stamp" "$stamp"
 rm -rf "${APP:?}"
 mv "$new_app" "$APP"
+rm -rf "${OLD_APP:?}"
+# registered now rather than whenever Launch Services next scans, so Privacy & Security can find it by its bundle id
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" || true
 
 # SuccessfulExit false: restart the app after a crash, but let Quit quit.
 # ProcessType Interactive: background jobs can have their timers and CPU throttled.

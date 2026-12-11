@@ -50,13 +50,14 @@ fn toggle_command(data: &[u8]) -> Option<&'static str> {
     };
 }
 
-// $QMK_MEETING_HELPER, or the copy install.sh puts in the menu-bar app's bundle, next to this binary
+// $QMK_MEETING_HELPER, which the menu-bar app sets to its bundle's copy, or that copy where install.sh puts the app
+// by default (for a host started by hand)
 fn helper_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("QMK_MEETING_HELPER") {
         return Some(PathBuf::from(path));
     }
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let path = dir.join("QMK HID Host.app/Contents/MacOS").join(HELPER);
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let path = home.join("Applications/QMK HID Host.app/Contents/MacOS").join(HELPER);
     return path.exists().then_some(path);
 }
 

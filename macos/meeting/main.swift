@@ -13,10 +13,12 @@
 import AppKit
 import ApplicationServices
 
+let missesAllowed = 1      // polls a meeting may go unseen before it counts as over: Meet redraws its buttons after a toggle
 let pollInterval = 1.0     // s between looks at the running meeting apps
 let searchInterval = 3.0   // s between full control searches of one app while none is cached
 let afterToggle = 0.15     // s after a toggle before reading the state again, so the keyboard's led catches up
 let axTimeout: Float = 0.5 // s an unresponsive app may hold up one Accessibility call
+let chromeTimeout = 3.0    // s a Meet script may take before its osascript is killed, so a stuck Chrome costs one poll
 let searchBudget = 6000    // Accessibility nodes one search may visit, so a huge window can't stall the poll
 
 enum AppID: Int { case none = 0, zoom, teams, slack, meet }
@@ -299,32 +301,64 @@ final class Meet: Platform {
         ).filter(s => s).join('\\n')
         """
 
-    // AppleScript isn't thread-safe; every script runs on the main thread
+    // through osascript, not NSAppleScript: a long-running NSAppleScript here took a minute or two (the Apple Event
+    // timeout) to answer most requests while osascript, a fresh process each time, answered in under half a second.
+    // a request that hangs anyway is killed after chromeTimeout. osascript's Chrome permission is the menu-bar app's,
+    // as for the host's tab sensing (src/providers/app_sense/chrome_tab.rs)
     private func run(_ source: String) -> String? {
-        var result: String?
-        var failure: String?
-        DispatchQueue.main.sync {
-            var error: NSDictionary?
-            let output = NSAppleScript(source: source)?.executeAndReturnError(&error)
-            if let error { failure = error[NSAppleScript.errorMessage] as? String ?? "\(error)" } else { result = output?.stringValue }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", source]
+        let out = Pipe(), err = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = out
+        process.standardError = err
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        do { try process.run() } catch { warn("couldn't start osascript: \(error)"); return nil }
+        // read while it runs, so a big result (dump) can't fill the pipe and stall it
+        var output = Data()
+        let reading = DispatchGroup()
+        reading.enter()
+        DispatchQueue.global().async { output = out.fileHandleForReading.readDataToEndOfFile(); reading.leave() }
+        if exited.wait(timeout: .now() + chromeTimeout) == .timedOut {
+            kill(process.processIdentifier, SIGKILL)
+            exited.wait()
+            reading.wait()
+            warn("Chrome didn't answer within \(chromeTimeout) s")
+            return nil
         }
-        if let failure, !warned {
+        reading.wait()
+        if process.terminationStatus != 0 {
+            warn(String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+            return nil
+        }
+        var text = String(decoding: output, as: UTF8.self)
+        if text.hasSuffix("\n") { text.removeLast() }
+        return text
+    }
+
+    // once until the next good read, so a Chrome that keeps failing doesn't fill the log
+    private func warn(_ text: String) {
+        if !warned {
             warned = true
-            log("meet: \(failure) (is Chrome's View > Developer > Allow JavaScript from Apple Events on?)")
+            log("meet: \(text)")
         }
-        return result
     }
 
     private func js(_ code: String) -> String? {
         guard running("com.google.Chrome") != nil else { return nil }
         let escaped = code.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        // the first tab on a meeting code (xxx-xxxx-xxx), in any window
+        // the first tab on a meeting code (xxx-xxxx-xxx), in any window. every tab's url comes in one Apple Event: asking
+        // each tab for its own took ~0.3 s with 17 tabs, most of each read
         return run("""
             tell application "Google Chrome"
-              repeat with w in windows
-                repeat with t in tabs of w
-                  set u to URL of t
-                  if u starts with "https://meet.google.com/" and length of u ≥ 36 then return execute t javascript "\(escaped)"
+              set urls to URL of every tab of every window
+              repeat with w from 1 to count urls
+                set tabURLs to item w of urls
+                repeat with t from 1 to count tabURLs
+                  set u to item t of tabURLs
+                  if u starts with "https://meet.google.com/" and length of u ≥ 36 then return execute tab t of window w javascript "\(escaped)"
                 end repeat
               end repeat
               return ""
@@ -372,6 +406,8 @@ if args.count == 3, args[1] == "dump" {
 let work = DispatchQueue(label: "meeting")
 var current = Meeting(app: .none, mic: .unknown, cam: .unknown)
 var firstSeen: [AppID: Date] = [:] // when each app's meeting was first found, so the newest wins
+var lastSeen: [AppID: Meeting] = [:] // each app's meeting at its last good read, and the polls it's been missing since
+var misses: [AppID: Int] = [:]
 
 // on `work`: looks at every platform and reports the meeting the keys act on
 func poll() {
@@ -381,8 +417,14 @@ func poll() {
         if let meeting = platform.read() {
             meetings.append(meeting)
             if firstSeen[meeting.app] == nil { firstSeen[meeting.app] = Date() }
+            lastSeen[meeting.app] = meeting
+            misses[meeting.app] = 0
+        } else if let last = lastSeen[platform.id], misses[platform.id, default: 0] < missesAllowed {
+            meetings.append(last) // missing for a moment, as while Meet redraws after a toggle: keep it up
+            misses[platform.id, default: 0] += 1
         } else {
             firstSeen[platform.id] = nil
+            lastSeen[platform.id] = nil
         }
     }
     let focused: [AppID: Bool] = [.zoom: front == "us.zoom.xos", .teams: front == "com.microsoft.teams2",
