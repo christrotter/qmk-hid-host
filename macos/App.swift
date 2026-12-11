@@ -9,8 +9,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let badgeView = NSImageView() // over the button, so the logo can stay a template image
     private var signals: [DispatchSourceSignal] = []
     private var quitWithoutAsking = false
+    private let configPath: String
 
     init(host: String, config: String, logPath: String) {
+        configPath = config
         log = LogStore(path: logPath)
         let supervisor = Supervisor(host: host, config: config, log: log)
         self.supervisor = supervisor
@@ -22,7 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Theme.applyAppearance()
+        Theme.start(configPath: configPath)
         NSApp.mainMenu = makeMainMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
@@ -125,6 +127,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add(menu, "Show Logs…", #selector(showLogs))
         add(menu, "Edit Configuration…", #selector(showConfig))
+        let look = NSMenuItem(title: "Look", action: nil, keyEquivalent: "")
+        look.submenu = NSMenu()
+        for choice in Theme.Look.allCases {
+            var title = choice.title
+            if choice == .keyboard { title += Theme.keyboardPaletteName.map { " (\($0))" } ?? " (none from the keyboard yet)" }
+            let item = NSMenuItem(title: title, action: #selector(setLook(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice.rawValue
+            item.state = Theme.look == choice ? .on : .off
+            look.submenu?.addItem(item)
+        }
+        menu.addItem(look)
         let appearance = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
         appearance.submenu = NSMenu()
         for choice in Theme.Appearance.allCases {
@@ -164,6 +178,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
     @objc private func showConfig() { configWindow.show() }
+    @objc private func setLook(_ sender: NSMenuItem) {
+        if let choice = (sender.representedObject as? String).flatMap(Theme.Look.init) { Theme.look = choice }
+    }
     @objc private func setAppearance(_ sender: NSMenuItem) {
         if let choice = (sender.representedObject as? String).flatMap(Theme.Appearance.init) { Theme.appearance = choice }
     }

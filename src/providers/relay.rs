@@ -48,6 +48,10 @@ impl Provider for RelayProvider {
                     if data.get(2) == Some(&super::meeting::MEETING_TYPE) {
                         continue;
                     }
+                    // nor is the keyboard's palette, which is for the menu-bar app (keyboard::save_keyboard_palette)
+                    if data.get(2) == Some(&crate::keyboard::PALETTE_TYPE) {
+                        continue;
+                    }
                     if let Err(e) = host_to_device_sender.send(data) {
                         tracing::error!("Relay Provider failed to send data: {:?}", e);
                     }

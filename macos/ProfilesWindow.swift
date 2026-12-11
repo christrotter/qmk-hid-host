@@ -41,18 +41,36 @@ private final class ProfileCell: NSTableCellView {
         didSet { swatch.layer?.backgroundColor = swatchColour.map { Theme.cgColor($0, in: self) } ?? NSColor.clear.cgColor }
     }
 
+    /// Whether the profile's app is running; one that isn't is drawn faint.
+    var running = true { didSet { applyTextColours() } }
+
+    // a selected row in an 8-bit look is the palette's selection colour, so its text takes the colour that reads on it.
+    // the system look's labels already switch for themselves
+    override var backgroundStyle: NSView.BackgroundStyle { didSet { applyTextColours() } }
+
+    func applyTextColours() {
+        let selected = Theme.isPixel && backgroundStyle == .emphasized
+        title.textColor = selected ? Theme.onSelection : running ? Theme.text : Theme.faintText
+        subtitle.textColor = selected ? Theme.onSelection : Theme.secondaryText
+    }
+
+    /// Fonts and colours from the current look; the list sets them on every reload.
+    func applyTheme() {
+        title.font = Theme.body
+        subtitle.font = running ? Theme.small : Theme.smallItalic
+        live.font = Theme.pill
+        live.textColor = Theme.onAccent
+        swatch.layer?.cornerRadius = Theme.isPixel ? 0 : Theme.swatchSize / 2
+        applyTextColours()
+        applyLayerColours()
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
-        title.font = Theme.body
-        subtitle.font = Theme.small
-        subtitle.textColor = Theme.secondaryText
         title.lineBreakMode = .byTruncatingTail
         subtitle.lineBreakMode = .byTruncatingTail
         icon.imageScaling = .scaleProportionallyUpOrDown // so the symbol fallbacks fill the icon's size too
         swatch.wantsLayer = true
-        swatch.layer?.cornerRadius = Theme.swatchSize / 2
-        live.font = Theme.pill
-        live.textColor = Theme.onAccent
         live.alignment = .center
         live.wantsLayer = true
         live.layer?.cornerRadius = 7
@@ -84,7 +102,7 @@ private final class ProfileCell: NSTableCellView {
             stripe.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
         ])
         text.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        applyLayerColours()
+        applyTheme()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -99,6 +117,20 @@ private final class ProfileCell: NSTableCellView {
         live.layer?.backgroundColor = Theme.cgColor(Theme.accent, in: self)
         stripe.layer?.backgroundColor = Theme.cgColor(Theme.accent, in: self)
         swatch.layer?.backgroundColor = swatchColour.map { Theme.cgColor($0, in: self) } ?? NSColor.clear.cgColor
+    }
+}
+
+/// A list row. In an 8-bit look the selection is a square block of the palette's selection colour, and its cell is
+/// told it's on an emphasized background even when the window isn't key, so its text keeps reading on that colour.
+private final class ProfileRowView: NSTableRowView {
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard Theme.isPixel else { return super.drawSelection(in: dirtyRect) }
+        Theme.selection.setFill()
+        bounds.insetBy(dx: 4, dy: 2).fill()
+    }
+
+    override var interiorBackgroundStyle: NSView.BackgroundStyle {
+        Theme.isPixel && isSelected ? .emphasized : super.interiorBackgroundStyle
     }
 }
 
@@ -117,6 +149,8 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private let table = NSTableView()
     private let search = NSSearchField()
     private let searchItem = NSSearchToolbarItem(itemIdentifier: .searchProfiles)
+    private var sourceListBackground: NSColor? // the list's own background in the System look, put back on leaving an 8-bit one
+    private var messageIsProblem = false
     private let detail = NSView()
     private var entries: [Entry] = []
     private var rows: [ListRow] = []
@@ -161,6 +195,9 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() {
             lastFront = (app.bundleIdentifier, app.localizedName, nil)
         }
+        observers.append(NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
+            self?.applyTheme()
+        })
     }
 
     private var dirtyNames: [String] { forms.filter { $0.value.isDirty }.map(\.key).sorted() }
@@ -260,6 +297,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         table.headerView = nil
         table.rowHeight = Theme.listRowHeight
         table.style = .sourceList
+        sourceListBackground = table.backgroundColor
         table.dataSource = self
         table.delegate = self
         let context = NSMenu()
@@ -321,6 +359,18 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             return self.handleShortcut(event) ? nil : event
         }
         updateButtons()
+        applyTheme()
+    }
+
+    /// The look's window and list colours; the rows and editors restyle themselves on the reload and their own notice.
+    private func applyTheme() {
+        guard let window else { return }
+        window.backgroundColor = Theme.windowBackground
+        window.titlebarAppearsTransparent = Theme.isPixel // the toolbar on the window's colour, not the system's material
+        table.style = Theme.isPixel ? .plain : .sourceList
+        table.backgroundColor = Theme.isPixel ? Theme.sidebarBackground : sourceListBackground ?? table.backgroundColor
+        message.textColor = messageIsProblem ? Theme.problem : Theme.secondaryText
+        refreshList()
     }
 
     // MARK: toolbar
@@ -371,7 +421,10 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     func windowDidBecomeKey(_ notification: Notification) { reloadIfChanged() }
 
     // closing keeps any unsaved edits: they're still there when the window opens again, and only quitting asks
-    func windowWillClose(_ notification: Notification) { form?.stopRecording() }
+    func windowWillClose(_ notification: Notification) {
+        form?.closeSlotEditor()
+        form?.stopRecording()
+    }
 
     /// The window's own shortcuts. ⌘Z isn't here: it goes through the window's undo manager, so it undoes typing in a
     /// field and the profile actions everywhere else.
@@ -398,6 +451,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     /// Says what just happened, in the bar under the editor. undoable: show an Undo button for it.
     private func say(_ text: String, undoable: Bool = false, problem: Bool = false) {
         message.stringValue = text
+        messageIsProblem = problem
         message.textColor = problem ? Theme.problem : Theme.secondaryText
         undoButton.isHidden = !undoable
         if undoable { undoButton.title = "Undo \(undo.undoActionName)" }
@@ -481,10 +535,13 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
+    // in an 8-bit look the Apps / Sites rows are plain rows, without the system's group row background
     func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
-        if case .header = rows[row] { return true }
+        if case .header = rows[row] { return !Theme.isPixel }
         return false
     }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { ProfileRowView() }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         if case .header = rows[row] { return Theme.listHeaderHeight }
@@ -516,12 +573,12 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             cell.icon.alphaValue = running ? 1 : 0.35
             cell.title.stringValue = entry.name + (entry.draft ? " (new)" : "") + (edited ? "  •" : "")
             cell.title.toolTip = edited ? "Unsaved changes" : nil
-            cell.title.textColor = running ? Theme.text : Theme.faintText
             let label = entry.profile["label"] as? String
             let detail = running ? (label ?? "") : "not running" + (label.map { " · \($0)" } ?? "")
             cell.subtitle.stringValue = detail
-            cell.subtitle.font = running ? Theme.small : Theme.smallItalic
+            cell.running = running
             cell.swatchColour = Theme.qmkColour(entry.profile["colour"] as? String)
+            cell.applyTheme()
             cell.isLive = !entry.draft && entry.name == liveName()
             return cell
         }
@@ -559,6 +616,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     private func select(_ name: String?, force: Bool = false) {
         if !force, name == selectedName, form != nil { return }
+        form?.closeSlotEditor()
         form?.stopRecording()
         selectedName = name
         refreshList()

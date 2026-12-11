@@ -9,6 +9,8 @@ func makeTextView(editable: Bool) -> (NSScrollView, NSTextView) {
     text.usesFindBar = true
     text.font = Theme.mono
     text.textColor = Theme.editorText
+    text.backgroundColor = Theme.editorBackground
+    text.insertionPointColor = Theme.editorText
     text.textContainerInset = NSSize(width: 6, height: 6)
     // Any of these would corrupt JSON while typing.
     text.isAutomaticQuoteSubstitutionEnabled = false
@@ -39,9 +41,24 @@ func makeWindow(title: String, autosave: String, content: NSView, bar: [NSView])
         buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -Theme.windowInset),
     ])
     window.contentView = root
+    window.backgroundColor = Theme.windowBackground
     window.center()
     window.setFrameAutosaveName(autosave)
     return window
+}
+
+/// Keeps a makeWindow window in the current look: its background and its text views' background now, and `also` for
+/// whatever else it set (text colours, labels), whenever the look changes. The windows live as long as the app, so the
+/// observer is never removed.
+func followTheme(_ window: NSWindow, textViews: [NSTextView], also: @escaping () -> Void) {
+    NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { _ in
+        window.backgroundColor = Theme.windowBackground
+        for text in textViews {
+            text.backgroundColor = Theme.editorBackground
+            text.insertionPointColor = Theme.editorText
+        }
+        also()
+    }
 }
 
 func spacerLabel() -> NSTextField {
@@ -70,6 +87,10 @@ final class LogWindow: NSObject {
         follow.state = .on
         window = makeWindow(title: "QMK HID Host Logs", autosave: "logs", content: scroll, bar: [label, follow, clear])
         super.init()
+        followTheme(window, textViews: [text]) { [weak self] in
+            label.textColor = Theme.secondaryText
+            self?.recolour()
+        }
         clear.target = self
         clear.action = #selector(clearView)
         follow.target = self
@@ -99,6 +120,20 @@ final class LogWindow: NSObject {
             shown -= 500
         }
         if window.isVisible { followChanged() }
+    }
+
+    /// Each line's colour again, from the current look; each line keeps the colour it was added with until then.
+    private func recolour() {
+        guard let storage = text.textStorage else { return }
+        let string = storage.string as NSString
+        var location = 0
+        storage.beginEditing()
+        while location < string.length {
+            let range = string.lineRange(for: NSRange(location: location, length: 0))
+            storage.addAttribute(.foregroundColor, value: color(string.substring(with: range)), range: range)
+            location = NSMaxRange(range)
+        }
+        storage.endEditing()
     }
 
     private func color(_ line: String) -> NSColor {
@@ -148,6 +183,10 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
         (scroll, text) = makeTextView(editable: true)
         window = makeWindow(title: title, autosave: autosave, content: scroll, bar: [status, revert, save])
         super.init()
+        followTheme(window, textViews: [text]) { [weak self] in
+            self?.text.textColor = Theme.editorText
+            self?.update()
+        }
         text.delegate = self
         window.delegate = self
         save.target = self

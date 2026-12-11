@@ -408,3 +408,27 @@ fn meeting_check_with_wled_unreachable_is_none() {
     let wled = Wled { endpoint: String::from("http://127.0.0.1:9/json/state"), sleep_path: fake.wled.sleep_path.clone() };
     assert_eq!(wled_meeting_segments_match(&wled, &Client::new(), [0, 0]), None);
 }
+
+// _PALETTE: the keyboard's sparkle palette, saved for the menu-bar app; written only when it changes
+#[test]
+fn palette_packet_saves_the_palette_once() {
+    let path = sleep_path("palette").with_file_name("keyboard-palette.json");
+    let name = String::from("test");
+    let blues = packet(PALETTE_TYPE, &[5, 0, 0, 34, 255, 0, 0, 255, 34, 68, 255]);
+    save_keyboard_palette(&path, &name, &blues);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved, json!({ "palette": 5, "name": "blues", "rainbow": false, "colours": ["#0022ff", "#0000ff", "#2244ff"] }));
+
+    // the same palette again leaves the file alone
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    save_keyboard_palette(&path, &name, &blues);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+    let rainbow = packet(PALETTE_TYPE, &[0, 1, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+    save_keyboard_palette(&path, &name, &rainbow);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["name"], "rainbow");
+    assert_eq!(saved["rainbow"], true);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

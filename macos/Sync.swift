@@ -190,6 +190,10 @@ final class BackupHistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDel
         list.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
         window = makeWindow(title: "Keyboard Backup History", autosave: "backupHistory", content: split, bar: [status, restore])
         super.init()
+        followTheme(window, textViews: [preview]) { [weak self] in
+            self?.preview.textColor = Theme.editorText
+            self?.status.textColor = Theme.secondaryText
+        }
         table.dataSource = self
         table.delegate = self
         restore.target = self

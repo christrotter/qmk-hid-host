@@ -59,6 +59,11 @@ pub fn wled_sleep_path() -> PathBuf {
     CONFIG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("./qmk-hid-host.json")).with_file_name("wled-sleep.json")
 }
 
+// the keyboard's sparkle palette, as it last sent it (keyboard::save_keyboard_palette), for the menu-bar app's colours
+pub fn keyboard_palette_path() -> PathBuf {
+    CONFIG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("./qmk-hid-host.json")).with_file_name("keyboard-palette.json")
+}
+
 pub fn get_config() -> &'static Config {
     CONFIG.get().unwrap()
 }

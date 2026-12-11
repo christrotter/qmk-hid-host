@@ -133,7 +133,7 @@ func cacheKey(for profile: [String: Any]) -> String? {
     return domainMatches(profile).isEmpty ? nil : chromeBundleId
 }
 
-final class ProfileForm: NSObject, NSTextFieldDelegate {
+final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     let originalName: String
     let draft: Bool
     private(set) var match: [[String: String]]
@@ -148,6 +148,19 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
     private var heldModifier: Int? // a modifier pressed while recording, recorded on its own if it's let go first
     private var sectionMenus: [QMKSectionMenu] = [] // the submenus' delegates, which NSMenu doesn't keep
     private var entryPopover: NSPopover?
+    private var themeObserver: NSObjectProtocol?
+
+    // the controls, two ways: the board (a drawing of the keyboard and pedals; a click opens that control's editor in a
+    // popover) or the list (every control's row at once). the popover borrows the control's own popups and Record
+    // button from the list's grid and gives them back when it closes, so both share one set of controls
+    private let board = BoardView()
+    private let modeSwitch = NSSegmentedControl(labels: ["Board", "List"], trackingMode: .selectOne, target: nil, action: nil)
+    private let listGrid = NSGridView(views: [])
+    private var headings: [NSTextField] = []
+    private var slotPopover: NSPopover?
+    private var popoverGrid: NSGridView?
+    private var borrowed: [(cell: NSGridCell, view: NSView)] = []
+    private static let modeKey = "profileEditorMode"
 
     var onChange: (() -> Void)?
     var onChangeMatch: (() -> Void)?
@@ -176,9 +189,15 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
         prefill()
         baseline = snapshot()
         lookUpShortcuts()
+        themeObserver = NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
+            self?.applyTheme()
+        }
     }
 
-    deinit { stopRecording() }
+    deinit {
+        stopRecording()
+        themeObserver.map(NotificationCenter.default.removeObserver)
+    }
 
     var name: String { nameField.stringValue.trimmingCharacters(in: .whitespaces) }
     var isRecording: Bool { recordingRow != nil }
@@ -192,7 +211,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
     func setMatch(_ newMatch: [[String: String]]) {
         match = newMatch
         updateMatchLabel()
-        onChange?()
+        notifyChange()
         lookUpShortcuts()
     }
 
@@ -228,7 +247,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
         labelField.widthAnchor.constraint(equalToConstant: 120).isActive = true
         urlField.widthAnchor.constraint(equalToConstant: 380).isActive = true
 
-        let grid = NSGridView(views: [])
+        let grid = listGrid
         grid.addRow(with: [bold("Control"), bold("Does"), bold("LED"), NSView()])
         for slot in editorSlots {
             if slot.pedal, !(rows.last?.slot.pedal ?? false) {
@@ -264,17 +283,134 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
         let shortcutBar = NSStackView(views: [shortcutStatus, launchButton, accessButton])
         status.textColor = Theme.secondaryText
 
+        board.state = { [weak self] slot in self?.boardState(slot) ?? BoardView.ControlState(set: false, led: nil, summary: "") }
+        board.onSelect = { [weak self] slot, rect in self?.openSlot(slot, at: rect) }
+        modeSwitch.target = self
+        modeSwitch.action = #selector(modeChanged)
+        modeSwitch.selectedSegment = UserDefaults.standard.string(forKey: Self.modeKey) == "list" ? 1 : 0
+        modeSwitch.toolTip = "Board: click a control on the drawing to set it. List: every control at once."
+        showMode()
+
         view.orientation = .vertical
         view.alignment = .leading
         view.spacing = 12
         view.edgeInsets = NSEdgeInsets(top: Theme.paneInset, left: Theme.paneInset, bottom: 8, right: Theme.paneInset)
-        for v in [form, shortcutBar, grid, status] as [NSView] { view.addArrangedSubview(v) }
+        for v in [form, shortcutBar, modeSwitch, board, grid, status] as [NSView] { view.addArrangedSubview(v) }
     }
 
     private func bold(_ text: String) -> NSTextField {
         let field = NSTextField(labelWithString: text)
         field.font = Theme.heading
+        headings.append(field)
         return field
+    }
+
+    /// Fonts and colours that don't follow the look by themselves.
+    private func applyTheme() {
+        headings.forEach { $0.font = Theme.heading }
+        shortcutStatus.textColor = Theme.secondaryText
+        status.textColor = Theme.secondaryText
+        board.needsDisplay = true
+    }
+
+    /// Tells the window, and redraws the board, whenever the profile changes.
+    private func notifyChange() {
+        board.needsDisplay = true
+        onChange?()
+    }
+
+    // MARK: board
+
+    @objc private func modeChanged() {
+        UserDefaults.standard.set(modeSwitch.selectedSegment == 1 ? "list" : "board", forKey: Self.modeKey)
+        showMode()
+    }
+
+    private func showMode() {
+        closeSlotEditor()
+        let list = modeSwitch.selectedSegment == 1
+        board.isHidden = list
+        listGrid.isHidden = !list
+    }
+
+    /// What the board shows for a control: set if any of its actions is (an encoder has two), its LED colour, and what
+    /// each action does, for the tooltip.
+    private func boardState(_ slot: String) -> BoardView.ControlState {
+        let slotRows = rows.filter { $0.slot.name == slot }
+        let led = slotRows.first { !$0.slot.encoder && $0.led.indexOfSelectedItem > 0 }.flatMap { Theme.qmkColour($0.led.titleOfSelectedItem) }
+        let summary = slotRows.map { row in
+            (row.direction == "ccw" ? "⟲ " : row.direction == "cw" ? "⟳ " : "") + (row.action.titleOfSelectedItem ?? "")
+        }
+        return BoardView.ControlState(set: slotRows.contains { $0.selection != nil }, led: led, summary: summary.joined(separator: "\n"))
+    }
+
+    /// The control's editor, in a popover by the control: its own rows' popups and Record buttons, borrowed from the list.
+    private func openSlot(_ slot: String, at rect: NSRect) {
+        closeSlotEditor()
+        let indices = rows.indices.filter { rows[$0].slot.name == slot }
+        guard let first = indices.first else { return }
+        let grid = NSGridView(views: [])
+        for i in indices {
+            let row = rows[i]
+            var views: [NSView] = []
+            if let direction = row.direction {
+                views.append(NSTextField(labelWithString: direction == "ccw" ? "⟲  counter-clockwise" : "⟳  clockwise"))
+            }
+            for v in [row.action, row.led, row.record] as [NSView] {
+                if let cell = listGrid.cell(for: v) {
+                    borrowed.append((cell, v))
+                    cell.contentView = nil
+                }
+                views.append(v)
+            }
+            grid.addRow(with: views)
+        }
+        let title = NSTextField(labelWithString: rows[first].slot.title)
+        title.font = Theme.heading
+        let base = NSTextField(labelWithString: "Without a profile: \(rows[first].slot.base)")
+        base.textColor = Theme.secondaryText
+        let stack = NSStackView(views: [title, base, grid])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        let controller = NSViewController()
+        controller.view = stack
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = controller
+        popover.delegate = self
+        slotPopover = popover
+        popoverGrid = grid
+        board.openSlot = slot
+        popover.show(relativeTo: rect, of: board, preferredEdge: .maxY)
+    }
+
+    /// Closes the control's editor, if one is open, and puts its controls back in the list.
+    func closeSlotEditor() {
+        guard let popover = slotPopover else { return }
+        slotPopover = nil
+        popover.close()
+        returnBorrowed()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard notification.object as? NSPopover === slotPopover else { return }
+        slotPopover = nil
+        returnBorrowed()
+    }
+
+    private func returnBorrowed() {
+        if let index = recordingRow, borrowed.contains(where: { $0.view === rows[index].record }) {
+            stopRecording()
+            status.stringValue = ""
+        }
+        for (cell, view) in borrowed {
+            popoverGrid?.cell(for: view)?.contentView = nil
+            cell.contentView = view
+        }
+        borrowed = []
+        popoverGrid = nil
+        board.openSlot = nil
     }
 
     private func updateMatchLabel() {
@@ -349,7 +485,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
         rows[index].current = keycode
         rows[index].selection = keycode
         rebuildActionMenus()
-        onChange?()
+        notifyChange()
     }
 
     private func select(_ popup: NSPopUpButton, _ keycode: String?) {
@@ -471,11 +607,11 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
 
     // MARK: actions
 
-    @objc private func changed() { onChange?() }
+    @objc private func changed() { notifyChange() }
 
     @objc private func actionChanged(_ sender: NSPopUpButton) {
         rows[sender.tag].selection = sender.selectedItem?.representedObject as? String
-        onChange?()
+        notifyChange()
     }
 
     @objc private func pickQMK(_ sender: NSMenuItem) {
@@ -522,7 +658,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
             entry.field.currentEditor()?.selectedRange = NSRange(location: start, length: text.count - start - 1)
         }
     }
-    func controlTextDidChange(_ obj: Notification) { onChange?() }
+    func controlTextDidChange(_ obj: Notification) { notifyChange() }
 
     @objc private func changeMatch() { onChangeMatch?() }
 
@@ -581,7 +717,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
         stopRecording()
         rebuildActionMenus()
         status.stringValue = "Recorded \(k.display) as \(k.keycode)."
-        onChange?()
+        notifyChange()
     }
 
     func stopRecording() {

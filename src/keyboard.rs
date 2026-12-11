@@ -4,7 +4,7 @@ use std::sync::Arc;
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::config::{get_config, wled_sleep_path, Device};
+use crate::config::{get_config, keyboard_palette_path, wled_sleep_path, Device};
 use reqwest::blocking::Client;
 use serde_json::json;
 use std::path::PathBuf;
@@ -182,7 +182,43 @@ fn handle_packet(wled: &std::sync::mpsc::Sender<[u8; 32]>, name: &String, data: 
             let _ = wled.send(*data);
         }
         8 => start_screensaver(name),
+        PALETTE_TYPE => save_keyboard_palette(&keyboard_palette_path(), name, data),
         _ => {}
+    }
+}
+
+// the keyboard's sparkle palette (firmware 5.6.0, hid_functionality.c's palette_host_task): data[3] is which one (ui.c's
+// UI_SPARKLE_*), data[4] 1 for rainbow, data[5..14] three colours as rgb, the same as a sleep packet's. sent on a change,
+// when the host starts, and every 10 s; the relay doesn't forward it
+pub const PALETTE_TYPE: u8 = 0x0F;
+
+// ui.c's sparkle_palette_names, in UI_SPARKLE_* order, spelt out
+const PALETTE_NAMES: [&str; 8] =
+    ["rainbow", "blue/purple/red", "red/green/blue", "red/white/blue", "reds", "blues", "greens", "blue/grey"];
+
+fn palette_json(data: &[u8; 32]) -> serde_json::Value {
+    let colours: Vec<String> =
+        (0..3).map(|i| format!("#{:02x}{:02x}{:02x}", data[5 + 3 * i], data[6 + 3 * i], data[7 + 3 * i])).collect();
+    json!({
+        "palette": data[3],
+        "name": PALETTE_NAMES.get(data[3] as usize).copied().unwrap_or("unknown"),
+        "rainbow": data[4] == 1,
+        "colours": colours,
+    })
+}
+
+// saves the palette for the menu-bar app (macos/Theme.swift reads it), only when it differs from what's there, since the
+// keyboard resends it every 10 s. written beside and renamed over, so the app never reads half a file
+fn save_keyboard_palette(path: &std::path::Path, name: &String, data: &[u8; 32]) {
+    let palette = palette_json(data);
+    let text = serde_json::to_string_pretty(&palette).unwrap_or_default() + "\n";
+    if std::fs::read_to_string(path).ok().as_deref() == Some(text.as_str()) {
+        return;
+    }
+    let tmp = path.with_extension("json.tmp");
+    match std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, path)) {
+        Ok(()) => tracing::info!("{}: palette {} ({})", name, palette["palette"], palette["name"]),
+        Err(e) => tracing::error!("{}: couldn't save the palette to {}: {}", name, path.display(), e),
     }
 }
 
