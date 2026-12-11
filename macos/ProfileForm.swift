@@ -265,12 +265,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 row.led.action = #selector(changed)
                 row.led.addItem(withTitle: "No change")
                 row.led.addItems(withTitles: colourNames)
-                row.led.isHidden = slot.encoder
                 row.action.widthAnchor.constraint(equalToConstant: 330).isActive = true
                 let turn = direction == "ccw" ? "  ⟲" : direction == "cw" ? "  ⟳" : ""
                 let title = NSTextField(labelWithString: slot.title + turn)
                 title.toolTip = "Without a profile: \(slot.base)" + (direction == "ccw" ? " (counter-clockwise)" : direction == "cw" ? " (clockwise)" : "")
-                grid.addRow(with: [title, row.action, row.led, row.record])
+                // an encoder's leds light the whole encoder, so it has no colour per turn (the firmware ignores one);
+                // its popup stays out of the grid, since a grid shows a hidden view again when it's moved into a cell
+                grid.addRow(with: [title, row.action, slot.encoder ? NSView() : row.led, row.record])
                 rows.append(row)
             }
         }
@@ -356,7 +357,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             if let direction = row.direction {
                 views.append(NSTextField(labelWithString: direction == "ccw" ? "⟲  counter-clockwise" : "⟳  clockwise"))
             }
-            for v in [row.action, row.led, row.record] as [NSView] {
+            for v in (row.slot.encoder ? [row.action, row.record] : [row.action, row.led, row.record]) as [NSView] {
                 if let cell = listGrid.cell(for: v) {
                     borrowed.append((cell, v))
                     cell.contentView = nil
