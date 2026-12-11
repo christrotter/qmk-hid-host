@@ -64,7 +64,7 @@ final class Picker {
     private func showLabel(_ text: String) {
         if label == nil {
             let field = NSTextField(labelWithString: text)
-            field.font = .boldSystemFont(ofSize: 13)
+            field.font = Theme.heading
             field.textColor = .white
             field.drawsBackground = true
             field.backgroundColor = NSColor.black.withAlphaComponent(0.75)

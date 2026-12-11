@@ -7,8 +7,8 @@ func makeTextView(editable: Bool) -> (NSScrollView, NSTextView) {
     text.isRichText = false
     text.allowsUndo = editable
     text.usesFindBar = true
-    text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-    text.textColor = .textColor
+    text.font = Theme.mono
+    text.textColor = Theme.editorText
     text.textContainerInset = NSSize(width: 6, height: 6)
     // Any of these would corrupt JSON while typing.
     text.isAutomaticQuoteSubstitutionEnabled = false
@@ -30,13 +30,13 @@ func makeWindow(title: String, autosave: String, content: NSView, bar: [NSView])
     for view in [content, buttons] as [NSView] {
         view.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(view)
-        view.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12).isActive = true
-        view.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12).isActive = true
+        view.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: Theme.windowInset).isActive = true
+        view.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -Theme.windowInset).isActive = true
     }
     NSLayoutConstraint.activate([
-        content.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+        content.topAnchor.constraint(equalTo: root.topAnchor, constant: Theme.windowInset),
         buttons.topAnchor.constraint(equalTo: content.bottomAnchor, constant: 10),
-        buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+        buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -Theme.windowInset),
     ])
     window.contentView = root
     window.center()
@@ -46,7 +46,7 @@ func makeWindow(title: String, autosave: String, content: NSView, bar: [NSView])
 
 func spacerLabel() -> NSTextField {
     let label = NSTextField(wrappingLabelWithString: "")
-    label.textColor = .secondaryLabelColor
+    label.textColor = Theme.secondaryText
     label.maximumNumberOfLines = 2
     label.setContentHuggingPriority(.init(1), for: .horizontal)
     label.setContentCompressionResistancePriority(.init(1), for: .horizontal)
@@ -102,9 +102,9 @@ final class LogWindow: NSObject {
     }
 
     private func color(_ line: String) -> NSColor {
-        if line.contains(" ERROR ") || line.contains("panicked") { return .systemRed }
-        if line.contains(" WARN ") { return .systemOrange }
-        return line.hasPrefix("[tray]") ? .secondaryLabelColor : .textColor
+        if line.contains(" ERROR ") || line.contains("panicked") { return Theme.problem }
+        if line.contains(" WARN ") { return Theme.warning }
+        return line.hasPrefix("[tray]") ? Theme.secondaryText : Theme.editorText
     }
 
     @objc private func followChanged() {
@@ -226,7 +226,7 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
         guard readable else { return }
         let problem = self.problem(text.string)
         status.stringValue = problem ?? (isDirty ? "Unsaved changes" : "")
-        status.textColor = problem == nil ? .secondaryLabelColor : .systemRed
+        status.textColor = problem == nil ? Theme.secondaryText : Theme.problem
     }
 
     private func ask(_ message: String, _ button: String) -> Bool {

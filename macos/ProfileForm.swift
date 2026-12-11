@@ -65,8 +65,8 @@ private final class KeycodeEntry: NSViewController, NSTextFieldDelegate {
 
     override func loadView() {
         let hint = NSTextField(wrappingLabelWithString: "Any QMK keycode, e.g. KC_F13, MO(3), LT(2, KC_SPC), MT(MOD_LCTL, KC_ESC), OSM(MOD_LSFT).")
-        hint.textColor = .secondaryLabelColor
-        message.textColor = .systemRed
+        hint.textColor = Theme.secondaryText
+        message.textColor = Theme.problem
         field.delegate = self
         field.target = self
         field.action = #selector(ok)
@@ -256,24 +256,24 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
             }
         }
 
-        shortcutStatus.textColor = .secondaryLabelColor
+        shortcutStatus.textColor = Theme.secondaryText
         accessButton.target = self
         accessButton.action = #selector(openAccessibilitySettings)
         launchButton.target = self
         launchButton.action = #selector(launch)
         let shortcutBar = NSStackView(views: [shortcutStatus, launchButton, accessButton])
-        status.textColor = .secondaryLabelColor
+        status.textColor = Theme.secondaryText
 
         view.orientation = .vertical
         view.alignment = .leading
         view.spacing = 12
-        view.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 8, right: 16)
+        view.edgeInsets = NSEdgeInsets(top: Theme.paneInset, left: Theme.paneInset, bottom: 8, right: Theme.paneInset)
         for v in [form, shortcutBar, grid, status] as [NSView] { view.addArrangedSubview(v) }
     }
 
     private func bold(_ text: String) -> NSTextField {
         let field = NSTextField(labelWithString: text)
-        field.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        field.font = Theme.heading
         return field
     }
 

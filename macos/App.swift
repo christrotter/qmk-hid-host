@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Theme.applyAppearance()
         NSApp.mainMenu = makeMainMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
@@ -124,6 +125,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add(menu, "Show Logs…", #selector(showLogs))
         add(menu, "Edit Configuration…", #selector(showConfig))
+        let appearance = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
+        appearance.submenu = NSMenu()
+        for choice in Theme.Appearance.allCases {
+            let item = NSMenuItem(title: choice.title, action: #selector(setAppearance(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice.rawValue
+            item.state = Theme.appearance == choice ? .on : .off
+            appearance.submenu?.addItem(item)
+        }
+        menu.addItem(appearance)
         menu.addItem(.separator())
         if supervisor.state == .stopped {
             add(menu, "Start Host", #selector(restartHost))
@@ -153,6 +164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
     @objc private func showConfig() { configWindow.show() }
+    @objc private func setAppearance(_ sender: NSMenuItem) {
+        if let choice = (sender.representedObject as? String).flatMap(Theme.Appearance.init) { Theme.appearance = choice }
+    }
     @objc private func showBackupHistory() { backupWindow.show() }
     @objc private func resolveConflict() {
         guard let status = sync.status else { return }

@@ -105,7 +105,7 @@ final class SyncMonitor {
 private func sideBySide(_ left: String, _ leftTitle: String, _ right: String, _ rightTitle: String) -> NSView {
     func column(_ text: String, _ title: String) -> NSView {
         let label = NSTextField(labelWithString: title)
-        label.font = .boldSystemFont(ofSize: 12)
+        label.font = Theme.heading
         let (scroll, view) = makeTextView(editable: false)
         view.string = text.isEmpty ? "(deleted)" : text
         scroll.heightAnchor.constraint(equalToConstant: 260).isActive = true

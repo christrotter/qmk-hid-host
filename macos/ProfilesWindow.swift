@@ -36,23 +36,28 @@ private final class ProfileCell: NSTableCellView {
         }
     }
 
+    /// The layer's colour, kept so it can be resolved again when the appearance changes.
+    var swatchColour: NSColor? {
+        didSet { swatch.layer?.backgroundColor = swatchColour.map { Theme.cgColor($0, in: self) } ?? NSColor.clear.cgColor }
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
-        subtitle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        subtitle.textColor = .secondaryLabelColor
+        title.font = Theme.body
+        subtitle.font = Theme.small
+        subtitle.textColor = Theme.secondaryText
         title.lineBreakMode = .byTruncatingTail
         subtitle.lineBreakMode = .byTruncatingTail
+        icon.imageScaling = .scaleProportionallyUpOrDown // so the symbol fallbacks fill the icon's size too
         swatch.wantsLayer = true
-        swatch.layer?.cornerRadius = 5
-        live.font = .systemFont(ofSize: 9, weight: .heavy)
-        live.textColor = .white
+        swatch.layer?.cornerRadius = Theme.swatchSize / 2
+        live.font = Theme.pill
+        live.textColor = Theme.onAccent
         live.alignment = .center
         live.wantsLayer = true
-        live.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
         live.layer?.cornerRadius = 7
         live.toolTip = "The keyboard is using this profile now"
         stripe.wantsLayer = true
-        stripe.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
         stripe.layer?.cornerRadius = 1.5
         stripe.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stripe)
@@ -67,10 +72,10 @@ private final class ProfileCell: NSTableCellView {
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 24),
-            icon.heightAnchor.constraint(equalToConstant: 24),
-            swatch.widthAnchor.constraint(equalToConstant: 10),
-            swatch.heightAnchor.constraint(equalToConstant: 10),
+            icon.widthAnchor.constraint(equalToConstant: Theme.listIconSize),
+            icon.heightAnchor.constraint(equalToConstant: Theme.listIconSize),
+            swatch.widthAnchor.constraint(equalToConstant: Theme.swatchSize),
+            swatch.heightAnchor.constraint(equalToConstant: Theme.swatchSize),
             live.widthAnchor.constraint(equalToConstant: 46),
             live.heightAnchor.constraint(equalToConstant: 14),
             stripe.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -79,17 +84,39 @@ private final class ProfileCell: NSTableCellView {
             stripe.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
         ])
         text.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        applyLayerColours()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    // layers hold a fixed CGColor, so switching light / dark needs them set again
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyLayerColours()
+    }
+
+    private func applyLayerColours() {
+        live.layer?.backgroundColor = Theme.cgColor(Theme.accent, in: self)
+        stripe.layer?.backgroundColor = Theme.cgColor(Theme.accent, in: self)
+        swatch.layer?.backgroundColor = swatchColour.map { Theme.cgColor($0, in: self) } ?? NSColor.clear.cgColor
+    }
 }
 
-final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate {
+private extension NSToolbarItem.Identifier {
+    static let addProfile = Self("addProfile")
+    static let searchProfiles = Self("searchProfiles")
+    static let deleteProfile = Self("deleteProfile")
+    static let editJSON = Self("editJSON")
+}
+
+final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate,
+    NSToolbarDelegate {
     private let file: ProfilesFile
     private let picker: Picker
     private var window: NSWindow?
     private let table = NSTableView()
     private let search = NSSearchField()
+    private let searchItem = NSSearchToolbarItem(itemIdentifier: .searchProfiles)
     private let detail = NSView()
     private var entries: [Entry] = []
     private var rows: [ListRow] = []
@@ -215,12 +242,23 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         window.minSize = NSSize(width: 860, height: 520)
         window.autorecalculatesKeyViewLoop = true
 
+        // add, search and delete centred in the title bar, Edit as JSON… at its right
         search.placeholderString = "Search  ⌘F"
         search.delegate = self
+        searchItem.searchField = search
+        searchItem.preferredWidthForSearchField = Theme.searchWidth
+        let toolbar = NSToolbar(identifier: "profiles")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        toolbar.centeredItemIdentifiers = [.addProfile, .searchProfiles, .deleteProfile]
+        window.toolbar = toolbar
+        window.toolbarStyle = .unified
+
         let column = NSTableColumn(identifier: .init("profile"))
         table.addTableColumn(column)
         table.headerView = nil
-        table.rowHeight = 38
+        table.rowHeight = Theme.listRowHeight
         table.style = .sourceList
         table.dataSource = self
         table.delegate = self
@@ -230,14 +268,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
-        let add = NSButton(image: NSImage(systemSymbolName: "plus", accessibilityDescription: "Add")!, target: self, action: #selector(addProfile))
-        add.toolTip = "New profile: pick an app (and Chrome tab) with the crosshair  ⌘N"
-        let remove = NSButton(image: NSImage(systemSymbolName: "minus", accessibilityDescription: "Delete")!, target: self, action: #selector(deleteSelected))
-        remove.toolTip = "Delete the selected profile; Undo brings it back  ⌘⌫"
-        let json = NSButton(title: "Edit as JSON…", target: self, action: #selector(editJSON))
-        for b in [add, remove] { b.bezelStyle = .smallSquare }
-        let bar = NSStackView(views: [add, remove, NSView(), json])
-        let sidebar = NSStackView(views: [search, scroll, bar])
+        let sidebar = NSStackView(views: [scroll])
         sidebar.orientation = .vertical
         sidebar.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
         sidebar.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
@@ -250,7 +281,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         discardButton.toolTip = "Throw away this profile's unsaved changes; Undo brings them back  ⌘."
         revertButton.target = self
         revertButton.action = #selector(revertToPrevious)
-        message.textColor = .secondaryLabelColor
+        message.textColor = Theme.secondaryText
         message.lineBreakMode = .byTruncatingTail
         message.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         undoButton.target = self
@@ -258,9 +289,9 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         undoButton.toolTip = "⌘Z"
         undoButton.isHidden = true
         let messageBar = NSStackView(views: [message, undoButton, NSView()])
-        messageBar.edgeInsets = NSEdgeInsets(top: 6, left: 16, bottom: 0, right: 16)
+        messageBar.edgeInsets = NSEdgeInsets(top: 6, left: Theme.paneInset, bottom: 0, right: Theme.paneInset)
         let buttons = NSStackView(views: [revertButton, NSView(), discardButton, saveButton])
-        buttons.edgeInsets = NSEdgeInsets(top: 6, left: 16, bottom: 12, right: 16)
+        buttons.edgeInsets = NSEdgeInsets(top: 6, left: Theme.paneInset, bottom: 12, right: Theme.paneInset)
         let detailScroll = NSScrollView()
         detailScroll.documentView = detail
         detailScroll.hasVerticalScroller = true
@@ -292,6 +323,49 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         updateButtons()
     }
 
+    // MARK: toolbar
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, .addProfile, .searchProfiles, .deleteProfile, .flexibleSpace, .editJSON]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        func button(_ symbol: String, _ label: String, _ action: Selector, _ tip: String) -> NSToolbarItem {
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+            item.label = label
+            item.isBordered = true
+            item.target = self
+            item.action = action
+            item.toolTip = tip
+            return item
+        }
+        switch id {
+        case .addProfile:
+            return button("plus", "Add", #selector(addProfile), "New profile: pick an app (and Chrome tab) with the crosshair  ⌘N")
+        case .deleteProfile:
+            return button("minus", "Delete", #selector(deleteSelected), "Delete the selected profile; Undo brings it back  ⌘⌫")
+        case .searchProfiles:
+            return searchItem
+        case .editJSON:
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.title = "Edit as JSON…"
+            item.label = "Edit as JSON"
+            item.isBordered = true
+            item.target = self
+            item.action = #selector(editJSON)
+            item.toolTip = "Edit profiles.json as text"
+            return item
+        default:
+            return nil
+        }
+    }
+
     func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { undo }
 
     func windowDidBecomeKey(_ notification: Notification) { reloadIfChanged() }
@@ -311,7 +385,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         case (.command, "."): discard()
         case ([.command, .option], "r"): revertToPrevious()
         case (.command, "d"): selectedName.map(duplicate)
-        case (.command, "f"): window?.makeFirstResponder(search)
+        case (.command, "f"): searchItem.beginSearchInteraction() // expands the field first if the toolbar collapsed it
         // ⌘⌫ only deletes the profile from the list: in a text field it's the usual delete-to-start-of-line
         case (.command, _) where event.keyCode == 51 && tableFocused: deleteSelected()
         default: return false
@@ -324,7 +398,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     /// Says what just happened, in the bar under the editor. undoable: show an Undo button for it.
     private func say(_ text: String, undoable: Bool = false, problem: Bool = false) {
         message.stringValue = text
-        message.textColor = problem ? .systemRed : .secondaryLabelColor
+        message.textColor = problem ? Theme.problem : Theme.secondaryText
         undoButton.isHidden = !undoable
         if undoable { undoButton.title = "Undo \(undo.undoActionName)" }
     }
@@ -413,8 +487,8 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        if case .header = rows[row] { return 24 }
-        return 38
+        if case .header = rows[row] { return Theme.listHeaderHeight }
+        return Theme.listRowHeight
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
@@ -426,8 +500,8 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         switch rows[row] {
         case .header(let title):
             let field = NSTextField(labelWithString: title)
-            field.font = .boldSystemFont(ofSize: NSFont.smallSystemFontSize)
-            field.textColor = .secondaryLabelColor
+            field.font = Theme.sectionHeading
+            field.textColor = Theme.secondaryText
             return field
         case .entry(let i):
             let entry = entries[i]
@@ -442,13 +516,12 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
             cell.icon.alphaValue = running ? 1 : 0.35
             cell.title.stringValue = entry.name + (entry.draft ? " (new)" : "") + (edited ? "  •" : "")
             cell.title.toolTip = edited ? "Unsaved changes" : nil
-            cell.title.textColor = running ? .labelColor : .tertiaryLabelColor
+            cell.title.textColor = running ? Theme.text : Theme.faintText
             let label = entry.profile["label"] as? String
             let detail = running ? (label ?? "") : "not running" + (label.map { " · \($0)" } ?? "")
             cell.subtitle.stringValue = detail
-            cell.subtitle.font = running ? .systemFont(ofSize: NSFont.smallSystemFontSize)
-                : NSFontManager.shared.convert(.systemFont(ofSize: NSFont.smallSystemFontSize), toHaveTrait: .italicFontMask)
-            cell.swatch.layer?.backgroundColor = swatch(entry.profile["colour"] as? String)?.cgColor ?? NSColor.clear.cgColor
+            cell.subtitle.font = running ? Theme.small : Theme.smallItalic
+            cell.swatchColour = Theme.qmkColour(entry.profile["colour"] as? String)
             cell.isLive = !entry.draft && entry.name == liveName()
             return cell
         }
@@ -462,18 +535,6 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         if let app = runningApp(for: entry.profile), !appMatches(entry.profile).isEmpty { return app.icon }
         let symbol = appMatches(entry.profile).isEmpty && !domainMatches(entry.profile).isEmpty ? "globe" : "app.dashed"
         return NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-    }
-
-    /// QMK's hue and saturation as an AppKit colour, for the list's swatch.
-    private func swatch(_ name: String?) -> NSColor? {
-        let hs: [String: (CGFloat, CGFloat)] = [
-            "RED": (0, 255), "CORAL": (11, 176), "ORANGE": (21, 255), "GOLDENROD": (30, 218), "GOLD": (36, 255),
-            "YELLOW": (43, 255), "CHARTREUSE": (64, 255), "GREEN": (85, 255), "SPRINGGREEN": (106, 255),
-            "TURQUOISE": (123, 90), "TEAL": (128, 255), "CYAN": (128, 255), "AZURE": (132, 102), "BLUE": (170, 255),
-            "PURPLE": (191, 255), "MAGENTA": (213, 255), "PINK": (234, 128), "WHITE": (0, 0),
-        ]
-        guard let name, let (h, s) = hs[name.uppercased()] else { return nil }
-        return NSColor(hue: h / 255, saturation: s / 255, brightness: 1, alpha: 1)
     }
 
     func controlTextDidChange(_ obj: Notification) { refreshList() }
@@ -538,7 +599,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private func showDetailMessage(_ text: String) {
         detail.subviews.forEach { $0.removeFromSuperview() }
         let label = NSTextField(wrappingLabelWithString: text)
-        label.textColor = .secondaryLabelColor
+        label.textColor = Theme.secondaryText
         let stack = NSStackView(views: [label])
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         place(stack)
