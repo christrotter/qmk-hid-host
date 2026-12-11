@@ -17,6 +17,8 @@ let missesAllowed = 1      // polls a meeting may go unseen before it counts as 
 let pollInterval = 1.0     // s between looks at the running meeting apps
 let searchInterval = 3.0   // s between full control searches of one app while none is cached
 let afterToggle = 0.15     // s after a toggle before reading the state again, so the keyboard's led catches up
+let holdPredicted = 2.0    // s a toggle's expected state is shown while the app still reads the old one (Zoom's menu
+                           // and Slack's buttons can take over a second to change); then the app's own state wins
 let axTimeout: Float = 0.5 // s an unresponsive app may hold up one Accessibility call
 let chromeTimeout = 3.0    // s a Meet script may take before its osascript is killed, so a stuck Chrome costs one poll
 let searchBudget = 6000    // Accessibility nodes one search may visit, so a huge window can't stall the poll
@@ -131,7 +133,7 @@ func shortcut(_ app: NSRunningApplication, key: CGKeyCode, flags: CGEventFlags) 
 protocol Platform: AnyObject {
     var id: AppID { get }
     func read() -> Meeting?          // nil: no meeting in this app
-    func toggle(camera: Bool)
+    func toggle(camera: Bool) -> Bool // false: nothing was pressed or sent
     func dump()
 }
 
@@ -161,11 +163,13 @@ final class Zoom: Platform {
         return meeting.mic == .unknown && meeting.cam == .unknown ? nil : meeting
     }
 
-    func toggle(camera: Bool) {
+    func toggle(camera: Bool) -> Bool {
         let item = items().first { matches(axLabel($0), camera ? "video" : "audio") }
-        if let item, AXUIElementPerformAction(item, kAXPressAction as CFString) == .success { return }
+        if let item, AXUIElementPerformAction(item, kAXPressAction as CFString) == .success { return true }
         log("zoom: menu press failed, using the shortcut")
-        if let app = running(bundleID) { shortcut(app, key: camera ? 0x09 : 0x00, flags: [.maskCommand, .maskShift]) } // ⌘⇧V / ⌘⇧A
+        guard let app = running(bundleID) else { return false }
+        shortcut(app, key: camera ? 0x09 : 0x00, flags: [.maskCommand, .maskShift]) // ⌘⇧V / ⌘⇧A
+        return true
     }
 
     func dump() {
@@ -249,14 +253,15 @@ final class WebApp: Platform {
         return Meeting(app: id, mic: micNow ?? .unknown, cam: camNow ?? .unknown)
     }
 
-    func toggle(camera: Bool) {
-        if let el = camera ? camEl : micEl, AXUIElementPerformAction(el, kAXPressAction as CFString) == .success { return }
+    func toggle(camera: Bool) -> Bool {
+        if let el = camera ? camEl : micEl, AXUIElementPerformAction(el, kAXPressAction as CFString) == .success { return true }
         guard let app = running(bundleID), let (key, flags) = camera ? camKey : micKey else {
             log("\(id): no \(camera ? "camera" : "mic") control found, and no shortcut to fall back on")
-            return
+            return false
         }
         log("\(id): button press failed, using the shortcut")
         shortcut(app, key: key, flags: flags)
+        return true
     }
 
     func dump() {
@@ -374,8 +379,10 @@ final class Meet: Platform {
         return Meeting(app: id, mic: Level(rawValue: parts[0]) ?? .unknown, cam: Level(rawValue: parts[1]) ?? .unknown)
     }
 
-    func toggle(camera: Bool) {
-        if js(Meet.toggleJS(camera ? "camera" : "microphone")) != "ok" { log("meet: no \(camera ? "camera" : "mic") button found") }
+    func toggle(camera: Bool) -> Bool {
+        if js(Meet.toggleJS(camera ? "camera" : "microphone")) == "ok" { return true }
+        log("meet: no \(camera ? "camera" : "mic") button found")
+        return false
     }
 
     func dump() { print(js(Meet.dumpJS) ?? "no meet tab, or Chrome refused the script") }
@@ -408,6 +415,8 @@ var current = Meeting(app: .none, mic: .unknown, cam: .unknown)
 var firstSeen: [AppID: Date] = [:] // when each app's meeting was first found, so the newest wins
 var lastSeen: [AppID: Meeting] = [:] // each app's meeting at its last good read, and the polls it's been missing since
 var misses: [AppID: Int] = [:]
+// the state a toggle should lead to, shown on the key's led from the press until the app shows it too
+var predicted: (app: AppID, camera: Bool, level: Level, until: Date)?
 
 // on `work`: looks at every platform and reports the meeting the keys act on
 func poll() {
@@ -432,10 +441,24 @@ func poll() {
     let chosen = meetings.first { focused[$0.app] == true }
         ?? meetings.max { (firstSeen[$0.app] ?? .distantPast) < (firstSeen[$1.app] ?? .distantPast) }
         ?? Meeting(app: .none, mic: .unknown, cam: .unknown)
-    if chosen != current {
-        current = chosen
-        emit("state \(chosen.app.rawValue) \(chosen.mic.rawValue) \(chosen.cam.rawValue)")
+    var shown = chosen
+    if let p = predicted {
+        let read = p.camera ? chosen.cam : chosen.mic
+        if p.app != chosen.app || read == p.level || Date() >= p.until {
+            predicted = nil // the app caught up, or never did (the press didn't take): show what it says
+        } else if p.camera {
+            shown.cam = p.level
+        } else {
+            shown.mic = p.level
+        }
     }
+    show(shown)
+}
+
+func show(_ meeting: Meeting) {
+    guard meeting != current else { return }
+    current = meeting
+    emit("state \(meeting.app.rawValue) \(meeting.mic.rawValue) \(meeting.cam.rawValue)")
 }
 
 let trustedAtStart = AXIsProcessTrusted()
@@ -454,7 +477,20 @@ Thread {
                 log("toggle \(line): no meeting")
                 return
             }
-            platform.toggle(camera: camera)
+            // the led changes on the press, not when the app gets round to showing it
+            let before = current
+            let level = camera ? before.cam : before.mic
+            if level != .unknown {
+                let next: Level = level == .live ? .off : .live
+                predicted = (before.app, camera, next, Date() + holdPredicted)
+                var expected = before
+                if camera { expected.cam = next } else { expected.mic = next }
+                show(expected)
+            }
+            if !platform.toggle(camera: camera) {
+                predicted = nil
+                show(before)
+            }
             work.asyncAfter(deadline: .now() + afterToggle) { poll() }
         }
     }
