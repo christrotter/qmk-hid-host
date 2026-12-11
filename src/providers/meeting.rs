@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use super::_base::Provider;
-use crate::keyboard::{make_wled_meeting_call, MeetingLook, Wled};
+use crate::keyboard::{make_wled_meeting_call, wled_meeting_segments_match, MeetingLook, Wled};
 
 pub const MEETING_TYPE: u8 = 0x0E;
 const SOURCE_ID: [u8; 2] = [0xC1, 0x0E];
@@ -29,6 +29,10 @@ const HELPER: &str = "qmk-meeting";
 // while wled is asleep, how often the wled thread looks for the wake to post a held state; also how long an idle stopped
 // provider's thread takes to notice and put the segments back to idle
 const WLED_RETRY_MS: u64 = 500;
+// how often, with no change in progress, the wled thread reads wled's state to check the meeting segments still show the
+// current state, and posts it again if not (host #26: a wled reboot mid-call shows its boot preset's idle white). each
+// check is one GET of /json/state
+const WLED_CHECK_MS: u64 = 500;
 // a meeting starting: fade from the idle white into its colours, twinkling, hold the twinkle, then settle to solid
 const MEETING_FADE_IN_MS: u64 = 800;
 const MEETING_START_TWINKLE_MS: u64 = 1200;
@@ -208,8 +212,11 @@ impl Provider for MeetingProvider {
             let (slot, ready) = &*wled;
             let mut shown = [0u8; 2]; // what the segments show once the steps are done
             let mut steps: VecDeque<(Instant, MeetingLook, u16, [u8; 2])> = VecDeque::new();
+            let check_every = Duration::from_millis(WLED_CHECK_MS);
+            let mut next_check = Instant::now() + check_every;
+            let mut was_wrong = false; // the last check found the segments wrong, so a run of them logs once
             while generation.load(Relaxed) == mine {
-                let wait = steps.front().map_or(Duration::from_millis(WLED_RETRY_MS), |step| step.0.saturating_duration_since(Instant::now()));
+                let wait = steps.front().map_or(next_check, |step| step.0).saturating_duration_since(Instant::now());
                 let mut next = slot.lock().unwrap();
                 if next.is_none() && !wait.is_zero() {
                     next = ready.wait_timeout(next, wait).unwrap().0;
@@ -227,6 +234,23 @@ impl Provider for MeetingProvider {
                         let retry = Instant::now() + Duration::from_millis(WLED_RETRY_MS);
                         steps = VecDeque::from([(retry, MeetingLook::Solid, 0, shown)]);
                         break;
+                    }
+                    next_check = Instant::now() + check_every;
+                }
+                // with no steps left the segments should show `shown`, solid. if wled says otherwise (it rebooted into its
+                // boot preset's idle white, or something else set them), post it again (host #26)
+                if steps.is_empty() && Instant::now() >= next_check {
+                    next_check = Instant::now() + check_every;
+                    match wled_meeting_segments_match(&target, &client, shown) {
+                        Some(false) => {
+                            if !was_wrong {
+                                tracing::info!("meeting: wled's meeting segments didn't show mic {} cam {}; posting them again", shown[0], shown[1]);
+                            }
+                            was_wrong = true;
+                            make_wled_meeting_call(&target, &client, shown, MeetingLook::Solid, 0);
+                        }
+                        Some(true) => was_wrong = false,
+                        None => {}
                     }
                 }
             }

@@ -379,3 +379,32 @@ fn meeting_state_waits_while_asleep_and_the_wake_keeps_it() {
     fake.send(packet(SLEEP, &[0]));
     assert_eq!(fake.seg(4), live);
 }
+
+#[test]
+fn meeting_check_spots_a_lost_state_and_skips_a_sleep() {
+    let fake = FakeWled::start("meeting-check", wled_state());
+    let client = Client::new();
+    assert!(make_wled_meeting_call(&fake.wled, &client, [1, 2], MeetingLook::Solid, 0));
+    assert_eq!(wled_meeting_segments_match(&fake.wled, &client, [1, 2]), Some(true));
+    assert_eq!(wled_meeting_segments_match(&fake.wled, &client, [2, 2]), Some(false));
+    // an rgbw strip reports a fourth (white) value, which isn't ours
+    fake.state.lock().unwrap()["seg"][4]["col"][0] = json!([255, 0, 0, 0]);
+    assert_eq!(wled_meeting_segments_match(&fake.wled, &client, [1, 2]), Some(true));
+    // wled rebooted mid-call: its boot preset has the segments back on the idle white
+    *fake.state.lock().unwrap() = wled_state();
+    assert_eq!(wled_meeting_segments_match(&fake.wled, &client, [1, 2]), Some(false));
+    // a missing segment can't match
+    fake.state.lock().unwrap()["seg"].as_array_mut().unwrap().retain(|s| s["id"] != 4);
+    assert_eq!(wled_meeting_segments_match(&fake.wled, &client, [0, 0]), Some(false));
+    // asleep, the sparkle owns the segments, so nothing is checked
+    *fake.state.lock().unwrap() = wled_state();
+    fake.send(sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
+    assert_eq!(wled_meeting_segments_match(&fake.wled, &client, [1, 2]), None);
+}
+
+#[test]
+fn meeting_check_with_wled_unreachable_is_none() {
+    let fake = FakeWled::start("meeting-check-down", wled_state());
+    let wled = Wled { endpoint: String::from("http://127.0.0.1:9/json/state"), sleep_path: fake.wled.sleep_path.clone() };
+    assert_eq!(wled_meeting_segments_match(&wled, &Client::new(), [0, 0]), None);
+}

@@ -361,6 +361,40 @@ pub(crate) fn make_wled_meeting_call(wled: &Wled, client: &Client, state: [u8; 2
     true
 }
 
+// how long the meeting check waits for wled's state; short, since the meeting's wled thread can't post a new state while
+// it waits, and wled on the lan answers in tens of ms
+const WLED_MEETING_CHECK_TIMEOUT: Duration = Duration::from_millis(400);
+
+// whether wled's meeting segments show [mic, cam] solid, as make_wled_meeting_call leaves them (on, bri, fx and the first
+// colour; the rest isn't ours to check). None while wled is asleep (the sparkle owns them) or can't be read. a missing
+// segment counts as a mismatch, which posting won't fix, so the caller logs only the first of a run (host #26)
+pub(crate) fn wled_meeting_segments_match(wled: &Wled, client: &Client, state: [u8; 2]) -> Option<bool> {
+    if wled.asleep() {
+        return None;
+    }
+    let read = client.get(&wled.endpoint).timeout(WLED_MEETING_CHECK_TIMEOUT).send().and_then(|r| r.error_for_status());
+    let now: serde_json::Value = match read.and_then(|r| r.json()) {
+        Ok(now) => now,
+        Err(e) => {
+            tracing::debug!("meeting: couldn't read wled's state to check it: {}", e);
+            return None;
+        }
+    };
+    // a sleep that started during the read: what was read may be the sparkle, not a lost state
+    if wled.asleep() {
+        return None;
+    }
+    let segs = now["seg"].as_array()?;
+    // wled reports a colour as [r, g, b] or, on an rgbw strip, [r, g, b, w]
+    let rgb = |v: &serde_json::Value| v.as_array().map(|c| c.iter().take(3).cloned().collect::<Vec<_>>());
+    let shows = |id: u8, state: u8| {
+        let want = meeting_segment(id, state, MeetingLook::Solid);
+        let Some(seg) = segs.iter().find(|seg| seg["id"] == json!(id)) else { return false };
+        ["on", "bri", "fx"].iter().all(|key| seg[*key] == want[*key]) && rgb(&seg["col"][0]).is_some() && rgb(&seg["col"][0]) == rgb(&want["col"][0])
+    };
+    Some(shows(WLED_MEETING_MIC_SEGMENT, state[0]) && shows(WLED_MEETING_CAM_SEGMENT, state[1]))
+}
+
 // the keyboard's sleep (any: screen timeout, UI_SLEEP or KC_MACLOCK): data[3] 1 = asleep, data[4] 1 = its rainbow palette, data[5..14] its palette as three
 // rgb colours; 0 = awake. the keyboard resends its layer and mouse state after waking, since they're ignored meanwhile
 fn make_wled_sleep_call(wled: &Wled, name: &String, data: &[u8; 32]) {
