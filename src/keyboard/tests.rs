@@ -332,3 +332,50 @@ fn wled_thread_keeps_packet_order() {
     assert_eq!(posts[3], json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]] }] }));
     assert!(!fake.wled.sleep_path.exists());
 }
+
+#[test]
+fn meeting_state_sets_only_the_meeting_segments() {
+    let fake = FakeWled::start("meeting", wled_state());
+    let client = Client::new();
+    // mic muted, camera on; then no meeting
+    assert!(make_wled_meeting_call(&fake.wled, &client, [1, 2], MeetingLook::Solid, 0));
+    assert!(make_wled_meeting_call(&fake.wled, &client, [0, 0], MeetingLook::Solid, 0));
+    let seg = |id, rgb: [u8; 3], bri| json!({ "id": id, "on": true, "bri": bri, "fx": 0, "col": [rgb] });
+    assert_eq!(
+        fake.posts(),
+        vec![
+            json!({ "tt": 0, "seg": [seg(4, [255, 0, 0], 255), seg(0, [0, 255, 0], 255)] }),
+            json!({ "tt": 0, "seg": [seg(4, [255, 255, 255], 63), seg(0, [255, 255, 255], 63)] }),
+        ]
+    );
+    let before = wled_state();
+    for id in [1, 2, 3, 5] {
+        assert_eq!(fake.seg(id), *seg_by_id(&before, id));
+    }
+}
+
+#[test]
+fn meeting_glitter_twinkles_white_over_the_state_colours() {
+    let fake = FakeWled::start("meeting-glitter", wled_state());
+    assert!(make_wled_meeting_call(&fake.wled, &Client::new(), [2, 0], MeetingLook::Glitter, 8));
+    let seg = |id, rgb: [u8; 3], bri| {
+        json!({ "id": id, "on": true, "bri": bri, "fx": 103, "ix": 96, "col": [rgb, [0, 0, 0], [255, 255, 255]] })
+    };
+    assert_eq!(fake.posts(), vec![json!({ "tt": 8, "seg": [seg(4, [0, 255, 0], 255), seg(0, [255, 255, 255], 63)] })]);
+}
+
+#[test]
+fn meeting_state_waits_while_asleep_and_the_wake_keeps_it() {
+    let fake = FakeWled::start("meeting-sleep", wled_state());
+    let client = Client::new();
+    assert!(make_wled_meeting_call(&fake.wled, &client, [2, 2], MeetingLook::Solid, 0));
+    let live = fake.seg(4);
+    fake.send(sleep_packet([[255, 0, 0], [0, 255, 0], [0, 0, 255]]));
+    let posts = fake.posts().len();
+    // asleep: nothing posted, so the sparkle stays, and the caller is told to hold it
+    assert!(!make_wled_meeting_call(&fake.wled, &client, [1, 1], MeetingLook::Solid, 0));
+    assert_eq!(fake.posts().len(), posts);
+    // the wake puts back the meeting segments as they were before the sleep
+    fake.send(packet(SLEEP, &[0]));
+    assert_eq!(fake.seg(4), live);
+}

@@ -157,17 +157,17 @@ impl Keyboard {
 
 // where the wled calls go: wled's /json/state, and the file that marks it asleep. from the config, or a fake wled in
 // the tests
-struct Wled {
+pub(crate) struct Wled {
     endpoint: String,
     sleep_path: PathBuf,
 }
 
 impl Wled {
-    fn from_config() -> Self {
+    pub(crate) fn from_config() -> Self {
         Wled { endpoint: get_config().api_endpoint.clone(), sleep_path: wled_sleep_path() }
     }
 
-    fn asleep(&self) -> bool {
+    pub(crate) fn asleep(&self) -> bool {
         self.sleep_path.exists()
     }
 }
@@ -307,6 +307,60 @@ const WLED_SLEEP_BRI: u8 = 64;
 // fade into the sparkle and back out of it, in wled's 100ms steps
 const WLED_SLEEP_FADE: u16 = 20;
 
+// the segments that mirror the meeting keys' leds (the firmware's meeting.c): the mic on the left of the bezel, the
+// camera on its right. wled-pipeline's presets leave their on, bri, col and fx alone (its MEETING_STATE_KEYS)
+const WLED_MEETING_MIC_SEGMENT: u8 = WLED_BEZEL_LEFT_SEGMENT;
+const WLED_MEETING_CAM_SEGMENT: u8 = WLED_BASE_SEGMENT;
+// the firmware's MEETING_OFF_COLOUR, MEETING_LIVE_COLOUR and MEETING_IDLE_COLOUR (keymap config.h), as rgb
+const WLED_MEETING_OFF_RGB: [u8; 3] = [255, 0, 0];
+const WLED_MEETING_LIVE_RGB: [u8; 3] = [0, 255, 0];
+const WLED_MEETING_IDLE_RGB: [u8; 3] = [255, 255, 255];
+// segment brightness, 0-255, on top of wled's master brightness. the idle white is a quarter of red and green's, as the
+// firmware's MEETING_IDLE_BRIGHTNESS is a quarter of MEETING_BRIGHTNESS
+const WLED_MEETING_BRI: u8 = 255;
+const WLED_MEETING_IDLE_BRI: u8 = WLED_MEETING_BRI / 4;
+// the twinkle on a meeting's start and end: wled's Solid Glitter, the segment's colour with sparkles of its third colour
+const WLED_FX_SOLID_GLITTER: u8 = 103;
+const WLED_MEETING_GLITTER_RGB: [u8; 3] = [255, 255, 255];
+// how many sparkles, 0-255
+const WLED_MEETING_GLITTER_DENSITY: u8 = 96;
+
+// how a meeting segment looks: solid, or twinkling as a meeting starts or ends (MEETING_* steps in providers/meeting.rs)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MeetingLook {
+    Solid,
+    Glitter,
+}
+
+// one meeting segment for a mic or camera state as on the wire: 1 muted / off red, 2 live / on green, else idle white
+fn meeting_segment(id: u8, state: u8, look: MeetingLook) -> serde_json::Value {
+    let (rgb, bri) = match state {
+        1 => (WLED_MEETING_OFF_RGB, WLED_MEETING_BRI),
+        2 => (WLED_MEETING_LIVE_RGB, WLED_MEETING_BRI),
+        _ => (WLED_MEETING_IDLE_RGB, WLED_MEETING_IDLE_BRI),
+    };
+    match look {
+        MeetingLook::Solid => json!({ "id": id, "on": true, "bri": bri, "fx": WLED_FX_SOLID, "col": [rgb] }),
+        MeetingLook::Glitter => json!({ "id": id, "on": true, "bri": bri, "fx": WLED_FX_SOLID_GLITTER,
+            "ix": WLED_MEETING_GLITTER_DENSITY, "col": [rgb, [0, 0, 0], WLED_MEETING_GLITTER_RGB] }),
+    }
+}
+
+// the meeting's [mic, cam] on their segments in a look, over tt (wled's 100 ms steps; 0 for a toggle). called by the
+// meeting provider's own wled thread (providers/meeting.rs), not this file's, so it doesn't queue behind layer and mouse
+// calls. returns false, having posted nothing, while wled is asleep: the sleep sparkle owns every segment, so the caller
+// posts again after the wake
+pub(crate) fn make_wled_meeting_call(wled: &Wled, client: &Client, state: [u8; 2], look: MeetingLook, tt: u16) -> bool {
+    let name = String::from("meeting");
+    if wled.asleep() {
+        tracing::debug!("{}: wled asleep, meeting state held until it wakes", name);
+        return false;
+    }
+    let segs = [meeting_segment(WLED_MEETING_MIC_SEGMENT, state[0], look), meeting_segment(WLED_MEETING_CAM_SEGMENT, state[1], look)];
+    post_wled_state_with(client, wled, &name, &json!({ "tt": tt, "seg": segs }));
+    true
+}
+
 // the keyboard's sleep (any: screen timeout, UI_SLEEP or KC_MACLOCK): data[3] 1 = asleep, data[4] 1 = its rainbow palette, data[5..14] its palette as three
 // rgb colours; 0 = awake. the keyboard resends its layer and mouse state after waking, since they're ignored meanwhile
 fn make_wled_sleep_call(wled: &Wled, name: &String, data: &[u8; 32]) {
@@ -423,10 +477,11 @@ fn start_screensaver(name: &String) {
 }
 
 fn post_wled_state(wled: &Wled, name: &String, payload: &serde_json::Value) {
-    // Create a blocking HTTP client
-    let client = Client::new();
+    post_wled_state_with(&Client::new(), wled, name, payload);
+}
 
-    // Make the API call
+// the same with a client the caller keeps, which skips building one per call (the meeting segments, where lag shows)
+fn post_wled_state_with(client: &Client, wled: &Wled, name: &String, payload: &serde_json::Value) {
     let api_endpoint = &wled.endpoint;
     match client.post(api_endpoint).timeout(Duration::from_secs(5)).json(payload).send() {
         Ok(response) => {
