@@ -415,8 +415,16 @@ var current = Meeting(app: .none, mic: .unknown, cam: .unknown)
 var firstSeen: [AppID: Date] = [:] // when each app's meeting was first found, so the newest wins
 var lastSeen: [AppID: Meeting] = [:] // each app's meeting at its last good read, and the polls it's been missing since
 var misses: [AppID: Int] = [:]
-// the state a toggle should lead to, shown on the key's led from the press until the app shows it too
-var predicted: (app: AppID, camera: Bool, level: Level, until: Date)?
+// the state a key's toggles should lead to, shown on its led from the press until the app shows it too; one per key
+// (keyed by camera), so pressing the other key doesn't drop this one's
+struct Hold {
+    let app: AppID
+    let level: Level
+    let until: Date
+    let presses: Int // presses since the hold began: with more than one in flight, the app's stale reading can equal the
+                     // latest prediction (two presses return to the start), so only `until` ends the hold
+}
+var predicted: [Bool: Hold] = [:]
 
 // on `work`: looks at every platform and reports the meeting the keys act on
 func poll() {
@@ -442,11 +450,11 @@ func poll() {
         ?? meetings.max { (firstSeen[$0.app] ?? .distantPast) < (firstSeen[$1.app] ?? .distantPast) }
         ?? Meeting(app: .none, mic: .unknown, cam: .unknown)
     var shown = chosen
-    if let p = predicted {
-        let read = p.camera ? chosen.cam : chosen.mic
-        if p.app != chosen.app || read == p.level || Date() >= p.until {
-            predicted = nil // the app caught up, or never did (the press didn't take): show what it says
-        } else if p.camera {
+    for (camera, p) in predicted {
+        let read = camera ? chosen.cam : chosen.mic
+        if p.app != chosen.app || (read == p.level && p.presses == 1) || Date() >= p.until {
+            predicted[camera] = nil // the app caught up, or never did (the press didn't take): show what it says
+        } else if camera {
             shown.cam = p.level
         } else {
             shown.mic = p.level
@@ -482,13 +490,15 @@ Thread {
             let level = camera ? before.cam : before.mic
             if level != .unknown {
                 let next: Level = level == .live ? .off : .live
-                predicted = (before.app, camera, next, Date() + holdPredicted)
+                let held = predicted[camera].map { $0.app == before.app && Date() < $0.until } ?? false
+                let presses = held ? predicted[camera]!.presses + 1 : 1
+                predicted[camera] = Hold(app: before.app, level: next, until: Date() + holdPredicted, presses: presses)
                 var expected = before
                 if camera { expected.cam = next } else { expected.mic = next }
                 show(expected)
             }
             if !platform.toggle(camera: camera) {
-                predicted = nil
+                predicted[camera] = nil
                 show(before)
             }
             work.asyncAfter(deadline: .now() + afterToggle) { poll() }
