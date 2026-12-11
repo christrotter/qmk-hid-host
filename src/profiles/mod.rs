@@ -163,48 +163,43 @@ fn colour(spec: &ColourSpec) -> Result<(u8, u8), String> {
     }
 }
 
-const MOD_WRAPPERS: &[(&str, u16)] = &[
-    ("LCTL", 0x0100),
-    ("C", 0x0100),
-    ("LSFT", 0x0200),
-    ("S", 0x0200),
-    ("LALT", 0x0400),
-    ("A", 0x0400),
-    ("LOPT", 0x0400),
-    ("LGUI", 0x0800),
-    ("G", 0x0800),
-    ("LCMD", 0x0800),
-    ("RCTL", 0x1100),
-    ("RSFT", 0x1200),
-    ("RALT", 0x1400),
-    ("ROPT", 0x1400),
-    ("RGUI", 0x1800),
-    ("RCMD", 0x1800),
-    ("MEH", 0x0700),
-    ("HYPR", 0x0F00),
-];
-
 // the keymap's own keycodes (ALT_TAB, KC_FINDER, ...) by name, as the keyboard reported them; their numbers move
 // whenever the keymap's enum changes, so they're asked for on every connect
 pub type CustomKeycodes = HashMap<String, u16>;
 
-// a QMK keycode name with modifier wrappers (LGUI(LSFT(KC_P))), one of the keyboard's custom keycodes, or a number
+// a QMK keycode name (KC_A, QK_BOOT, OS_LCTL, ...), one of QMK's keycode functions (LGUI(LSFT(KC_P)), MO(3),
+// LT(2, KC_SPC), MT(MOD_LCTL | MOD_LSFT, KC_A), OSM(MOD_LGUI), ...), one of the keyboard's custom keycodes, or a number
 pub fn keycode(text: &str, custom: &CustomKeycodes) -> Result<u16, String> {
     let s = text.trim();
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return u16::from_str_radix(hex, 16).map_err(|_| format!("bad number {s}"));
-    }
-    if let Ok(n) = s.parse::<u16>() {
+    if let Ok(n) = number(s) {
         return Ok(n);
     }
     if let (Some(open), true) = (s.find('('), s.ends_with(')')) {
-        let wrapper = &s[..open];
-        let mods = MOD_WRAPPERS
+        let name = s[..open].trim();
+        let f = keycodes::FUNCTIONS
             .iter()
-            .find(|(n, _)| *n == wrapper)
-            .map(|(_, m)| *m)
-            .ok_or_else(|| format!("unknown modifier {wrapper} in {s}"))?;
-        return Ok(mods | keycode(&s[open + 1..s.len() - 1], custom)?);
+            .find(|f| f.name == name)
+            .ok_or_else(|| format!("unknown keycode function {name} in {s}"))?;
+        let args = split_args(&s[open + 1..s.len() - 1]);
+        if args.len() != f.args.len() {
+            return Err(format!("{name}() takes {} argument(s), not {} in {s}", f.args.len(), args.len()));
+        }
+        let mut value = f.base;
+        for (arg, (kind, mask, shift)) in args.iter().zip(f.args) {
+            let v = match kind {
+                keycodes::Arg::Keycode => keycode(arg, custom)?,
+                keycodes::Arg::Mods => mods(arg)?,
+                keycodes::Arg::Layer | keycodes::Arg::Number => number(arg)?,
+            };
+            // bits the function drops are a mistake (LT(1, KC_TILD) can't shift), unless they're its own already
+            // (LSFT(KC_TILD) is shifted anyway)
+            let dropped = v & !mask & if *shift == 0 { !f.base } else { 0xFFFF };
+            if dropped != 0 {
+                return Err(format!("{arg} doesn't fit in {name}() in {s}"));
+            }
+            value |= (v & mask) << shift;
+        }
+        return Ok(value);
     }
     keycodes::KEYCODES
         .iter()
@@ -212,6 +207,41 @@ pub fn keycode(text: &str, custom: &CustomKeycodes) -> Result<u16, String> {
         .map(|(_, v)| *v)
         .or_else(|| custom.get(s).copied())
         .ok_or_else(|| format!("unknown keycode {s} (not a QMK keycode, and the keyboard didn't list it as one of its own)"))
+}
+
+fn number(text: &str) -> Result<u16, String> {
+    let s = text.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u16::from_str_radix(hex, 16).map_err(|_| format!("bad number {s}"));
+    }
+    s.parse::<u16>().map_err(|_| format!("{s} isn't a number"))
+}
+
+// OSM(), MT() and LM()'s mods: MOD_* names or numbers, joined with |
+fn mods(text: &str) -> Result<u16, String> {
+    text.split('|').try_fold(0, |acc, part| {
+        let part = part.trim();
+        let m = keycodes::MODS.iter().find(|(n, _)| *n == part).map(|(_, m)| *m as u16);
+        Ok(acc | m.map_or_else(|| number(part).map_err(|_| format!("unknown mod {part}")), Ok)?)
+    })
+}
+
+// a function's arguments, split at the commas that aren't inside another call
+fn split_args(text: &str) -> Vec<&str> {
+    let (mut args, mut depth, mut start) = (vec![], 0, 0);
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(text[start..].trim());
+    args
 }
 
 fn entry(slot: u8, keycode: u16, led: (u8, u8)) -> [u8; 8] {
@@ -392,6 +422,27 @@ mod tests {
         let custom = CustomKeycodes::from([("ALT_TAB".to_string(), 0x7E42)]);
         assert_eq!(keycode("ALT_TAB", &custom), Ok(0x7E42));
         assert_eq!(keycode("LSFT(ALT_TAB)", &custom), Ok(0x7E42 | 0x0200));
+    }
+
+    // values from quantum/keycodes.h and quantum_keycodes.h
+    #[test]
+    fn all_qmk_keycodes() {
+        let none = CustomKeycodes::new();
+        assert_eq!(keycode("QK_BOOT", &none), Ok(0x7C00));
+        assert_eq!(keycode("RM_TOGG", &none), Ok(0x7842));
+        assert_eq!(keycode("OS_LCTL", &none), Ok(0x52A1));
+        assert_eq!(keycode("MO(3)", &none), Ok(0x5223));
+        assert_eq!(keycode("TG(0x1F)", &none), Ok(0x527F));
+        assert_eq!(keycode("LT(2, KC_SPC)", &none), Ok(0x422C));
+        assert_eq!(keycode("MT(MOD_LCTL | MOD_LSFT, KC_A)", &none), Ok(0x2304));
+        assert_eq!(keycode("LCTL_T(KC_ESC)", &none), Ok(0x2129));
+        assert_eq!(keycode("OSM(MOD_RGUI)", &none), Ok(0x52B8));
+        assert_eq!(keycode("LM(1, MOD_LALT)", &none), Ok(0x5024));
+        assert_eq!(keycode("LCS_T(KC_A)", &none), keycode("MT(MOD_LCTL | MOD_LSFT, KC_A)", &none));
+        assert!(keycode("LT(1, KC_TILD)", &none).is_err());
+        assert!(keycode("LT(16, KC_A)", &none).is_err());
+        assert!(keycode("MO(1, 2)", &none).is_err());
+        assert!(keycode("OSM(MOD_XYZ)", &none).is_err());
     }
 
     // the same bytes as claude-tools/app-profile-push.swift --dry-run in the firmware, which the keyboard accepted

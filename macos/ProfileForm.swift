@@ -2,7 +2,8 @@ import AppKit
 
 // The editor pane of the App Profiles window: one profile's name, label, colour, shortcuts page and slots. Each slot's
 // menu offers the app's own menu-bar shortcuts (looked up live through Accessibility, or from the cache when the app
-// isn't running), the keyboard's custom keycodes, or a shortcut recorded from the keyboard.
+// isn't running), the keyboard's custom keycodes, any QMK keycode (docs.qmk.fm/keycodes' list, or typed), or a key
+// recorded from any keyboard.
 
 private struct Row {
     let slot: Slot
@@ -11,7 +12,95 @@ private struct Row {
     let led = NSPopUpButton(frame: .zero, pullsDown: false)
     let record = NSButton(title: "Record", target: nil, action: nil)
     var recorded: Keystroke?
-    var current: String? // the keycode the profile had, if it's not one of the menu's
+    var current: String? // a keycode that isn't one of the menu's own: the profile's, or a QMK one picked or typed
+    var selection: String? // the keycode chosen, nil to keep the base function
+}
+
+/// A QMK keycode picked from a row's submenu; a function (MO(layer)) opens the typing field to fill in its arguments.
+private final class QMKPick: NSObject {
+    let row: Int
+    let keycode: String
+    init(row: Int, keycode: String) { self.row = row; self.keycode = keycode }
+}
+
+/// One docs section's submenu, filled when it first opens, so rebuilding every row's menu stays quick.
+private final class QMKSectionMenu: NSObject, NSMenuDelegate {
+    let row: Int
+    let entries: [(keycode: String, description: String)]
+    weak var target: AnyObject?
+    let action: Selector
+    init(row: Int, entries: [(keycode: String, description: String)], target: AnyObject, action: Selector) {
+        self.row = row
+        self.entries = entries
+        self.target = target
+        self.action = action
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu.items.isEmpty else { return }
+        for e in entries {
+            let function = e.keycode.contains("(")
+            let it = NSMenuItem(title: "\(e.keycode)\(function ? "…" : "")    \(shortened(e.description))", action: action, keyEquivalent: "")
+            it.target = target
+            it.representedObject = QMKPick(row: row, keycode: e.keycode)
+            it.toolTip = e.description
+            menu.addItem(it)
+        }
+    }
+}
+
+private func shortened(_ text: String) -> String { text.count > 70 ? text.prefix(69) + "…" : text }
+
+/// docs.qmk.fm/keycodes' descriptions by keycode, for the label of a keycode that came from the list or was typed.
+private let qmkDescriptions: [String: String] = Dictionary(
+    qmkKeycodeSections.flatMap { $0.entries.map { ($0.keycode, $0.description) } }, uniquingKeysWith: { a, _ in a })
+
+/// The small field a QMK keycode is typed in, under a row's menu, checked as the host would read it.
+private final class KeycodeEntry: NSViewController, NSTextFieldDelegate {
+    let field = NSTextField()
+    let message = NSTextField(wrappingLabelWithString: "")
+    var check: ((String) -> String?)? // a problem with the text, or nil
+    var done: ((String) -> Void)?
+    weak var popover: NSPopover?
+
+    override func loadView() {
+        let hint = NSTextField(wrappingLabelWithString: "Any QMK keycode, e.g. KC_F13, MO(3), LT(2, KC_SPC), MT(MOD_LCTL, KC_ESC), OSM(MOD_LSFT).")
+        hint.textColor = .secondaryLabelColor
+        message.textColor = .systemRed
+        field.delegate = self
+        field.target = self
+        field.action = #selector(ok)
+        field.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        let link = NSButton(title: "QMK's keycode list", target: self, action: #selector(openDocs))
+        link.bezelStyle = .inline
+        let okButton = NSButton(title: "OK", target: self, action: #selector(ok))
+        okButton.keyEquivalent = "\r"
+        let buttons = NSStackView(views: [link, NSView(), NSButton(title: "Cancel", target: self, action: #selector(cancel)), okButton])
+        let stack = NSStackView(views: [hint, field, message, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        for v in [hint, message, buttons] { v.widthAnchor.constraint(equalTo: field.widthAnchor).isActive = true }
+        view = stack
+    }
+
+    func controlTextDidChange(_ obj: Notification) { message.stringValue = "" }
+
+    @objc private func ok() {
+        let text = field.stringValue.trimmingCharacters(in: .whitespaces)
+        if let problem = check?(text) {
+            message.stringValue = problem
+            return
+        }
+        done?(text)
+        popover?.close()
+    }
+
+    @objc private func cancel() { popover?.close() }
+
+    @objc private func openDocs() {
+        if let url = URL(string: "https://docs.qmk.fm/keycodes") { NSWorkspace.shared.open(url) }
+    }
 }
 
 /// Whether a profile's matches name an app (bundle id or name); a profile with only domains is a site.
@@ -53,9 +142,12 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
     private var baseline: (String, NSDictionary) = ("", [:])
     private var rows: [Row] = []
     private var shortcuts: [MenuShortcut] = []
-    private let custom: [String]
+    private let custom: [String: Int]
     private var recordingRow: Int?
     private var keyMonitor: Any?
+    private var heldModifier: Int? // a modifier pressed while recording, recorded on its own if it's let go first
+    private var sectionMenus: [QMKSectionMenu] = [] // the submenus' delegates, which NSMenu doesn't keep
+    private var entryPopover: NSPopover?
 
     var onChange: (() -> Void)?
     var onChangeMatch: (() -> Void)?
@@ -148,7 +240,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
                 row.record.action = #selector(recordPressed(_:))
                 row.record.tag = rows.count
                 row.action.target = self
-                row.action.action = #selector(changed)
+                row.action.action = #selector(actionChanged(_:))
+                row.action.tag = rows.count
                 row.led.target = self
                 row.led.action = #selector(changed)
                 row.led.addItem(withTitle: "No change")
@@ -191,9 +284,9 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
 
     /// Fills each row's menu, keeping its selection.
     private func rebuildActionMenus() {
+        sectionMenus = []
         for i in rows.indices {
             let row = rows[i]
-            let selected = row.action.selectedItem?.representedObject as? String ?? row.current
             let menu = NSMenu()
             menu.autoenablesItems = false
             func item(_ title: String, _ keycode: String?, indent: Bool = false) {
@@ -212,8 +305,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
             if let recorded = row.recorded { item("Recorded: \(recorded.display)", recorded.keycode) }
             if let current = row.current, row.recorded?.keycode != current,
                !shortcuts.contains(where: { $0.keystroke.keycode == current }),
-               !(row.slot.pedal ? pedalKeycodes.contains(where: { $0.1 == current }) : custom.contains(current)) {
-                item("Current: \(current)", current)
+               !(row.slot.pedal ? pedalKeycodes.contains(where: { $0.1 == current }) : custom[current] != nil) {
+                item("Keycode: \(current)" + (qmkDescriptions[current].map { "    \(shortened($0))" } ?? ""), current)
             }
             var lastMenu = ""
             for s in shortcuts {
@@ -228,11 +321,35 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
                 pedalKeycodes.forEach { item("\($0.0)    \($0.1)", $0.1, indent: true) }
             } else if !custom.isEmpty {
                 header("Keyboard")
-                custom.forEach { item($0, $0, indent: true) }
+                custom.keys.sorted().forEach { item($0, $0, indent: true) }
             }
+            menu.addItem(.separator())
+            let qmk = NSMenuItem(title: "QMK keycodes", action: nil, keyEquivalent: "")
+            qmk.submenu = NSMenu()
+            for section in qmkKeycodeSections {
+                let sub = NSMenuItem(title: section.title, action: nil, keyEquivalent: "")
+                let delegate = QMKSectionMenu(row: i, entries: section.entries, target: self, action: #selector(pickQMK(_:)))
+                sectionMenus.append(delegate)
+                sub.submenu = NSMenu()
+                sub.submenu?.delegate = delegate
+                qmk.submenu?.addItem(sub)
+            }
+            menu.addItem(qmk)
+            let type = NSMenuItem(title: "Type a keycode…", action: #selector(typeKeycode(_:)), keyEquivalent: "")
+            type.target = self
+            type.tag = i
+            menu.addItem(type)
             row.action.menu = menu
-            select(row.action, selected)
+            select(row.action, row.selection)
         }
+    }
+
+    /// Makes a keycode the row's choice, adding it to the menu if it isn't one of the menu's own.
+    private func choose(_ keycode: String, row index: Int) {
+        rows[index].current = keycode
+        rows[index].selection = keycode
+        rebuildActionMenus()
+        onChange?()
     }
 
     private func select(_ popup: NSPopUpButton, _ keycode: String?) {
@@ -252,6 +369,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
         for i in rows.indices {
             let spec = slots[rows[i].slot.name] ?? [:]
             rows[i].current = spec[rows[i].direction ?? "keycode"] as? String
+            rows[i].selection = rows[i].current
             if let led = spec["led"] as? String, colourNames.contains(led.uppercased()) {
                 rows[i].led.selectItem(withTitle: led.uppercased())
             }
@@ -272,7 +390,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
         for slot in editorSlots { slots.removeValue(forKey: slot.name) } // slots the editor doesn't show are kept
         for row in rows {
             var spec = slots[row.slot.name] ?? [:]
-            spec[row.direction ?? "keycode"] = row.action.selectedItem?.representedObject as? String
+            spec[row.direction ?? "keycode"] = row.selection
             if !row.slot.encoder, row.led.indexOfSelectedItem > 0 { spec["led"] = row.led.titleOfSelectedItem }
             if !spec.isEmpty { slots[row.slot.name] = spec }
         }
@@ -354,6 +472,56 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
     // MARK: actions
 
     @objc private func changed() { onChange?() }
+
+    @objc private func actionChanged(_ sender: NSPopUpButton) {
+        rows[sender.tag].selection = sender.selectedItem?.representedObject as? String
+        onChange?()
+    }
+
+    @objc private func pickQMK(_ sender: NSMenuItem) {
+        guard let pick = sender.representedObject as? QMKPick else { return }
+        if pick.keycode.contains("(") {
+            showKeycodeEntry(row: pick.row, text: pick.keycode)
+        } else {
+            choose(pick.keycode, row: pick.row)
+            status.stringValue = ""
+        }
+    }
+
+    @objc private func typeKeycode(_ sender: NSMenuItem) {
+        let index = sender.tag
+        select(rows[index].action, rows[index].selection) // the menu shows this item until something's chosen
+        showKeycodeEntry(row: index, text: rows[index].selection ?? "")
+    }
+
+    private func showKeycodeEntry(row index: Int, text: String) {
+        entryPopover?.close()
+        let entry = KeycodeEntry()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = entry
+        entry.popover = popover
+        _ = entry.view
+        entry.field.stringValue = text
+        let custom = rows[index].slot.pedal ? [:] : self.custom
+        entry.check = { text in
+            if text.isEmpty { return "Type a keycode." }
+            do { _ = try keycodeValue(text, custom: custom) } catch let e as KeycodeError { return e.message } catch { return "\(error)" }
+            return nil
+        }
+        entry.done = { [weak self] text in
+            self?.choose(text, row: index)
+            self?.status.stringValue = ""
+        }
+        entryPopover = popover
+        popover.show(relativeTo: rows[index].action.bounds, of: rows[index].action, preferredEdge: .maxY)
+        popover.contentViewController?.view.window?.makeFirstResponder(entry.field)
+        // a function's placeholder arguments (MO(layer)) are selected, ready to type over
+        if let open = text.firstIndex(of: "("), text.hasSuffix(")") {
+            let start = text.distance(from: text.startIndex, to: open) + 1
+            entry.field.currentEditor()?.selectedRange = NSRange(location: start, length: text.count - start - 1)
+        }
+    }
     func controlTextDidChange(_ obj: Notification) { onChange?() }
 
     @objc private func changeMatch() { onChangeMatch?() }
@@ -378,9 +546,20 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
         stopRecording()
         recordingRow = sender.tag
         sender.title = "Press keys…"
-        status.stringValue = "Press the shortcut on the keyboard; Esc cancels."
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+        status.stringValue = "Press the shortcut on any keyboard, or a modifier on its own to hold it; Esc cancels."
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self, let index = self.recordingRow else { return event }
+            if event.type == .flagsChanged {
+                // a modifier let go with nothing pressed while it was down is recorded on its own (Hold ⌘)
+                let code = Int(event.keyCode)
+                if modifierIsDown(virtualKey: code, flags: event.modifierFlags) {
+                    self.heldModifier = code
+                } else if self.heldModifier == code, let k = modifierKeystroke(virtualKey: code) {
+                    self.finishRecording(k, row: index)
+                }
+                return nil
+            }
+            self.heldModifier = nil
             let mods = Modifiers(event.modifierFlags)
             if event.keyCode == 53 && mods.isEmpty { // Esc
                 self.stopRecording()
@@ -391,19 +570,24 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
                 self.status.stringValue = "That key can't be used here; try another."
                 return nil
             }
-            self.rows[index].recorded = k
-            self.stopRecording()
-            self.rebuildActionMenus()
-            self.select(self.rows[index].action, k.keycode)
-            self.status.stringValue = "Recorded \(k.display) as \(k.keycode)."
-            self.onChange?()
+            self.finishRecording(k, row: index)
             return nil
         }
+    }
+
+    private func finishRecording(_ k: Keystroke, row index: Int) {
+        rows[index].recorded = k
+        rows[index].selection = k.keycode
+        stopRecording()
+        rebuildActionMenus()
+        status.stringValue = "Recorded \(k.display) as \(k.keycode)."
+        onChange?()
     }
 
     func stopRecording() {
         if let monitor = keyMonitor { NSEvent.removeMonitor(monitor) }
         keyMonitor = nil
+        heldModifier = nil
         if let index = recordingRow { rows[index].record.title = "Record" }
         recordingRow = nil
     }

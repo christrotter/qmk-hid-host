@@ -127,7 +127,31 @@ private let virtualKeys: [Int: (String, String)] = [
     0x7A: ("KC_F1", "F1"), 0x78: ("KC_F2", "F2"), 0x63: ("KC_F3", "F3"), 0x76: ("KC_F4", "F4"), 0x60: ("KC_F5", "F5"),
     0x61: ("KC_F6", "F6"), 0x62: ("KC_F7", "F7"), 0x64: ("KC_F8", "F8"), 0x65: ("KC_F9", "F9"), 0x6D: ("KC_F10", "F10"),
     0x67: ("KC_F11", "F11"), 0x6F: ("KC_F12", "F12"),
+    0x69: ("KC_F13", "F13"), 0x6B: ("KC_F14", "F14"), 0x71: ("KC_F15", "F15"), 0x6A: ("KC_F16", "F16"),
+    0x40: ("KC_F17", "F17"), 0x4F: ("KC_F18", "F18"), 0x50: ("KC_F19", "F19"), 0x5A: ("KC_F20", "F20"),
+    // the keypad, as a full-size keyboard's (recording from another keyboard)
+    0x52: ("KC_P0", "keypad 0"), 0x53: ("KC_P1", "keypad 1"), 0x54: ("KC_P2", "keypad 2"), 0x55: ("KC_P3", "keypad 3"),
+    0x56: ("KC_P4", "keypad 4"), 0x57: ("KC_P5", "keypad 5"), 0x58: ("KC_P6", "keypad 6"), 0x59: ("KC_P7", "keypad 7"),
+    0x5B: ("KC_P8", "keypad 8"), 0x5C: ("KC_P9", "keypad 9"), 0x41: ("KC_PDOT", "keypad ."), 0x43: ("KC_PAST", "keypad *"),
+    0x45: ("KC_PPLS", "keypad +"), 0x4B: ("KC_PSLS", "keypad /"), 0x4E: ("KC_PMNS", "keypad −"),
+    0x4C: ("KC_PENT", "keypad ↩"), 0x51: ("KC_PEQL", "keypad ="), 0x47: ("KC_NUM", "keypad clear"),
 ]
+
+/// macOS virtual key codes for the modifier keys, recorded on their own as the modifier held (a pedal's Hold ⌘).
+private let modifierVirtualKeys: [Int: (keycode: String, display: String, flag: NSEvent.ModifierFlags)] = [
+    0x3B: ("KC_LCTL", "left ⌃", .control), 0x3E: ("KC_RCTL", "right ⌃", .control),
+    0x38: ("KC_LSFT", "left ⇧", .shift), 0x3C: ("KC_RSFT", "right ⇧", .shift),
+    0x3A: ("KC_LALT", "left ⌥", .option), 0x3D: ("KC_RALT", "right ⌥", .option),
+    0x37: ("KC_LGUI", "left ⌘", .command), 0x36: ("KC_RGUI", "right ⌘", .command),
+]
+
+func modifierIsDown(virtualKey: Int, flags: NSEvent.ModifierFlags) -> Bool {
+    modifierVirtualKeys[virtualKey].map { flags.contains($0.flag) } ?? false
+}
+
+func modifierKeystroke(virtualKey: Int) -> Keystroke? {
+    modifierVirtualKeys[virtualKey].map { Keystroke(keycode: $0.keycode, display: "hold \($0.display)") }
+}
 
 /// US ANSI virtual key codes for the character keys, for recording a shortcut from the keyboard.
 private let characterVirtualKeys: [Int: Character] = [
@@ -161,6 +185,72 @@ func keystroke(virtualKey: Int, modifiers: Modifiers) -> Keystroke? {
 
 func keystroke(menuGlyph: Int, modifiers: Modifiers) -> Keystroke? {
     menuGlyphs[menuGlyph].flatMap { keystroke(virtualKey: $0, modifiers: modifiers) }
+}
+
+/// A keycode as profiles.json holds it, worked out as the host does (keycode() in src/profiles/mod.rs; keep them in
+/// step): a QMK keycode name, one of QMK's keycode functions (MO(3), LT(2, KC_SPC), MT(MOD_LCTL, KC_A), ...), one of
+/// `custom` (the keyboard's own, none for a pedal), or a number. Throws a message saying what's wrong.
+struct KeycodeError: Error { let message: String }
+
+func keycodeValue(_ text: String, custom: [String: Int]) throws -> Int {
+    let s = text.trimmingCharacters(in: .whitespaces)
+    if let n = keycodeNumber(s) { return n }
+    if s.hasSuffix(")"), let open = s.firstIndex(of: "(") {
+        let name = s[..<open].trimmingCharacters(in: .whitespaces)
+        guard let f = qmkFunctions[name] else { throw KeycodeError(message: "\(name)() isn't a QMK keycode function.") }
+        let args = splitKeycodeArgs(String(s[s.index(after: open)..<s.index(before: s.endIndex)]))
+        guard args.count == f.args.count else {
+            throw KeycodeError(message: "\(name)() takes \(f.args.count) argument\(f.args.count == 1 ? "" : "s").")
+        }
+        var value = f.base
+        for (arg, spec) in zip(args, f.args) {
+            let v: Int
+            switch spec.kind {
+            case "keycode": v = try keycodeValue(arg, custom: custom)
+            case "mods": v = try modsValue(arg)
+            default:
+                guard let n = keycodeNumber(arg) else { throw KeycodeError(message: "\(arg) in \(name)() should be a number.") }
+                v = n
+            }
+            // bits the function drops are a mistake (LT(1, KC_TILD) can't shift), unless they're its own already
+            if v & ~spec.mask & (spec.shift == 0 ? ~f.base : 0xFFFF) != 0 {
+                throw KeycodeError(message: "\(arg) doesn't fit in \(name)().")
+            }
+            value |= (v & spec.mask) << spec.shift
+        }
+        return value
+    }
+    if let v = qmkKeycodes[s] ?? custom[s] { return v }
+    throw KeycodeError(message: "\(s) isn't a QMK keycode" + (custom.isEmpty ? "." : " or one of the keyboard's own."))
+}
+
+private func keycodeNumber(_ s: String) -> Int? {
+    let t = s.trimmingCharacters(in: .whitespaces)
+    let n = t.lowercased().hasPrefix("0x") ? Int(t.dropFirst(2), radix: 16) : Int(t)
+    return n.flatMap { (0...0xFFFF).contains($0) ? $0 : nil }
+}
+
+private func modsValue(_ s: String) throws -> Int {
+    try s.split(separator: "|").reduce(0) { acc, part in
+        let p = part.trimmingCharacters(in: .whitespaces)
+        guard let m = qmkMods[p] ?? keycodeNumber(p) else { throw KeycodeError(message: "\(p) isn't a mod (MOD_LCTL, ...).") }
+        return acc | m
+    }
+}
+
+private func splitKeycodeArgs(_ s: String) -> [String] {
+    var args: [String] = [], depth = 0, current = ""
+    for c in s {
+        if c == "(" { depth += 1 } else if c == ")" { depth -= 1 }
+        if c == ",", depth == 0 {
+            args.append(current.trimmingCharacters(in: .whitespaces))
+            current = ""
+        } else {
+            current.append(c)
+        }
+    }
+    args.append(current.trimmingCharacters(in: .whitespaces))
+    return args
 }
 
 // MARK: - The file
@@ -255,11 +345,11 @@ final class ProfilesFile {
     lazy var shortcutCache = ShortcutCache(url: url.deletingLastPathComponent().appendingPathComponent("shortcuts-cache.json"))
 
     /// The keyboard's own keycodes (ALT_TAB, ...), which the host writes next to the profiles when a keyboard connects.
-    func customKeycodes() -> [String] {
+    func customKeycodes() -> [String: Int] {
         let file = url.deletingLastPathComponent().appendingPathComponent("keyboard-keycodes.json")
         guard let data = try? Data(contentsOf: file),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        return object.keys.sorted()
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Int] else { return [:] }
+        return object
     }
 }
 
