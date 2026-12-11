@@ -139,6 +139,9 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
         let grid = NSGridView(views: [])
         grid.addRow(with: [bold("Control"), bold("Does"), bold("LED"), NSView()])
         for slot in editorSlots {
+            if slot.pedal, !(rows.last?.slot.pedal ?? false) {
+                grid.addRow(with: [bold("Foot pedals"), NSView(), NSView(), NSView()])
+            }
             for direction in slot.encoder ? ["ccw", "cw"] : [nil] as [String?] {
                 let row = Row(slot: slot, direction: direction)
                 row.record.target = self
@@ -208,7 +211,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
             item("Keep: \(row.slot.base)", nil)
             if let recorded = row.recorded { item("Recorded: \(recorded.display)", recorded.keycode) }
             if let current = row.current, row.recorded?.keycode != current,
-               !shortcuts.contains(where: { $0.keystroke.keycode == current }), !custom.contains(current) {
+               !shortcuts.contains(where: { $0.keystroke.keycode == current }),
+               !(row.slot.pedal ? pedalKeycodes.contains(where: { $0.1 == current }) : custom.contains(current)) {
                 item("Current: \(current)", current)
             }
             var lastMenu = ""
@@ -219,7 +223,10 @@ final class ProfileForm: NSObject, NSTextFieldDelegate {
                 }
                 item("\(s.title)    \(s.keystroke.display)", s.keystroke.keycode, indent: true)
             }
-            if !custom.isEmpty {
+            if row.slot.pedal {
+                header("Mouse and modifiers")
+                pedalKeycodes.forEach { item("\($0.0)    \($0.1)", $0.1, indent: true) }
+            } else if !custom.isEmpty {
                 header("Keyboard")
                 custom.forEach { item($0, $0, indent: true) }
             }

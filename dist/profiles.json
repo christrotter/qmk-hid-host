@@ -14,7 +14,15 @@
       "label": "FUSION",
       "colour": "ORANGE",
       "slots": {
-        "L_DPAD_LEFT": { "led": "ORANGE" }
+        "L_DPAD_LEFT": { "led": "ORANGE" },
+        "PEDAL_L_LEFT": { "keycode": "KC_NO", "led": "RED" },
+        "PEDAL_L_TOE": { "keycode": "KC_LGUI", "led": "PURPLE" },
+        "PEDAL_L_BALL": { "led": "WHITE" },
+        "PEDAL_L_RIGHT": { "keycode": "MS_WHLD", "led": "WHITE" },
+        "PEDAL_R_LEFT": { "keycode": "MS_WHLU", "led": "PINK" },
+        "PEDAL_R_TOE": { "keycode": "MS_BTN3", "led": "PINK" },
+        "PEDAL_R_BALL": { "led": "WHITE" },
+        "PEDAL_R_RIGHT": { "keycode": "KC_NO", "led": "PURPLE" }
       }
     },
     "Chrome": {

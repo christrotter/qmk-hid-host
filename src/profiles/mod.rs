@@ -37,6 +37,19 @@ const KEY_SLOTS: &[(&str, u8)] = &[
     ("R_DPAD_PRESS", 130),
 ];
 const ENCODERS: &[&str] = &["L_TOP_LOWER", "L_TOP_UPPER", "L_RING", "R_TOP_LOWER", "R_TOP_UPPER", "R_RING"];
+// the foot pedals' (arcpedals_mk2) slots, 0xE0 + row * 4 + column: row 0 the left foot, 1 the right; columns left,
+// toe, ball, right. They ride in the same push as the keyboard's, which ignores them. Their keycodes are plain QMK ones:
+// the custom keycodes the keyboard lists are its own, with numbers that mean something else on the pedals
+const PEDAL_SLOTS: &[(&str, u8)] = &[
+    ("PEDAL_L_LEFT", 0xE0),
+    ("PEDAL_L_TOE", 0xE1),
+    ("PEDAL_L_BALL", 0xE2),
+    ("PEDAL_L_RIGHT", 0xE3),
+    ("PEDAL_R_LEFT", 0xE4),
+    ("PEDAL_R_TOE", 0xE5),
+    ("PEDAL_R_BALL", 0xE6),
+    ("PEDAL_R_RIGHT", 0xE7),
+];
 
 // QMK's colour names (quantum/color.h), as hue and saturation
 const COLOURS: &[(&str, (u8, u8))] = &[
@@ -208,7 +221,10 @@ fn entry(slot: u8, keycode: u16, led: (u8, u8)) -> [u8; 8] {
 // one slot's entries: a key gives one, an encoder one per direction it sets
 fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<Vec<[u8; 8]>, String> {
     let led = spec.led.as_ref().map(colour).transpose()?.unwrap_or(NO_COLOUR);
-    if let Some((_, slot)) = KEY_SLOTS.iter().find(|(n, _)| *n == name) {
+    let key = KEY_SLOTS.iter().find(|(n, _)| *n == name).map(|(_, s)| (*s, custom));
+    let no_custom = CustomKeycodes::new();
+    let pedal = PEDAL_SLOTS.iter().find(|(n, _)| *n == name).map(|(_, s)| (*s, &no_custom));
+    if let Some((slot, custom)) = key.or(pedal) {
         if spec.ccw.is_some() || spec.cw.is_some() {
             return Err("a key takes keycode, not ccw/cw".into());
         }
@@ -216,7 +232,7 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
             return Err("needs a keycode or a led".into());
         }
         let kc = spec.keycode.as_deref().map(|k| keycode(k, custom)).transpose()?.unwrap_or(KC_TRNS);
-        return Ok(vec![entry(*slot, kc, led)]);
+        return Ok(vec![entry(slot, kc, led)]);
     }
     if let Some(index) = ENCODERS.iter().position(|n| *n == name) {
         if spec.keycode.is_some() {
@@ -397,6 +413,18 @@ mod tests {
         assert_eq!(hex[3], "ba ce 0a 03 c6 6a 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00");
     }
 
+    // the pedals' firmware (arcpedals_mk2 app_profile.c) reads slots 0xE0-0xE7; their keycodes never come from the
+    // keyboard's custom list, whose numbers mean something else on the pedals
+    #[test]
+    fn pedal_slots() {
+        let custom = CustomKeycodes::from([("ALT_TAB".to_string(), 0x7E42)]);
+        let spec = |kc: &str| SlotSpec { keycode: Some(kc.into()), ccw: None, cw: None, led: Some(ColourSpec::Name("WHITE".into())) };
+        assert_eq!(slot_entries("PEDAL_L_TOE", &spec("KC_LGUI"), &custom), Ok(vec![[0xE1, 1, 0x00, 0xE3, 0, 0, 0, 0]]));
+        assert_eq!(slot_entries("PEDAL_R_RIGHT", &spec("MS_BTN3"), &custom), Ok(vec![[0xE7, 1, 0x00, 0xD3, 0, 0, 0, 0]]));
+        assert!(slot_entries("PEDAL_L_LEFT", &spec("ALT_TAB"), &custom).is_err());
+        assert_eq!(slot_entries("L_DPAD_LEFT", &spec("ALT_TAB"), &custom).map(|e| e[0][2..4].to_vec()), Ok(vec![0x7E, 0x42]));
+    }
+
     #[test]
     fn domain_beats_app_and_no_match_is_empty() {
         let profiles = load(
@@ -426,6 +454,7 @@ mod dist_tests {
     fn dist_profiles_load() {
         let p = Profiles::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/profiles.json")), &CustomKeycodes::new()).unwrap();
         assert_eq!(p.profiles.len(), 4);
-        assert!(p.profiles.iter().all(|p| p.entries.len() == 1));
+        // every slot loaded, none skipped: one each, and Fusion's dpad plus the foot pedals' 8
+        assert!(p.profiles.iter().all(|p| p.entries.len() == if p.name == "Fusion" { 9 } else { 1 }));
     }
 }

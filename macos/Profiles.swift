@@ -9,6 +9,7 @@ struct Slot {
     let title: String     // shown in the editor
     let base: String      // what the control does without a profile
     let encoder: Bool     // encoders take ccw and cw; keys take keycode and led
+    var pedal = false     // a foot pedal (arcpedals_mk2): plain QMK keycodes only, since the keyboard's own are its own
 }
 
 /// The controls the first iteration's editor offers (app-profiles.md, "First iteration").
@@ -24,6 +25,23 @@ let editorSlots: [Slot] = [
     Slot(name: "R_TOP_LOWER", title: "Right top encoder, lower", base: "Chrome tabs", encoder: true),
     Slot(name: "R_TOP_UPPER", title: "Right top encoder, upper", base: "page down / up", encoder: true),
     Slot(name: "R_RING", title: "Right ring", base: "app switcher", encoder: true),
+    // the pedals' base layer (arcpedals_mk2 keymap.c, _SCROLL); host's PEDAL_SLOTS in src/profiles/mod.rs
+    Slot(name: "PEDAL_L_LEFT", title: "Left foot, left", base: "left click", encoder: false, pedal: true),
+    Slot(name: "PEDAL_L_TOE", title: "Left foot, toe", base: "scroll down", encoder: false, pedal: true),
+    Slot(name: "PEDAL_L_BALL", title: "Left foot, ball", base: "next pedal layer", encoder: false, pedal: true),
+    Slot(name: "PEDAL_L_RIGHT", title: "Left foot, right", base: "scroll right", encoder: false, pedal: true),
+    Slot(name: "PEDAL_R_LEFT", title: "Right foot, left", base: "scroll left", encoder: false, pedal: true),
+    Slot(name: "PEDAL_R_TOE", title: "Right foot, toe", base: "scroll up", encoder: false, pedal: true),
+    Slot(name: "PEDAL_R_BALL", title: "Right foot, ball", base: "next pedal layer", encoder: false, pedal: true),
+    Slot(name: "PEDAL_R_RIGHT", title: "Right foot, right", base: "middle click", encoder: false, pedal: true),
+]
+
+/// What a pedal can do besides a shortcut: mouse keys, and modifiers held while the pedal is down.
+let pedalKeycodes: [(String, String)] = [
+    ("Left click", "MS_BTN1"), ("Right click", "MS_BTN2"), ("Middle click", "MS_BTN3"),
+    ("Scroll up", "MS_WHLU"), ("Scroll down", "MS_WHLD"), ("Scroll left", "MS_WHLL"), ("Scroll right", "MS_WHLR"),
+    ("Hold ⌘", "KC_LGUI"), ("Hold ⌥", "KC_LALT"), ("Hold ⌃", "KC_LCTL"), ("Hold ⇧", "KC_LSFT"),
+    ("Nothing", "KC_NO"),
 ]
 
 /// QMK's colour names (quantum/color.h), as the host knows them, alphabetical so the popups are easy to scan.
