@@ -174,6 +174,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private let colour = NSPopUpButton(frame: .zero, pullsDown: false)
     private let urlField = NSTextField()
     private let matchLabel = NSTextField(labelWithString: "")
+    private let matchTitle = NSTextField(labelWithString: "For")
     private let shortcutStatus = NSTextField(wrappingLabelWithString: "")
     private let accessButton = NSButton(title: "Open Accessibility Settings", target: nil, action: nil)
     private let launchButton = NSButton(title: "Launch", target: nil, action: nil)
@@ -227,9 +228,6 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             stack.orientation = .horizontal
             form.addRow(with: [label, stack])
         }
-        let change = NSButton(title: "Change…", target: self, action: #selector(changeMatch))
-        change.toolTip = "Pick the app (and Chrome tab) this profile is for, with the crosshair"
-        formRow("For:", [matchLabel, change])
         nameField.placeholderString = "profile name"
         nameField.delegate = self
         formRow("Profile name:", [nameField])
@@ -303,7 +301,36 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         view.alignment = .leading
         view.spacing = 12
         view.edgeInsets = NSEdgeInsets(top: Theme.paneInset, left: Theme.paneInset, bottom: 8, right: Theme.paneInset)
-        for v in [form, shortcutBar, modeSwitch, board, grid, status] as [NSView] { view.addArrangedSubview(v) }
+        for v in [form, shortcutBar, modeSwitch, board, grid, status] as [NSView] { view.addView(v, in: .top) }
+        view.addView(matchBar(), in: .bottom)
+    }
+
+    /// What the profile is for, at the bottom of the pane: set when it's made and seldom changed after.
+    private func matchBar() -> NSView {
+        let change = NSButton(title: "Change…", target: self, action: #selector(changeMatch))
+        change.toolTip = "Pick the app (and Chrome tab) this profile is for, with the crosshair"
+        change.controlSize = .small
+        change.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        matchTitle.font = Theme.sectionHeading
+        matchLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        matchLabel.lineBreakMode = .byTruncatingMiddle
+        matchLabel.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        let line = NSBox()
+        line.boxType = .separator
+        let row = NSStackView(views: [matchTitle, matchLabel, change])
+        row.alignment = .firstBaseline
+        let bar = NSStackView(views: [line, row])
+        bar.orientation = .vertical
+        bar.alignment = .leading
+        bar.spacing = 8
+        line.widthAnchor.constraint(equalTo: bar.widthAnchor).isActive = true
+        applyMatchColours()
+        return bar
+    }
+
+    private func applyMatchColours() {
+        matchTitle.textColor = Theme.secondaryText
+        matchLabel.textColor = Theme.secondaryText
     }
 
     // firmware 5.9.0: an encoder lights its top or bottom leds in the turn's colour for a moment after each step, and
@@ -330,6 +357,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     /// Fonts and colours that don't follow the look by themselves.
     private func applyTheme() {
         headings.forEach { $0.font = Theme.heading }
+        matchTitle.font = Theme.sectionHeading
+        applyMatchColours()
         shortcutStatus.textColor = Theme.secondaryText
         status.textColor = Theme.secondaryText
         board.needsDisplay = true

@@ -151,7 +151,9 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private let searchItem = NSSearchToolbarItem(itemIdentifier: .searchProfiles)
     private var sourceListBackground: NSColor? // the list's own background in the System look, put back on leaving an 8-bit one
     private var messageIsProblem = false
-    private let detail = NSView()
+    // flipped, and at least as tall and as wide as the scroll view, so a short profile starts at the top-left instead of
+    // sinking to the bottom of an unflipped clip view, and the editor's For: footer can sit at the bottom of the pane
+    private let detail = FlippedView()
     private var entries: [Entry] = []
     private var rows: [ListRow] = []
     private var selectedName: String?
@@ -348,7 +350,11 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         window.contentView = split
         detail.topAnchor.constraint(equalTo: detailScroll.contentView.topAnchor).isActive = true
         detail.leadingAnchor.constraint(equalTo: detailScroll.contentView.leadingAnchor).isActive = true
-        detail.widthAnchor.constraint(greaterThanOrEqualTo: detailScroll.contentView.widthAnchor).isActive = true
+        detail.widthAnchor.constraint(equalTo: detailScroll.contentView.widthAnchor).isActive = true
+        detail.heightAnchor.constraint(greaterThanOrEqualTo: detailScroll.contentView.heightAnchor).isActive = true
+        let fit = detail.heightAnchor.constraint(equalTo: detailScroll.contentView.heightAnchor)
+        fit.priority = .init(500) // taller only when the editor needs it, then it scrolls
+        fit.isActive = true
         window.center()
         window.setFrameAutosaveName("profiles")
         split.setPosition(300, ofDividerAt: 0)
@@ -873,4 +879,9 @@ func profilesProblem(_ text: String) -> String? {
         guard profile["match"] is [[String: String]] else { return "\(name): \"match\" must be a list of objects." }
     }
     return nil
+}
+
+/// A view whose origin is at the top-left, for a scroll view's document.
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
 }
