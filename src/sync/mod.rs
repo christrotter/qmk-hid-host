@@ -13,6 +13,7 @@ mod client;
 pub mod merge;
 mod store;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -23,7 +24,7 @@ use tokio::sync::broadcast;
 use crate::providers::_base::Provider;
 use client::{crc32, Client, Error, Meta};
 use merge::{decide, merge_history, merge_profiles, resolve_profiles, Action, Conflict};
-use store::{ConflictView, Decision, PullInfo, Status, Store};
+use store::{ConflictView, Decision, Progress, PullInfo, Status, Store};
 
 pub use client::FILES_TYPE;
 
@@ -47,6 +48,8 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 // packets between checks, mid-push, that this Mac's copy hasn't changed again; a changed one drops the push (each check
 // reads and checksums the file, a few KB)
 const RECHECK_EVERY: usize = 10;
+// how often a transfer's progress is written to sync-status.json, which the App Profiles editor reads after a save
+const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 
 enum Event {
     Connected,
@@ -104,6 +107,22 @@ struct Worker {
     seen: HashMap<String, (Option<u32>, Instant)>, // each file's checksum and when it was first seen that way
     pending: Option<Pending>,
     last_pull: Option<PullInfo>,
+    pass: Option<Progress>,                 // while a pass moves files: bytes moved by its finished transfers, and in all
+    last_status: RefCell<(String, String)>, // written again without the progress when the pass ends
+}
+
+// writes a transfer's progress into the status every PROGRESS_EVERY; offset is how far the transfer has got
+fn progress_reporter(store: &Store, mut status: Status, pass: Option<Progress>) -> impl FnMut(usize) + '_ {
+    let mut last: Option<Instant> = None;
+    move |offset| {
+        let Some(pass) = pass else { return };
+        if last.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+            return;
+        }
+        last = Some(Instant::now());
+        status.progress = Some(Progress { done: (pass.done + offset as u64).min(pass.total), total: pass.total });
+        store.write_status(&status);
+    }
 }
 
 fn file_mtime(path: &std::path::Path) -> u32 {
@@ -132,13 +151,37 @@ fn pretty(value: &serde_json::Value) -> Vec<u8> {
 
 impl Worker {
     fn new(client: Client, store: Store) -> Self {
-        Worker { client, store, connected: false, check_all: false, retry_at: None, retry_wait: RETRY_FIRST, seen: HashMap::new(), pending: None, last_pull: None }
+        Worker {
+            client,
+            store,
+            connected: false,
+            check_all: false,
+            retry_at: None,
+            retry_wait: RETRY_FIRST,
+            seen: HashMap::new(),
+            pending: None,
+            last_pull: None,
+            pass: None,
+            last_status: RefCell::new((String::new(), String::new())),
+        }
     }
 
     fn status(&self, state: &str, detail: String) {
+        *self.last_status.borrow_mut() = (state.to_string(), detail.clone());
+        self.store.write_status(&self.status_value(state, detail));
+    }
+
+    fn status_value(&self, state: &str, detail: String) -> Status {
         let conflicts = self.pending.as_ref().map(|p| self.conflict_views(p)).unwrap_or_default();
         let state = if conflicts.is_empty() { state } else { "conflict" };
-        self.store.write_status(&Status { state: state.to_string(), detail, conflicts, last_pull: self.last_pull.clone(), ..Default::default() });
+        Status { state: state.to_string(), detail, conflicts, last_pull: self.last_pull.clone(), progress: self.pass, ..Default::default() }
+    }
+
+    // a transfer finished: its bytes count towards the pass
+    fn moved(&mut self, bytes: usize) {
+        if let Some(pass) = &mut self.pass {
+            pass.done = (pass.done + bytes as u64).min(pass.total);
+        }
     }
 
     fn conflict_views(&self, p: &Pending) -> Vec<ConflictView> {
@@ -274,6 +317,7 @@ impl Worker {
         let moving = push + pull > 0;
         if moving {
             self.client.sync_begin(push as u32, pull as u32);
+            self.pass = Some(Progress { done: 0, total: (push + pull) as u64 });
         }
         let mut result = Ok(());
         for plan in plans {
@@ -283,6 +327,12 @@ impl Worker {
             }
         }
         if moving {
+            self.pass = None;
+            if result.is_ok() {
+                // the last status said how the last file went, with the pass's progress; the pass is over
+                let (state, detail) = self.last_status.borrow().clone();
+                self.status(&state, detail);
+            }
             self.end_sync(&result);
         }
         result?;
@@ -337,7 +387,12 @@ impl Worker {
             }
             Action::Pull => {
                 let meta = meta.unwrap();
-                let data = self.client.get(file, &meta, &mut |_| {})?;
+                let data = {
+                    let status = self.status_value("syncing", format!("{file} from the keyboard"));
+                    let mut report = progress_reporter(&self.store, status, self.pass);
+                    self.client.get(file, &meta, &mut report)?
+                };
+                self.moved(data.len());
                 self.stale(file, local_crc)?;
                 self.store.replace_local(file, &data, "pull").map_err(|e| Error::Status(4, format!("couldn't write {file}: {e}")))?;
                 self.store.set_synced(file, &data, meta.crc, meta.generation);
@@ -349,7 +404,12 @@ impl Worker {
             }
             Action::Merge => {
                 let meta = meta.unwrap();
-                let keyboard = self.client.get(file, &meta, &mut |_| {})?;
+                let keyboard = {
+                    let status = self.status_value("syncing", format!("{file} from the keyboard"));
+                    let mut report = progress_reporter(&self.store, status, self.pass);
+                    self.client.get(file, &meta, &mut report)?
+                };
+                self.moved(keyboard.len());
                 self.stale(file, local_crc)?;
                 self.merge(file, local.unwrap(), keyboard, meta)?;
             }
@@ -363,12 +423,17 @@ impl Worker {
         let machine = self.store.state.machine.clone();
         // drop the push if this Mac's copy changes under it: what's being sent is already out of date
         let (path, want) = (self.store.local_path(file), crc32(data));
-        let mut packets = 0usize;
-        let mut unchanged = |_: usize| {
-            packets += 1;
-            packets % RECHECK_EVERY != 0 || std::fs::read(&path).ok().map(|d| crc32(&d)) == Some(want)
+        let generation = {
+            let mut packets = 0usize;
+            let mut report = progress_reporter(&self.store, self.status_value("syncing", format!("{file} to the keyboard")), self.pass);
+            let mut unchanged = |offset: usize| {
+                report(offset);
+                packets += 1;
+                packets % RECHECK_EVERY != 0 || std::fs::read(&path).ok().map(|d| crc32(&d)) == Some(want)
+            };
+            self.client.put(file, data, mtime, &machine, &mut unchanged)?
         };
-        let generation = self.client.put(file, data, mtime, &machine, &mut unchanged)?;
+        self.moved(data.len());
         self.store.set_synced(file, data, crc32(data), generation);
         tracing::info!("sync: backed up {file} to the keyboard ({} bytes, generation {generation})", data.len());
         self.status("synced", format!("{file} backed up"));

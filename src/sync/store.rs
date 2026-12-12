@@ -54,6 +54,13 @@ pub struct Status {
     pub at: String,    // when this status was written, local time
     pub conflicts: Vec<ConflictView>,
     pub last_pull: Option<PullInfo>,
+    pub progress: Option<Progress>, // while a pass is moving files: its bytes so far and in all, for the editor's save bar
+}
+
+#[derive(Serialize, Default, Clone, Copy)]
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
 }
 
 #[derive(Deserialize)]
