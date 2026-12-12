@@ -81,7 +81,7 @@ struct KeycodeCandidate {
 
 /// The search a slot's keycode is picked or typed in, under its row's menu: typing lists what matches, best first,
 /// ↑ and ↓ move through the list and Return picks; text that isn't in the list is checked as the host would read it.
-private final class KeycodeEntry: NSViewController, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class KeycodeEntry: NSViewController, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     let field = NSTextField()
     let message = NSTextField(wrappingLabelWithString: "")
     var candidates: [KeycodeCandidate] = []

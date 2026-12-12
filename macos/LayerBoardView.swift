@@ -51,12 +51,21 @@ enum BoardGeometry {
 }
 
 /// The whole board, both halves true to life (BoardGeometry), two ways:
-/// - a base layer (`shown`), read-only: each key with its keycode as a short label and its led colour as the fill, the
-///   dpads with their leds, the encoders' two turns. A transparent key shows the bottom layer's (`below`), faint.
+/// - a base layer (`shown`): each key with its keycode as a short label and its led colour as the fill, the dpads with
+///   their leds, the encoders' two turns. A transparent key shows the bottom layer's (`below`), faint. With `onEdit`
+///   set, a click (or Return on the focused part) opens a part for editing (LayerEditor.swift).
 /// - an app profile (`slotState` set): every key, dpad and encoder as the profile has it, faint with what it does
 ///   without one (the bottom layer's key) when the profile doesn't set it; a click opens one (`onSelect`).
 /// Each half's screen is drawn as the keyboard draws it, with the layer's name (or the profile's label) in its top row.
 /// Pointing at anything shows what it does.
+/// A part of a base layer, as layers.json has it: a key (LAYOUT index, and its LEDMAP index if it has a led), a dpad
+/// button (its DPADMAP index for the led), or an encoder (0-5, ENCODER_CCW_CW's order).
+enum BoardTarget: Equatable {
+    case key(index: Int, led: Int?)
+    case dpad(index: Int, led: Int?)
+    case encoder(Int)
+}
+
 final class LayerBoardView: NSView {
     var shown: BaseLayer? { didSet { rebuild() } }
     var below: BaseLayer? { didSet { rebuild() } } // what a transparent key shows
@@ -68,6 +77,10 @@ final class LayerBoardView: NSView {
     var screenTitle: (() -> String)?
     /// The control whose editor is open, outlined until it closes.
     var openSlot: String? { didSet { needsDisplay = true } }
+    /// A base layer being edited (step 4c): a part was clicked, or opened from the keyboard; with its name and where it is.
+    var onEdit: ((BoardTarget, String, NSRect) -> Void)? { didSet { needsDisplay = true } }
+    /// The base layer part whose editor is open (its name), outlined until it closes.
+    var openPart: String? { didSet { needsDisplay = true } }
     /// App mode: the part the keyboard moves between (BoardFocus.swift), outlined while the board has the focus.
     private var focused: Int? { didSet { if focused != oldValue { needsDisplay = true } } }
 
@@ -91,6 +104,26 @@ final class LayerBoardView: NSView {
     // the tooltip follows the part pointed at: the parts overlap (the ring round the thumbs), so one rect each won't do
     private var hover: Int? { didSet { if hover != oldValue { rebuild() } } }
     private var appMode: Bool { slotState != nil }
+    /// Whether parts can be clicked: an app profile's slots, or a base layer's parts while it's being edited.
+    private var interactive: Bool { appMode || (onEdit != nil && shown.map { !$0.host } == true) }
+
+    /// What a part is in layers.json, for the base layer editor.
+    private func target(_ part: Part) -> BoardTarget {
+        switch part.kind {
+        case .key(let index, let led): return .key(index: index, led: led)
+        case .dpad(let index, let led, _): return .dpad(index: index, led: led)
+        case .wheel(let encoder), .ring(let encoder): return .encoder(encoder)
+        }
+    }
+
+    /// Opens a part: an app profile's slot, or a base layer's part.
+    private func open(_ i: Int) {
+        if appMode {
+            if let slot = parts[i].slot { onSelect?(slot, anchor(parts[i])) }
+        } else if interactive {
+            onEdit?(target(parts[i]), parts[i].name, anchor(parts[i]))
+        }
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -228,7 +261,8 @@ final class LayerBoardView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard shown != nil || appMode else { return }
         drawCase()
-        for (i, part) in parts.enumerated() { draw(part, hovered: i == hover || (part.slot != nil && part.slot == openSlot && appMode)) }
+        for (i, part) in parts.enumerated() { draw(part, hovered: i == hover || (part.slot != nil && part.slot == openSlot && interactive)
+                                                       || (part.name == openPart && !appMode)) }
         // the rings' labels last, over the keys round them
         for part in parts where isRing(part) { drawRingLabel(part) }
         if let focused, hasFocus {
@@ -520,10 +554,10 @@ final class LayerBoardView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard appMode, let i = part(at: convert(event.locationInWindow, from: nil)), let slot = parts[i].slot else { return }
+        guard interactive, let i = part(at: convert(event.locationInWindow, from: nil)), parts[i].slot != nil else { return }
         focused = i
         window?.makeFirstResponder(self)
-        onSelect?(slot, anchor(parts[i]))
+        open(i)
     }
 
     // MARK: keyboard
@@ -536,8 +570,8 @@ final class LayerBoardView: NSView {
     }
     private var hasFocus: Bool { window?.firstResponder === self && window?.isKeyWindow == true }
 
-    override var acceptsFirstResponder: Bool { appMode }
-    override var canBecomeKeyView: Bool { appMode && !isHiddenOrHasHiddenAncestor }
+    override var acceptsFirstResponder: Bool { interactive }
+    override var canBecomeKeyView: Bool { interactive && !isHiddenOrHasHiddenAncestor }
 
     override func becomeFirstResponder() -> Bool {
         // from the window's Tab, the first control; ⇧Tab, the last
@@ -567,7 +601,7 @@ final class LayerBoardView: NSView {
 
     override func keyDown(with event: NSEvent) {
         let slots = slotParts
-        guard appMode, !slots.isEmpty else { return super.keyDown(with: event) }
+        guard interactive, !slots.isEmpty else { return super.keyDown(with: event) }
         let at = focused.flatMap { slots.firstIndex(of: $0) }
         switch BoardMove(event) {
         case .next:
@@ -577,8 +611,8 @@ final class LayerBoardView: NSView {
             guard let at, at > 0 else { return window?.selectPreviousKeyView(self) ?? () }
             focused = slots[at - 1]
         case .open:
-            guard let f = focused, let slot = parts[f].slot else { return }
-            onSelect?(slot, anchor(parts[f]))
+            guard let f = focused, parts[f].slot != nil else { return }
+            open(f)
         case .none:
             super.keyDown(with: event)
         case let move:
@@ -597,7 +631,7 @@ final class LayerBoardView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         hover = part(at: convert(event.locationInWindow, from: nil))
-        let clickable = appMode && hover.map { parts[$0].slot != nil } == true
+        let clickable = interactive && hover.map { parts[$0].slot != nil } == true
         (clickable ? NSCursor.pointingHand : NSCursor.arrow).set()
     }
 
@@ -614,14 +648,17 @@ final class LayerBoardView: NSView {
     // MARK: accessibility
 
     override func accessibilityChildren() -> [Any]? {
-        guard appMode else { return nil }
+        guard interactive else { return nil }
         return parts.filter { $0.slot != nil }.map { part in
             let element = PressElement()
             element.setAccessibilityRole(.button)
             element.setAccessibilityLabel(help(part))
             element.setAccessibilityParent(self)
             element.setAccessibilityFrameInParentSpace(anchor(part))
-            element.press = { [weak self] in self?.onSelect?(part.slot!, self?.anchor(part) ?? .zero) }
+            element.press = { [weak self] in
+                guard let self, let i = self.parts.firstIndex(where: { $0.name == part.name }) else { return }
+                self.open(i)
+            }
             return element
         }
     }

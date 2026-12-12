@@ -1,0 +1,294 @@
+import AppKit
+
+// Editing a base layer at home base (step 4c of the firmware's menu-bar-app-redesign.md): a popover by the part clicked
+// on the board, with its keycode (an encoder's two turns) and its led. Each change goes into the window's draft of the
+// layer at once, undoably; Save Layers writes layers.json and layers.c (BaseLayers.save). Building and flashing stay
+// build.sh's, and so do the firmware's VERSION and release.md.
+
+final class LayerEditController: NSObject, NSPopoverDelegate {
+    /// The layer as edited so far.
+    var layer: (String) -> BaseLayer? = { _ in nil }
+    /// Changes a layer's draft, undoably; the string names the change for Undo.
+    var change: (String, String, (inout BaseLayer) -> Void) -> Void = { _, _, _ in }
+    var layerNames: () -> [String] = { [] }
+    var keymap = KeymapNames()
+    var colours = LedColours(defines: [:])
+    /// The popover closed.
+    var onClose: () -> Void = {}
+
+    private var popover: NSPopover?
+    private var searchPopover: NSPopover?
+    private var current: (layer: String, target: BoardTarget, name: String)?
+    private let content = NSStackView()
+    private var valueViews: [NSView] = [] // each row's keycode, where its search opens
+    private var keyMonitor: Any?
+    private var recording: Int?
+    private var heldModifier: Int?
+
+    var isRecording: Bool { recording != nil }
+
+    /// Opens a part's editor by it.
+    func open(layer: String, target: BoardTarget, name: String, at rect: NSRect, of view: NSView) {
+        close()
+        current = (layer, target, name)
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 8
+        content.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
+        let controller = NSViewController()
+        controller.view = ThemedBackground(content)
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = controller
+        popover.delegate = self
+        self.popover = popover
+        refresh()
+        popover.show(relativeTo: rect, of: view, preferredEdge: .maxY)
+    }
+
+    func close() {
+        stopRecording()
+        searchPopover?.close()
+        popover?.close()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard notification.object as? NSPopover === popover else { return }
+        stopRecording()
+        searchPopover?.close()
+        popover = nil
+        current = nil
+        onClose()
+    }
+
+    // MARK: the part's cells
+
+    /// The keycode cells a part has: a key's or dpad button's one, an encoder's two turns.
+    private func values(_ layer: BaseLayer, _ target: BoardTarget) -> [String] {
+        switch target {
+        case .key(let index, _), .dpad(let index, _): return [layer.keys[index]]
+        case .encoder(let e): return layer.encoders[e]
+        }
+    }
+
+    private func led(_ layer: BaseLayer, _ target: BoardTarget) -> String? {
+        switch target {
+        case .key(_, let led?): return layer.leds[led]
+        case .dpad(_, let led?): return layer.dpad[led]
+        default: return nil
+        }
+    }
+
+    private func setValue(_ value: String, row: Int) {
+        guard let (layer, target, name) = current else { return }
+        change(layer, "Change \(name)") { l in
+            switch target {
+            case .key(let index, _), .dpad(let index, _): l.keys[index] = value
+            case .encoder(let e): l.encoders[e][row] = value
+            }
+        }
+        refresh()
+    }
+
+    @objc private func ledChosen(_ sender: NSPopUpButton) {
+        guard let (layer, target, name) = current, let value = sender.titleOfSelectedItem else { return }
+        change(layer, "Change \(name)'s LED") { l in
+            switch target {
+            case .key(_, let led?): l.leds[led] = value
+            case .dpad(_, let led?): l.dpad[led] = value
+            default: break
+            }
+        }
+        refresh()
+    }
+
+    // MARK: the popover
+
+    /// Rebuilds the popover's content from the layer's draft.
+    private func refresh() {
+        guard let (layerName, target, name) = current, let layer = layer(layerName) else { return }
+        content.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        valueViews = []
+        let title = NSTextField(labelWithString: name)
+        title.font = Theme.heading
+        content.addArrangedSubview(title)
+        content.addArrangedSubview(secondary("On \(layer.title). Saved with Save Layers; on the keyboard once build.sh builds and flashes it."))
+        let cells = values(layer, target)
+        for warning in Set(cells.compactMap(Self.warning)).sorted() {
+            let field = NSTextField(wrappingLabelWithString: warning)
+            field.font = Theme.label
+            field.textColor = Theme.problem
+            field.preferredMaxLayoutWidth = 460
+            content.addArrangedSubview(field)
+        }
+        let grid = NSGridView(views: [])
+        grid.rowAlignment = .firstBaseline
+        grid.columnSpacing = 8
+        for (row, value) in cells.enumerated() {
+            let label = self.label(cells.count == 1 ? "Does:" : row == 0 ? "⟲  Counter-clockwise:" : "⟳  Clockwise:")
+            let shown = NSTextField(labelWithString: value == "_______" ? "transparent (_______)" : value)
+            shown.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+            shown.toolTip = keyLabel(value).isEmpty ? "Transparent: the layer below's key" : "On the board: \(keyLabel(value))"
+            shown.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+            valueViews.append(shown)
+            let search = ThemedButton(title: "Search…", target: self, action: #selector(searchPressed(_:)))
+            search.tag = row
+            search.toolTip = "Search for a keycode, a layer key or one of the keymap's own, or type any keycode expression"
+            let record = ThemedButton(title: recording == row ? "Press keys…" : "Record", target: self, action: #selector(recordPressed(_:)))
+            record.tag = row
+            record.toolTip = "Press a shortcut on any keyboard to set it; Esc cancels"
+            let clear = ThemedButton(title: "Transparent", target: self, action: #selector(transparentPressed(_:)))
+            clear.tag = row
+            clear.isEnabled = value != "_______"
+            clear.toolTip = "Let the layer below's key through (_______)"
+            grid.addRow(with: [label, shown, search, record, clear])
+        }
+        if let current = led(layer, target) {
+            let popup = ThemedPopUpButton()
+            var names = colours.names
+            if !names.contains(current) { names.insert(current, at: 0) }
+            for n in names {
+                popup.addItem(withTitle: n)
+                popup.lastItem?.image = swatch(n)
+                popup.lastItem?.toolTip = Self.ledHelp[n]
+            }
+            popup.selectItem(withTitle: current)
+            popup.target = self
+            popup.action = #selector(ledChosen(_:))
+            grid.addRow(with: [label("LED:"), popup])
+        }
+        grid.column(at: 0).xPlacement = .trailing
+        content.addArrangedSubview(grid)
+    }
+
+    private static let ledHelp = ["___t___": "Transparent: the layer below's colour", "___o___": "Off", "___b___": "The keyboard's base effect"]
+
+    /// A led colour name's swatch, from the firmware's #defines, for the native menu.
+    private func swatch(_ name: String) -> NSImage? {
+        guard case .hsv(let colour)? = colours.colour(name) else { return nil }
+        return NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+            colour.setFill()
+            rect.fill()
+            NSColor.black.withAlphaComponent(0.4).setStroke()
+            NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5)).stroke()
+            return true
+        }
+    }
+
+    private func label(_ text: String) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.font = Theme.label
+        return field
+    }
+
+    private func secondary(_ text: String) -> NSTextField {
+        let field = NSTextField(wrappingLabelWithString: text)
+        field.font = Theme.label
+        field.textColor = Theme.secondaryText
+        field.preferredMaxLayoutWidth = 460
+        return field
+    }
+
+    /// Why changing a cell needs care (the guards of step 4c): the keyboard's maintenance keys, the way to _MGMT, and
+    /// layer keys. Shown before anything's changed.
+    static func warning(_ value: String) -> String? {
+        let v = value.trimmingCharacters(in: .whitespaces)
+        if ["QK_BOOT", "QK_BOOTLOADER", "QK_RBT", "QK_REBOOT", "EE_CLR", "QK_CLEAR_EEPROM"].contains(v) {
+            return "\(v) is one of the keyboard's maintenance keys: without it, the bootloader (QK_BOOT) or clearing its settings (EE_CLR) needs the reset button."
+        }
+        if v.contains("_MGMT") {
+            return "This key reaches _MGMT, the layer with QK_BOOT, EE_CLR and the config screen. Make sure another key still does before changing it."
+        }
+        if ["MO(", "TG(", "TO(", "TT(", "OSL(", "DF("].contains(where: v.hasPrefix) || (v.hasPrefix("LT(_")) {
+            return "\(v) is a layer key: the layer's keys are only reachable through keys like it."
+        }
+        return nil
+    }
+
+    // MARK: search
+
+    @objc private func searchPressed(_ sender: NSButton) {
+        guard let (layerName, target, _) = current, let layer = layer(layerName) else { return }
+        let row = sender.tag
+        searchPopover?.close()
+        let entry = KeycodeEntry()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = entry
+        entry.popover = popover
+        _ = entry.view
+        entry.candidates = candidates()
+        let names = layerNames()
+        let keymap = self.keymap
+        entry.check = { text in layerCellProblem(text, layers: names, keymap: keymap) }
+        entry.done = { [weak self] text in self?.setValue(text.trimmingCharacters(in: .whitespaces), row: row) }
+        searchPopover = popover
+        let anchor = row < valueViews.count ? valueViews[row] : sender
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        popover.contentViewController?.view.window?.makeFirstResponder(entry.field)
+        let value = values(layer, target)[row]
+        entry.fill(value == "_______" ? "" : value)
+    }
+
+    /// What the search lists on a base layer: the layer keys for each layer, the keymap's own names, then every QMK
+    /// keycode.
+    private func candidates() -> [KeycodeCandidate] {
+        var list: [KeycodeCandidate] = []
+        for layer in layerNames() where layer != "_APP" {
+            let t = layer.hasPrefix("_") ? String(layer.dropFirst()) : layer
+            list += [("MO", "held: \(t)"), ("TG", "toggles \(t) on and off"), ("TO", "switches to \(t)"),
+                     ("OSL", "the next key from \(t)"), ("TT", "held: \(t); tapped often, toggles it")]
+                .map { KeycodeCandidate(keycode: "\($0.0)(\(layer))", title: "\($0.0)(\(layer))", detail: $0.1) }
+            list.append(KeycodeCandidate(keycode: "LT(\(layer), kc)", title: "LT(\(layer), kc)", detail: "held: \(t); tapped: a key"))
+        }
+        list += keymap.entries.map { KeycodeCandidate(keycode: $0.name, title: $0.name, detail: $0.detail) }
+        list += qmkKeycodeSections.flatMap { section in
+            section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description) }
+        }
+        return list
+    }
+
+    @objc private func transparentPressed(_ sender: NSButton) { setValue("_______", row: sender.tag) }
+
+    // MARK: record
+
+    @objc private func recordPressed(_ sender: NSButton) {
+        stopRecording()
+        recording = sender.tag
+        refresh()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self, let row = self.recording else { return event }
+            if event.type == .flagsChanged {
+                // a modifier let go with nothing pressed while it was down is recorded on its own
+                let code = Int(event.keyCode)
+                if modifierIsDown(virtualKey: code, flags: event.modifierFlags) {
+                    self.heldModifier = code
+                } else if self.heldModifier == code, let k = modifierKeystroke(virtualKey: code) {
+                    self.finishRecording(k.keycode, row: row)
+                }
+                return nil
+            }
+            self.heldModifier = nil
+            let mods = Modifiers(event.modifierFlags)
+            if event.keyCode == 53 && mods.isEmpty { // Esc
+                self.stopRecording()
+                self.refresh()
+                return nil
+            }
+            if let k = keystroke(virtualKey: Int(event.keyCode), modifiers: mods) { self.finishRecording(k.keycode, row: row) }
+            return nil
+        }
+    }
+
+    private func finishRecording(_ keycode: String, row: Int) {
+        stopRecording()
+        setValue(keycode, row: row)
+    }
+
+    func stopRecording() {
+        if let monitor = keyMonitor { NSEvent.removeMonitor(monitor) }
+        keyMonitor = nil
+        heldModifier = nil
+        recording = nil
+    }
+}

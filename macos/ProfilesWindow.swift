@@ -173,7 +173,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let topBar = NSStackView()
     private var profileBarViews: [NSView] = [] // search, +, −, Edit as JSON…: only on the APP layer
     // the layer picker, at the left of the top bar: APP is the profiles (the list and the editor), any other layer the
-    // whole board read-only from the firmware repo's layers.json (step 4b)
+    // whole board from the firmware repo's layers.json (step 4b), edited there (4c: LayerEditor.swift)
     private let layers = BaseLayers()
     private var layerPicker: ThemedSegmentedControl?
     private var layerNames: [String] = []
@@ -183,6 +183,14 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let layerPage = NSView()
     private let layerBoard = LayerBoardView()
     private let layerNote = NSTextField(wrappingLabelWithString: "")
+    // editing base layers (step 4c): each edited layer's draft until Save Layers writes layers.json
+    private var layerDrafts: [String: BaseLayer] = [:]
+    private var layersStale = false // layers.json changed on disk under the drafts: Save refuses until Discard
+    private var layerGuardShown = false // Save's warning about QK_BOOT or _MGMT was shown; a second Save goes ahead
+    private let layerEditor = LayerEditController()
+    private let layerMessage = NSTextField(labelWithString: "")
+    private let layerSave = ThemedButton(title: "Save Layers", target: nil, action: nil)
+    private let layerDiscard = ThemedButton(title: "Discard Changes", target: nil, action: nil)
     private var profileViews: [NSView] = [] // the split, the rule and the save section
     private var split: NSSplitView?
     private var dividerPlaced = false
@@ -243,8 +251,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
 
     var undoManager: UndoManager { undo }
-    var isDirty: Bool { hasUnsavedChanges }
-    var capturesKeys: Bool { form?.isRecording == true }
+    var isDirty: Bool { hasUnsavedChanges || !layerDrafts.isEmpty }
+    var capturesKeys: Bool { form?.isRecording == true || layerEditor.isRecording }
 
     func willShow() {
         buildIfNeeded()
@@ -270,6 +278,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func didHide() {
         form?.closeSlotEditor()
         form?.stopRecording()
+        layerEditor.close()
     }
 
     var firstResponder: NSView? { table }
@@ -309,11 +318,13 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func confirmDiscard() -> Bool {
         guard jsonWindow.confirmDiscard() else { return false }
         let dirty = dirtyNames
-        guard !dirty.isEmpty else { return true }
+        let layerNames = layerDrafts.keys.sorted().map { $0.hasPrefix("_") ? String($0.dropFirst()) : $0 }
+        guard !dirty.isEmpty || !layerNames.isEmpty else { return true }
         show()
         let alert = NSAlert()
-        alert.messageText = dirty.count == 1 ? "\(dirty[0]) has unsaved changes." : "\(dirty.count) profiles have unsaved changes."
-        alert.informativeText = dirty.joined(separator: ", ")
+        let all = dirty + layerNames.map { "the \($0) layer" }
+        alert.messageText = all.count == 1 ? "\(all[0]) has unsaved changes." : "\(all.count) profiles and layers have unsaved changes."
+        alert.informativeText = all.joined(separator: ", ")
         alert.addButton(withTitle: "Save All")
         alert.addButton(withTitle: "Discard")
         alert.addButton(withTitle: "Cancel")
@@ -322,6 +333,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             for name in dirty {
                 select(name)
                 guard save(refocus: false) else { return false }
+            }
+            if !layerNames.isEmpty {
+                layerGuardShown = true // asked already, by Save All
+                guard saveLayers() else { return false }
             }
             return true
         case .alertSecondButtonReturn: return true
@@ -467,6 +482,38 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerPage.addSubview(layerNote)
         layerPage.addSubview(layerBoard)
         root.addSubview(layerPage)
+        // editing: a click (or Return on the focused part) opens its editor; the bar along the bottom saves
+        layerBoard.onEdit = { [weak self] target, name, rect in
+            guard let self, let layer = self.shownBaseLayer else { return }
+            self.layerBoard.openPart = name
+            self.layerEditor.open(layer: layer.name, target: target, name: name, at: rect, of: self.layerBoard)
+        }
+        layerEditor.layer = { [weak self] name in self?.layerDrafts[name] ?? self?.layers.layers.first { $0.name == name } }
+        layerEditor.change = { [weak self] name, action, edit in self?.editLayer(name, action, edit) }
+        layerEditor.layerNames = { [weak self] in self?.layers.layers.map(\.name) ?? [] }
+        layerEditor.onClose = { [weak self] in self?.layerBoard.openPart = nil }
+        layerSave.target = self
+        layerSave.action = #selector(saveLayersClicked)
+        layerSave.isPrimary = true
+        layerSave.toolTip = "Write the layers to layers.json and regenerate layers.c  ⌘S"
+        layerDiscard.target = self
+        layerDiscard.action = #selector(discardLayers)
+        layerDiscard.toolTip = "Throw away the unsaved layer changes and read layers.json again  ⌘."
+        layerMessage.textColor = Theme.secondaryText
+        layerMessage.lineBreakMode = .byTruncatingTail
+        layerMessage.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        let bar = NSStackView(views: [layerMessage, layerDiscard, layerSave])
+        bar.alignment = .centerY
+        bar.spacing = 10
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        layerMessage.setContentHuggingPriority(.init(1), for: .horizontal)
+        layerPage.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
+            bar.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
+            bar.bottomAnchor.constraint(equalTo: layerPage.bottomAnchor, constant: -12),
+        ])
+        layerBoardBottom = layerBoard.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10)
         NSLayoutConstraint.activate([
             layerPage.topAnchor.constraint(equalTo: topBar.bottomAnchor),
             layerPage.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -478,9 +525,129 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerBoard.topAnchor.constraint(equalTo: layerNote.bottomAnchor, constant: 8),
             layerBoard.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: 10),
             layerBoard.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -10),
-            layerBoard.bottomAnchor.constraint(equalTo: layerPage.bottomAnchor, constant: -10),
+            layerBoardBottom!,
         ])
         layerPage.isHidden = true
+        updateLayerBar()
+    }
+
+    private var layerBoardBottom: NSLayoutConstraint?
+
+    /// The base layer showing, as edited so far; nil on APP.
+    private var shownBaseLayer: BaseLayer? {
+        guard let layer = layers.layers.first(where: { $0.name == shownLayer }), !layer.host else { return nil }
+        return layerDrafts[layer.name] ?? layer
+    }
+
+    /// Changes a layer's draft, undoably. A draft that's back to the file's layer is dropped, so it isn't unsaved.
+    private func editLayer(_ name: String, _ action: String, _ edit: (inout BaseLayer) -> Void) {
+        guard let original = layers.layers.first(where: { $0.name == name }) else { return }
+        var layer = layerDrafts[name] ?? original
+        edit(&layer)
+        setLayerDraft(name, layer, action: action)
+    }
+
+    private func setLayerDraft(_ name: String, _ layer: BaseLayer?, action: String) {
+        let before = layerDrafts[name]
+        let original = layers.layers.first { $0.name == name }
+        layerDrafts[name] = layer == original ? nil : layer
+        layerGuardShown = false
+        layerMessageIsProblem = false
+        undo.registerUndo(withTarget: self) { target in target.setLayerDraft(name, before, action: action) }
+        undo.setActionName(action)
+        if name == shownLayer, let shown = shownBaseLayer { layerBoard.shown = shown }
+        updateLayerBar()
+    }
+
+    /// The bar's message and buttons, and the picker's marks on the layers with unsaved changes.
+    private func updateLayerBar() {
+        let dirty = !layerDrafts.isEmpty
+        layerSave.isEnabled = dirty
+        layerSave.wantsAttention = dirty
+        layerDiscard.isEnabled = dirty
+        if let picker = layerPicker {
+            for (i, name) in layerNames.enumerated() where i < picker.segmentCount {
+                let title = name.hasPrefix("_") ? String(name.dropFirst()) : name
+                picker.setLabel(layerDrafts[name] == nil ? title : title + " •", forSegment: i)
+            }
+            picker.invalidateIntrinsicContentSize()
+        }
+        if layerMessageIsProblem { return } // a save's result or problem stays until the next change
+        let edited = layerDrafts.keys.sorted().map { $0.hasPrefix("_") ? String($0.dropFirst()) : $0 }
+        if layersStale {
+            sayLayers("layers.json changed on disk under your changes. Discard them to load it.", problem: true)
+        } else if dirty {
+            sayLayers("Unsaved changes on \(edited.joined(separator: ", ")).", problem: false)
+        } else if layers.changedSinceBuild {
+            sayLayers("Changed since the last build: not on the keyboard until build.sh builds and flashes it (bump VERSION and add a release.md entry first).",
+                      problem: false, notice: true)
+        } else {
+            sayLayers("", problem: false)
+        }
+    }
+
+    private var layerMessageIsProblem = false
+
+    private func sayLayers(_ text: String, problem: Bool, notice: Bool = false) {
+        layerMessage.stringValue = text
+        layerMessage.toolTip = text.isEmpty ? nil : text
+        layerMessage.font = Theme.label
+        layerMessage.textColor = problem ? Theme.problem : notice ? Theme.text : Theme.secondaryText
+    }
+
+    @objc private func saveLayersClicked() { saveLayers() }
+
+    /// Writes the drafts to layers.json. Warns once first if no key would be QK_BOOT or reach _MGMT any more.
+    @discardableResult
+    private func saveLayers() -> Bool {
+        guard !layerDrafts.isEmpty else { return false }
+        layerMessageIsProblem = false
+        if layersStale {
+            updateLayerBar()
+            return false
+        }
+        let all = layers.layers.map { layerDrafts[$0.name] ?? $0 }.filter { !$0.host }
+        let cells = all.flatMap { $0.keys + $0.encoders.flatMap { $0 } }
+        var missing: [String] = []
+        if !cells.contains(where: { $0.contains("QK_BOOT") }) { missing.append("no key is QK_BOOT") }
+        if !cells.contains(where: { $0.contains("_MGMT") }) { missing.append("no key reaches _MGMT") }
+        if !missing.isEmpty, !layerGuardShown {
+            layerGuardShown = true
+            sayLayers("After this change \(missing.joined(separator: " and ")). Save again to save anyway.", problem: true)
+            layerMessageIsProblem = true
+            return false
+        }
+        do {
+            try layers.save(layerDrafts)
+        } catch {
+            sayLayers("Not saved: \(error.localizedDescription)", problem: true)
+            layerMessageIsProblem = true
+            return false
+        }
+        layerDrafts = [:]
+        layerGuardShown = false
+        // Undo after a save brings the change back as an unsaved one, against the file as it is now
+        showLayer(shownLayer)
+        sayLayers("Saved layers.json and layers.c. Not on the keyboard until build.sh builds and flashes it (bump VERSION and add a release.md entry first).",
+                  problem: false, notice: true)
+        layerMessageIsProblem = true // keep this message until the next change
+        return true
+    }
+
+    @objc private func discardLayers() {
+        guard !layerDrafts.isEmpty else { return }
+        let drafts = layerDrafts
+        layerDrafts = [:]
+        layersStale = false
+        layerMessageIsProblem = false
+        layerEditor.close()
+        undo.registerUndo(withTarget: self) { target in
+            target.layerDrafts = drafts
+            target.showLayer(target.shownLayer)
+        }
+        undo.setActionName("Discard Layer Changes")
+        layers.reloadIfChanged()
+        showLayer(shownLayer)
     }
 
     /// Rereads layers.json if it (or the repo setting) changed, and rebuilds the picker and the page.
@@ -500,6 +667,11 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             ?? "The keyboard's layers: APP is the app profiles; the others are the firmware's, from layers.json"
 
         if changed { forms.values.forEach { $0.bottomLayer = layers.layers.first { !$0.host } } }
+        if changed, !layerDrafts.isEmpty { layersStale = true }
+        if changed, let repo = FirmwareRepo.url {
+            layerEditor.keymap = KeymapNames(repo: repo)
+            layerEditor.colours = layers.colours
+        }
         if changed || !names.contains(shownLayer) { showLayer(names.contains(shownLayer) ? shownLayer : Self.appLayer) }
         else { layerPicker?.selectedSegment = layerNames.firstIndex(of: shownLayer) ?? 0 }
     }
@@ -520,17 +692,20 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             form?.closeSlotEditor()
             form?.stopRecording()
         }
+        layerEditor.close()
         profileViews.forEach { $0.isHidden = !isApp }
         profileBarViews.forEach { $0.isHidden = !isApp }
         layerPage.isHidden = isApp
         guard let layer, !isApp else { return }
         layerBoard.colours = layers.colours
         layerBoard.below = layers.layers.first { !$0.host }
-        layerBoard.shown = layer
+        layerBoard.below = layerDrafts[layerBoard.below?.name ?? ""] ?? layerBoard.below
+        layerBoard.shown = layerDrafts[layer.name] ?? layer
         let file = FirmwareRepo.layersFile.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "layers.json"
         let below = layerBoard.below.flatMap { $0.name == layer.name ? nil : $0.title }
-        layerNote.stringValue = "\(layer.title), from \(file). Read-only for now: change it there and build with build.sh."
+        layerNote.stringValue = "\(layer.title), from \(file). Click a key, dpad or encoder to change it."
             + (below.map { " Faint labels are transparent keys, showing \($0)'s." } ?? "")
+        updateLayerBar()
     }
 
     /// The look's list colours and fonts; the rows and editors restyle themselves on the reload and their own notice.
@@ -540,6 +715,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         message.font = Theme.label
         layerNote.font = Theme.label
         layerNote.textColor = Theme.secondaryText
+        layerMessage.font = Theme.label
         layerBoard.needsDisplay = true
         table.style = Theme.isPixel ? .plain : .sourceList
         table.backgroundColor = Theme.isPixel ? Theme.sidebarBackground : sourceListBackground ?? table.backgroundColor
@@ -555,8 +731,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let tableFocused = window?.firstResponder === table
         switch (mods, key) {
         case (.command, "n"): addProfile()
-        case (.command, "s"): saveClicked()
-        case (.command, "."): discard()
+        case (.command, "s"): if layerPage.isHidden { saveClicked() } else { saveLayers() }
+        case (.command, "."): if layerPage.isHidden { discard() } else { discardLayers() }
         case ([.command, .option], "r"): revertToPrevious()
         case (.command, "d"): selectedName.map(duplicate)
         case (.command, "f"): window?.makeFirstResponder(search)
