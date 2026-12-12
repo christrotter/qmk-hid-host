@@ -1,7 +1,6 @@
 import AppKit
 
-/// The board view of a profile: the controls the editor can set (the keyboard's left dpad, its six encoders and the
-/// foot pedals), drawn as 8-bit pixel art in the Theme's colours. Each control shows whether the profile sets it and
+/// The foot pedals of a profile (the keyboard itself is LayerBoardView's), drawn as 8-bit pixel art in the Theme's colours. Each control shows whether the profile sets it and
 /// its LED colour; clicking one, or pressing it through accessibility, asks `onSelect` to open its editor, which
 /// ProfileForm shows in a popover. Pointing at one shows what it does.
 final class BoardView: NSView, NSViewToolTipOwner {
@@ -10,6 +9,8 @@ final class BoardView: NSView, NSViewToolTipOwner {
         var set: Bool
         var led: NSColor?
         var summary: String
+        var label = "" // short, for the keyboard's board: what it does, or without a profile what it does then
+        var named = false // the label is a name the profile gave it (a ring's), so not faint even when nothing's set
     }
 
     private enum Shape {
@@ -47,7 +48,7 @@ final class BoardView: NSView, NSViewToolTipOwner {
         super.init(frame: frame)
         layOut()
         setAccessibilityRole(.group)
-        setAccessibilityLabel("Board: the controls this profile can set")
+        setAccessibilityLabel("Pedals: the pedal controls this profile can set")
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -57,52 +58,22 @@ final class BoardView: NSView, NSViewToolTipOwner {
 
     // MARK: layout
 
-    /// Two rows: the keyboard's halves side by side (the left dpad and three encoders, then the right's three), and the
-    /// two pedals under them, centred.
+    /// The two pedals side by side. (Until 2026-12-12 the keyboard's left dpad and six encoders were drawn above them;
+    /// now the whole keyboard is LayerBoardView.)
     private func layOut() {
-        let labelWidth: CGFloat = 60
         let dpadSide = 3 * cell + 4 * p
-        func knobs(_ side: String, _ prefix: String, x: CGFloat) {
-            for (i, (name, label)) in [("TOP_UPPER", "upper"), ("TOP_LOWER", "lower"), ("RING", "ring")].enumerated() {
-                let slot = "\(prefix)_\(name)"
-                controls.append(Control(slot: slot, help: title(slot), shape: .knob,
-                                        frame: NSRect(x: x, y: captionHeight + CGFloat(i) * step, width: cell, height: cell), caption: label))
-            }
-        }
-
-        captions.append(("LEFT HALF", NSPoint(x: 0, y: 0)))
-        let dpad: [(String, Shape, CGFloat, CGFloat)] = [
-            ("L_DPAD_UP", .arrow(up: true, right: false, down: false), 1, 0),
-            ("L_DPAD_LEFT", .arrow(up: false, right: false, down: false), 0, 1),
-            ("L_DPAD_PRESS", .press, 1, 1),
-            ("L_DPAD_RIGHT", .arrow(up: false, right: true, down: false), 2, 1),
-            ("L_DPAD_DOWN", .arrow(up: false, right: false, down: true), 1, 2),
-        ]
-        for (slot, shape, col, row) in dpad {
-            controls.append(Control(slot: slot, help: title(slot), shape: shape,
-                                    frame: NSRect(x: col * step, y: captionHeight + row * step, width: cell, height: cell), caption: nil))
-        }
-        let leftKnobsX = dpadSide + 6 * p
-        knobs("Left", "L", x: leftKnobsX)
-        let rightX = leftKnobsX + cell + 2 * p + labelWidth + 12 * p
-        captions.append(("RIGHT HALF", NSPoint(x: rightX, y: 0)))
-        knobs("Right", "R", x: rightX)
-        let width = rightX + cell + 2 * p + labelWidth
-
-        let pedalsY = captionHeight + dpadSide + 8 * p
         let footGap = 8 * p
-        let pedalsX = ((width - (2 * dpadSide + footGap)) / 2).rounded(.down)
         for (i, (side, prefix)) in [("LEFT FOOT", "PEDAL_L"), ("RIGHT FOOT", "PEDAL_R")].enumerated() {
-            let x = pedalsX + CGFloat(i) * (dpadSide + footGap)
-            captions.append((side, NSPoint(x: x, y: pedalsY)))
+            let x = CGFloat(i) * (dpadSide + footGap)
+            captions.append((side, NSPoint(x: x, y: 0)))
             for (name, label, col, row) in [("TOE", "TOE", 1, 0), ("LEFT", "L", 0, 1), ("RIGHT", "R", 2, 1), ("BALL", "BALL", 1, 2)] as [(String, String, CGFloat, CGFloat)] {
                 let slot = "\(prefix)_\(name)"
                 controls.append(Control(slot: slot, help: title(slot), shape: .pad(label),
-                                        frame: NSRect(x: x + col * step, y: pedalsY + captionHeight + row * step, width: cell, height: cell),
+                                        frame: NSRect(x: x + col * step, y: captionHeight + row * step, width: cell, height: cell),
                                         caption: nil))
             }
         }
-        size = NSSize(width: width, height: pedalsY + captionHeight + dpadSide)
+        size = NSSize(width: 2 * dpadSide + footGap, height: captionHeight + dpadSide)
 
         elements = controls.map { control in
             let element = ControlElement()

@@ -7,34 +7,69 @@ import AppKit
 struct Slot {
     let name: String      // as in profiles.json
     let title: String     // shown in the editor
-    let base: String      // what the control does without a profile
+    let base: String      // what the control does without a profile; "" for a key: the bottom layer's, from layers.json
     let encoder: Bool     // encoders take ccw and cw, a colour for each (ccwLed, cwLed) and their own (led); keys take keycode and led
     var pedal = false     // a foot pedal (arcpedals_mk2): plain QMK keycodes only, since the keyboard's own are its own
+    var layoutIndex: Int? = nil // a key's place in the keymap's LAYOUT, for the board and layers.json
+    var led = true        // the firmware shows a profile's colour on it: the dpads and encoders, not (yet) other keys
 }
 
-/// The controls the first iteration's editor offers (app-profiles.md, "First iteration").
-let editorSlots: [Slot] = [
-    Slot(name: "L_DPAD_UP", title: "Left dpad up", base: "Superwhisper", encoder: false),
-    Slot(name: "L_DPAD_RIGHT", title: "Left dpad right", base: "Esc", encoder: false),
-    Slot(name: "L_DPAD_DOWN", title: "Left dpad down", base: "oneshot shift", encoder: false),
-    Slot(name: "L_DPAD_LEFT", title: "Left dpad left", base: "Spotlight", encoder: false),
-    Slot(name: "L_DPAD_PRESS", title: "Left dpad press", base: "nothing", encoder: false),
-    Slot(name: "L_TOP_LOWER", title: "Left top encoder, lower", base: "app switcher", encoder: true),
-    Slot(name: "L_TOP_UPPER", title: "Left top encoder, upper", base: "previous / next track", encoder: true),
-    Slot(name: "L_RING", title: "Left ring", base: "volume", encoder: true),
-    Slot(name: "R_TOP_LOWER", title: "Right top encoder, lower", base: "Chrome tabs", encoder: true),
-    Slot(name: "R_TOP_UPPER", title: "Right top encoder, upper", base: "page down / up", encoder: true),
-    Slot(name: "R_RING", title: "Right ring", base: "app switcher", encoder: true),
-    // the pedals' base layer (arcpedals_mk2 keymap.c, _SCROLL); host's PEDAL_SLOTS in src/profiles/mod.rs
-    Slot(name: "PEDAL_L_LEFT", title: "Left foot, left", base: "left click", encoder: false, pedal: true),
-    Slot(name: "PEDAL_L_TOE", title: "Left foot, toe", base: "scroll down", encoder: false, pedal: true),
-    Slot(name: "PEDAL_L_BALL", title: "Left foot, ball", base: "next pedal layer", encoder: false, pedal: true),
-    Slot(name: "PEDAL_L_RIGHT", title: "Left foot, right", base: "scroll right", encoder: false, pedal: true),
-    Slot(name: "PEDAL_R_LEFT", title: "Right foot, left", base: "scroll left", encoder: false, pedal: true),
-    Slot(name: "PEDAL_R_TOE", title: "Right foot, toe", base: "scroll up", encoder: false, pedal: true),
-    Slot(name: "PEDAL_R_BALL", title: "Right foot, ball", base: "next pedal layer", encoder: false, pedal: true),
-    Slot(name: "PEDAL_R_RIGHT", title: "Right foot, right", base: "middle click", encoder: false, pedal: true),
-]
+/// Every control a profile can set (app-profiles.md, "Formats"): every key, by its place in the keymap's LAYOUT, the
+/// dpads, the encoders and the pedals. The host's names are the same (`key_slot` and `ENCODERS` in src/profiles/mod.rs).
+let editorSlots: [Slot] = {
+    var slots: [Slot] = []
+    func side(_ left: Bool) -> String { left ? "Left" : "Right" }
+    // the keywell: L_R1_C1..R_R4_C6, rows top to bottom, columns left to right across the board
+    for row in 1...4 {
+        for col in 1...12 {
+            let left = col <= 6
+            let c = left ? col : col - 6
+            slots.append(Slot(name: "\(left ? "L" : "R")_R\(row)_C\(c)", title: "\(side(left)) row \(row), column \(c)", base: "",
+                              encoder: false, layoutIndex: (row - 1) * 12 + col - 1, led: false))
+        }
+    }
+    for (left, first) in [(true, 48), (false, 53)] {
+        for n in 1...5 {
+            slots.append(Slot(name: "\(left ? "L" : "R")_THUMB_\(n)", title: "\(side(left)) thumb \(n)", base: "", encoder: false,
+                              layoutIndex: first + n - 1, led: false))
+        }
+    }
+    for (left, first) in [(true, 58), (false, 61)] {
+        for n in 1...3 {
+            slots.append(Slot(name: "\(left ? "L" : "R")_PADDLE_\(n)", title: "\(side(left)) paddle \(n)", base: "", encoder: false,
+                              layoutIndex: first + n - 1, led: false))
+        }
+    }
+    // the dpads, in LAYOUT's order (up, right, down, left, press); the left's bases as the first editor described them
+    let leftBases = ["Superwhisper", "Esc", "oneshot shift", "Spotlight", "nothing"]
+    for (left, first) in [(true, 64), (false, 69)] {
+        for (i, direction) in ["up", "right", "down", "left", "press"].enumerated() {
+            slots.append(Slot(name: "\(left ? "L" : "R")_DPAD_\(direction.uppercased())", title: "\(side(left)) dpad \(direction)",
+                              base: left ? leftBases[i] : "", encoder: false, layoutIndex: first + i, led: direction != "press"))
+        }
+    }
+    slots += [
+        Slot(name: "L_TOP_LOWER", title: "Left top encoder, lower", base: "app switcher", encoder: true),
+        Slot(name: "L_TOP_UPPER", title: "Left top encoder, upper", base: "previous / next track", encoder: true),
+        Slot(name: "L_RING", title: "Left ring", base: "volume", encoder: true),
+        Slot(name: "R_TOP_LOWER", title: "Right top encoder, lower", base: "Chrome tabs", encoder: true),
+        Slot(name: "R_TOP_UPPER", title: "Right top encoder, upper", base: "page down / up", encoder: true),
+        Slot(name: "R_RING", title: "Right ring", base: "app switcher", encoder: true),
+        // the pedals' base layer (arcpedals_mk2 keymap.c, _SCROLL); host's PEDAL_SLOTS in src/profiles/mod.rs
+        Slot(name: "PEDAL_L_LEFT", title: "Left foot, left", base: "left click", encoder: false, pedal: true),
+        Slot(name: "PEDAL_L_TOE", title: "Left foot, toe", base: "scroll down", encoder: false, pedal: true),
+        Slot(name: "PEDAL_L_BALL", title: "Left foot, ball", base: "next pedal layer", encoder: false, pedal: true),
+        Slot(name: "PEDAL_L_RIGHT", title: "Left foot, right", base: "scroll right", encoder: false, pedal: true),
+        Slot(name: "PEDAL_R_LEFT", title: "Right foot, left", base: "scroll left", encoder: false, pedal: true),
+        Slot(name: "PEDAL_R_TOE", title: "Right foot, toe", base: "scroll up", encoder: false, pedal: true),
+        Slot(name: "PEDAL_R_BALL", title: "Right foot, ball", base: "next pedal layer", encoder: false, pedal: true),
+        Slot(name: "PEDAL_R_RIGHT", title: "Right foot, right", base: "middle click", encoder: false, pedal: true),
+    ]
+    return slots
+}()
+
+/// The slot a key in the keymap's LAYOUT is, by its index there.
+let slotForLayoutIndex: [Int: String] = Dictionary(uniqueKeysWithValues: editorSlots.compactMap { s in s.layoutIndex.map { ($0, s.name) } })
 
 /// What a pedal can do besides a shortcut: mouse keys, and modifiers held while the pedal is down.
 let pedalKeycodes: [(String, String)] = [

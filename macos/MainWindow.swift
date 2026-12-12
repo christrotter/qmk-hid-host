@@ -43,7 +43,7 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
 
         var title: String {
             switch self {
-            case .profiles: return "App Profiles"
+            case .profiles: return "Keyboard"
             case .backup: return "Backup History"
             case .host: return "Host"
             case .logs: return "Logs"

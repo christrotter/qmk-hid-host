@@ -12,6 +12,9 @@ final class SettingsWindow: NSObject, TabPage {
     private let appearance = ThemedSegmentedControl(labels: Theme.Appearance.allCases.map(\.title), trackingMode: .selectOne,
                                                 target: nil, action: nil)
     private var labels: [NSTextField] = []
+    private let repoPath = NSTextField(labelWithString: "")
+    private let repoNote = NSTextField(labelWithString: "")
+    private let chooseRepo = ThemedButton(title: "Choose…", target: nil, action: nil)
 
     func willShow() { refresh() }
 
@@ -32,12 +35,22 @@ final class SettingsWindow: NSObject, TabPage {
         }
         let palette = NSStackView(views: [swatches, paletteNote])
         palette.spacing = 8
+        chooseRepo.target = self
+        chooseRepo.action = #selector(chooseRepoClicked)
+        chooseRepo.toolTip = "The qmk_firmware folder with the arcboard_mk22 keyboard: the Keyboard tab reads its layers from there"
+        repoPath.lineBreakMode = .byTruncatingMiddle
+        repoPath.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        let repo = NSStackView(views: [repoPath, chooseRepo])
+        repo.spacing = 8
         let grid = NSGridView(views: [
             [label("Look"), look],
             [NSGridCell.emptyContentView, match],
             [NSGridCell.emptyContentView, palette],
             [label("Appearance"), appearance],
+            [label("Firmware repo"), repo],
+            [NSGridCell.emptyContentView, repoNote],
         ])
+        grid.row(at: 4).topPadding = 8
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
         grid.row(at: 2).rowAlignment = .none
@@ -77,6 +90,26 @@ final class SettingsWindow: NSObject, TabPage {
         paletteNote.textColor = Theme.secondaryText
         paletteNote.font = Theme.isPixel ? Theme.small : .systemFont(ofSize: NSFont.smallSystemFontSize)
         swatches.colours = Theme.keyboardColours
+        repoPath.stringValue = FirmwareRepo.url.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "not set"
+        repoPath.font = Theme.label
+        repoPath.textColor = Theme.text
+        repoNote.stringValue = FirmwareRepo.problem ?? "The Keyboard tab's layers come from its layers.json."
+        repoNote.textColor = FirmwareRepo.problem == nil ? Theme.secondaryText : Theme.problem
+        repoNote.font = paletteNote.font
+    }
+
+    @objc private func chooseRepoClicked() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.message = "Choose your qmk_firmware folder"
+        panel.directoryURL = FirmwareRepo.url
+        guard let window = view.window else { return }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            FirmwareRepo.url = url
+            self?.refresh()
+        }
     }
 
     @objc private func lookChanged() {

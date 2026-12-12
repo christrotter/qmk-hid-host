@@ -36,6 +36,35 @@ const KEY_SLOTS: &[(&str, u8)] = &[
     ("R_DPAD_LEFT", 126),
     ("R_DPAD_PRESS", 130),
 ];
+
+/// A key's slot by name: the dpads above, or any other key by its place in the keymap's LAYOUT (keyboard.json), named
+/// in the keymap's reading order: `L_R1_C1`..`L_R4_C6` and `R_R1_C1`..`R_R4_C6` (rows top to bottom, columns left to
+/// right across the board, so the right half's C1 is its inner column), `L_THUMB_1`..`5` and `R_THUMB_1`..`5` (1 is
+/// Backspace / Space, then round the trackball), `L_PADDLE_1`..`3` and `R_PADDLE_1`..`3` (LAYOUT's order). The editor's
+/// list (`editorSlots` in macos/Profiles.swift) uses the same names.
+fn key_slot(name: &str) -> Option<u8> {
+    if let Some((_, slot)) = KEY_SLOTS.iter().find(|(n, _)| *n == name) {
+        return Some(*slot);
+    }
+    let at = |row: u8, col: u8| Some(row * 6 + col);
+    let (left, rest) = match name.split_at_checked(2)? {
+        ("L_", rest) => (true, rest),
+        ("R_", rest) => (false, rest),
+        _ => return None,
+    };
+    let number = |text: &str, max: u8| text.parse::<u8>().ok().filter(|n| (1..=max).contains(n));
+    if let Some(n) = rest.strip_prefix("THUMB_").and_then(|t| number(t, 5)) {
+        return at(if left { 0 } else { 11 }, n - 1);
+    }
+    if let Some(n) = rest.strip_prefix("PADDLE_").and_then(|t| number(t, 3)) {
+        return if left { at(10 - n, 4) } else { at(17 + n, 3) };
+    }
+    let (row, col) = rest.strip_prefix('R')?.split_once("_C")?;
+    let (row, col) = (number(row, 4)?, number(col, 6)?);
+    // LAYOUT's top row is matrix row 4 on the left and 15 on the right; the right half's columns run 5 to 0
+    if left { at(5 - row, col - 1) } else { at(16 - row, 6 - col) }
+}
+
 const ENCODERS: &[&str] = &["L_TOP_LOWER", "L_TOP_UPPER", "L_RING", "R_TOP_LOWER", "R_TOP_UPPER", "R_RING"];
 // an encoder's own colour (its leds while still, firmware 5.9.0) is slot 0xF0 + index; its turn colours ride on the
 // direction slots' leds
@@ -123,6 +152,8 @@ struct SlotSpec {
     ccw_led: Option<ColourSpec>,
     #[serde(rename = "cwLed")]
     cw_led: Option<ColourSpec>,
+    // an encoder's name on the menu-bar app's board ("volume"), kept for the editor; the keyboard isn't sent it
+    label: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -259,7 +290,7 @@ fn entry(slot: u8, keycode: u16, led: (u8, u8)) -> [u8; 8] {
 // one slot's entries: a key gives one, an encoder one per direction it sets
 fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<Vec<[u8; 8]>, String> {
     let led = spec.led.as_ref().map(colour).transpose()?.unwrap_or(NO_COLOUR);
-    let key = KEY_SLOTS.iter().find(|(n, _)| *n == name).map(|(_, s)| (*s, custom));
+    let key = key_slot(name).map(|s| (s, custom));
     let no_custom = CustomKeycodes::new();
     let pedal = PEDAL_SLOTS.iter().find(|(n, _)| *n == name).map(|(_, s)| (*s, &no_custom));
     if let Some((slot, custom)) = key.or(pedal) {
@@ -289,8 +320,8 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
         if spec.led.is_some() {
             entries.push(entry(ENCODER_LED_FIRST + index as u8, KC_TRNS, led));
         }
-        if entries.is_empty() {
-            return Err("needs ccw, cw or a led".into());
+        if entries.is_empty() && spec.label.is_none() {
+            return Err("needs ccw, cw, a led or a label".into());
         }
         return Ok(entries);
     }
@@ -490,6 +521,7 @@ mod tests {
             led: Some(ColourSpec::Name("WHITE".into())),
             ccw_led: None,
             cw_led: None,
+            label: None,
         };
         assert_eq!(slot_entries("PEDAL_L_TOE", &spec("KC_LGUI"), &custom), Ok(vec![[0xE1, 1, 0x00, 0xE3, 0, 0, 0, 0]]));
         assert_eq!(slot_entries("PEDAL_R_RIGHT", &spec("MS_BTN3"), &custom), Ok(vec![[0xE7, 1, 0x00, 0xD3, 0, 0, 0, 0]]));
@@ -503,17 +535,53 @@ mod tests {
     fn encoder_colours() {
         let none = CustomKeycodes::new();
         let name = |n: &str| Some(ColourSpec::Name(n.into()));
-        let spec = SlotSpec { keycode: None, ccw: None, cw: Some("KC_VOLU".into()), led: name("GREEN"), ccw_led: name("RED"), cw_led: name("CYAN") };
+        let spec = SlotSpec { keycode: None, ccw: None, cw: Some("KC_VOLU".into()), led: name("GREEN"), ccw_led: name("RED"), cw_led: name("CYAN"), label: None };
         assert_eq!(
             slot_entries("L_RING", &spec, &none),
             Ok(vec![[0x94, 1, 0x00, 0x01, 0, 0, 0, 255], [0x95, 1, 0x00, 0xA9, 0, 0, 128, 255], [0xF2, 1, 0x00, 0x01, 0, 0, 85, 255]])
         );
-        let still_only = SlotSpec { keycode: None, ccw: None, cw: None, led: name("WHITE"), ccw_led: None, cw_led: None };
+        let still_only = SlotSpec { keycode: None, ccw: None, cw: None, led: name("WHITE"), ccw_led: None, cw_led: None, label: None };
         assert_eq!(slot_entries("R_RING", &still_only, &none), Ok(vec![[0xF5, 1, 0x00, 0x01, 0, 0, 0, 0]]));
-        let nothing = SlotSpec { keycode: None, ccw: None, cw: None, led: None, ccw_led: None, cw_led: None };
+        let nothing = SlotSpec { keycode: None, ccw: None, cw: None, led: None, ccw_led: None, cw_led: None, label: None };
         assert!(slot_entries("R_RING", &nothing, &none).is_err());
-        let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None };
+        // a label only names the encoder on the editor's board: nothing to send, and not an error
+        let named = SlotSpec { label: Some("volume".into()), ..nothing };
+        assert_eq!(slot_entries("R_RING", &named, &none), Ok(vec![]));
+        let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None, label: None };
         assert!(slot_entries("L_DPAD_UP", &key_turn, &none).is_err());
+    }
+
+    // every key in keyboard.json's LAYOUT, by name, at its matrix row * 6 + column
+    #[test]
+    fn key_slot_names() {
+        // LAYOUT's matrix positions, in its order (keyboard.json, 2026-12-12)
+        let layout: [(u8, u8); 64] = [
+            (4, 0), (4, 1), (4, 2), (4, 3), (4, 4), (4, 5), (15, 5), (15, 4), (15, 3), (15, 2), (15, 1), (15, 0),
+            (3, 0), (3, 1), (3, 2), (3, 3), (3, 4), (3, 5), (14, 5), (14, 4), (14, 3), (14, 2), (14, 1), (14, 0),
+            (2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5), (13, 5), (13, 4), (13, 3), (13, 2), (13, 1), (13, 0),
+            (1, 0), (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (12, 5), (12, 4), (12, 3), (12, 2), (12, 1), (12, 0),
+            (0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (11, 0), (11, 1), (11, 2), (11, 3), (11, 4),
+            (9, 4), (8, 4), (7, 4), (18, 3), (19, 3), (20, 3),
+        ];
+        let mut names = vec![];
+        for row in 1..=4 {
+            for col in 1..=12 {
+                names.push(if col <= 6 { format!("L_R{row}_C{col}") } else { format!("R_R{row}_C{}", col - 6) });
+            }
+        }
+        for side in ["L", "R"] {
+            (1..=5).for_each(|n| names.push(format!("{side}_THUMB_{n}")));
+        }
+        for side in ["L", "R"] {
+            (1..=3).for_each(|n| names.push(format!("{side}_PADDLE_{n}")));
+        }
+        for (name, (row, col)) in names.iter().zip(layout) {
+            assert_eq!(key_slot(name), Some(row * 6 + col), "{name}");
+        }
+        assert_eq!(key_slot("L_DPAD_UP"), Some(61));
+        for bad in ["L_R0_C1", "L_R5_C1", "R_R1_C7", "L_THUMB_6", "R_PADDLE_0", "X_R1_C1", "L_R1C1", "L_"] {
+            assert_eq!(key_slot(bad), None, "{bad}");
+        }
     }
 
     #[test]

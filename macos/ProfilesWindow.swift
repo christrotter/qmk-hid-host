@@ -171,6 +171,19 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     // which holds the tabs (and in 8-bit isn't there: macOS 26 puts toolbar buttons on glass capsules that can't be
     // turned off)
     private let topBar = NSStackView()
+    private var profileBarViews: [NSView] = [] // search, +, −, Edit as JSON…: only on the APP layer
+    // the layer picker, at the left of the top bar: APP is the profiles (the list and the editor), any other layer the
+    // whole board read-only from the firmware repo's layers.json (step 4b)
+    private let layers = BaseLayers()
+    private var layerPicker: ThemedSegmentedControl?
+    private var layerNames: [String] = []
+    private static let layerKey = "keyboardLayer"
+    private static let appLayer = "_APP"
+    private var shownLayer = UserDefaults.standard.string(forKey: layerKey) ?? appLayer
+    private let layerPage = NSView()
+    private let layerBoard = LayerBoardView()
+    private let layerNote = NSTextField(wrappingLabelWithString: "")
+    private var profileViews: [NSView] = [] // the split, the rule and the save section
     private var split: NSSplitView?
     private var dividerPlaced = false
     private let backupBar: BackupBar
@@ -216,6 +229,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// Shows the tab on the profile of the app that was in front (the one marked IN USE), if it has one.
     func showInUse() {
         show()
+        showLayer(Self.appLayer)
         // Chrome's tab is only asked for while the window is open, so ask now for a site's profile
         if lastFront.bundleId == chromeBundleId, lastFront.domain == nil { lastFront.domain = activeChromeDomain() }
         if let name = liveName() { select(name) }
@@ -235,6 +249,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func willShow() {
         buildIfNeeded()
         if loadedAt == nil || (file.modified != loadedAt && !hasUnsavedChanges) { reloadFromFile() }
+        reloadLayers()
     }
 
     func didShow() {
@@ -246,7 +261,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
-    func windowDidBecomeKey() { reloadIfChanged() }
+    func windowDidBecomeKey() {
+        reloadIfChanged()
+        reloadLayers()
+    }
 
     // another tab, or the window closing: unsaved edits stay, and only quitting asks
     func didHide() {
@@ -404,6 +422,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         rule.topAnchor.constraint(equalTo: split.bottomAnchor).isActive = true
         bottom.topAnchor.constraint(equalTo: rule.bottomAnchor).isActive = true
         bottom.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
+        profileViews = [split, rule, bottom]
+        buildLayerPage(in: root)
         self.root = root
         detail.topAnchor.constraint(equalTo: detailScroll.contentView.topAnchor).isActive = true
         detail.leadingAnchor.constraint(equalTo: detailScroll.contentView.leadingAnchor).isActive = true
@@ -432,7 +452,85 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         topBar.edgeInsets = NSEdgeInsets(top: 6, left: Theme.windowInset, bottom: 4, right: Theme.windowInset)
         for v in [search, add, delete] as [NSView] { topBar.addView(v, in: .center) }
         topBar.addView(json, in: .trailing)
+        profileBarViews = [search, add, delete, json]
         topBar.heightAnchor.constraint(equalToConstant: 38).isActive = true
+    }
+
+    // MARK: layers
+
+    /// The page a base layer shows instead of the profiles: a line on where it comes from, and the board.
+    private func buildLayerPage(in root: NSView) {
+        layerNote.textColor = Theme.secondaryText
+        layerBoard.translatesAutoresizingMaskIntoConstraints = false
+        layerNote.translatesAutoresizingMaskIntoConstraints = false
+        layerPage.translatesAutoresizingMaskIntoConstraints = false
+        layerPage.addSubview(layerNote)
+        layerPage.addSubview(layerBoard)
+        root.addSubview(layerPage)
+        NSLayoutConstraint.activate([
+            layerPage.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            layerPage.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            layerPage.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            layerPage.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            layerNote.topAnchor.constraint(equalTo: layerPage.topAnchor, constant: 8),
+            layerNote.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
+            layerNote.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
+            layerBoard.topAnchor.constraint(equalTo: layerNote.bottomAnchor, constant: 8),
+            layerBoard.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: 10),
+            layerBoard.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -10),
+            layerBoard.bottomAnchor.constraint(equalTo: layerPage.bottomAnchor, constant: -10),
+        ])
+        layerPage.isHidden = true
+    }
+
+    /// Rereads layers.json if it (or the repo setting) changed, and rebuilds the picker and the page.
+    private func reloadLayers() {
+        guard root != nil else { return }
+        let changed = layers.reloadIfChanged()
+        let names = layers.layers.isEmpty ? [Self.appLayer] : layers.layers.map(\.name)
+        if names != layerNames || layerPicker == nil {
+            layerNames = names
+            layerPicker.map { topBar.removeView($0) }
+            let picker = ThemedSegmentedControl(labels: names.map { $0.hasPrefix("_") ? String($0.dropFirst()) : $0 },
+                                                trackingMode: .selectOne, target: self, action: #selector(layerPicked))
+            topBar.insertView(picker, at: 0, in: .leading)
+            layerPicker = picker
+        }
+        layerPicker?.toolTip = layers.problem.map { "Only APP: \($0)" }
+            ?? "The keyboard's layers: APP is the app profiles; the others are the firmware's, from layers.json"
+
+        if changed { forms.values.forEach { $0.bottomLayer = layers.layers.first { !$0.host } } }
+        if changed || !names.contains(shownLayer) { showLayer(names.contains(shownLayer) ? shownLayer : Self.appLayer) }
+        else { layerPicker?.selectedSegment = layerNames.firstIndex(of: shownLayer) ?? 0 }
+    }
+
+    @objc private func layerPicked() {
+        guard let picker = layerPicker, layerNames.indices.contains(picker.selectedSegment) else { return }
+        showLayer(layerNames[picker.selectedSegment])
+    }
+
+    /// Shows a layer: APP, the profiles; another, its board.
+    private func showLayer(_ name: String) {
+        shownLayer = name
+        UserDefaults.standard.set(name, forKey: Self.layerKey)
+        layerPicker?.selectedSegment = layerNames.firstIndex(of: name) ?? 0
+        let layer = layers.layers.first { $0.name == name }
+        let isApp = layer == nil || layer!.host
+        if !isApp {
+            form?.closeSlotEditor()
+            form?.stopRecording()
+        }
+        profileViews.forEach { $0.isHidden = !isApp }
+        profileBarViews.forEach { $0.isHidden = !isApp }
+        layerPage.isHidden = isApp
+        guard let layer, !isApp else { return }
+        layerBoard.colours = layers.colours
+        layerBoard.below = layers.layers.first { !$0.host }
+        layerBoard.shown = layer
+        let file = FirmwareRepo.layersFile.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "layers.json"
+        let below = layerBoard.below.flatMap { $0.name == layer.name ? nil : $0.title }
+        layerNote.stringValue = "\(layer.title), from \(file). Read-only for now: change it there and build with build.sh."
+            + (below.map { " Faint labels are transparent keys, showing \($0)'s." } ?? "")
     }
 
     /// The look's list colours and fonts; the rows and editors restyle themselves on the reload and their own notice.
@@ -440,6 +538,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard root != nil else { return }
         search.font = Theme.field
         message.font = Theme.label
+        layerNote.font = Theme.label
+        layerNote.textColor = Theme.secondaryText
+        layerBoard.needsDisplay = true
         table.style = Theme.isPixel ? .plain : .sourceList
         table.backgroundColor = Theme.isPixel ? Theme.sidebarBackground : sourceListBackground ?? table.backgroundColor
         message.textColor = messageIsProblem ? Theme.problem : Theme.secondaryText
@@ -660,6 +761,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
         form.onChangeMatch = { [weak self] in self?.changeMatch() }
         form.onLaunch = { [weak self] _ in self?.refreshList() }
+        form.bottomLayer = layers.layers.first { !$0.host }
         return form
     }
 

@@ -156,18 +156,32 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private var themeObserver: NSObjectProtocol?
     private var menuObservers: [NSObjectProtocol] = []
 
-    // the controls, two ways: the board (a drawing of the keyboard and pedals; a click opens that control's editor in a
-    // popover) or the list (every control's row at once). the popover borrows the control's own popups and Record
-    // button from the list's grid and gives them back when it closes, so both share one set of controls
-    private let board = BoardView()
-    private let modeSwitch = ThemedSegmentedControl(labels: ["Board", "List"], trackingMode: .selectOne, target: nil, action: nil)
+    // the controls: the board (the whole keyboard, true to life, and the pedals under it); a click opens that control's
+    // editor in a popover. Each control's popups and Record button live in listGrid, which isn't shown (it was the List
+    // view until 2026-12-12): the popover borrows them and gives them back when it closes
+    private let keyboardBoard = LayerBoardView()
+    private let board = BoardView() // the pedals
+    private lazy var boards = NSStackView(views: [keyboardBoard, board])
+    /// The keyboard's bottom layer (QWERTY, from the firmware repo's layers.json): what a key does without a profile.
+    var bottomLayer: BaseLayer? {
+        get { keyboardBoard.below }
+        set {
+            keyboardBoard.below = newValue
+            rebuildActionMenus() // their Keep items name it
+        }
+    }
+    /// Rows whose action menu is built in full: a slot's, once its popover has opened. The rest hold only Keep and
+    /// the current choice, so a form with every key's rows stays quick to make (each full menu lists every shortcut).
+    private var fullMenus: Set<Int> = []
     private let listGrid = NSGridView(views: [])
     private var headings: [NSTextField] = []
     private var labels: [NSTextField] = [] // labels and messages in the label font, set again when the look changes
     private var slotPopover: NSPopover?
     private var popoverGrid: NSGridView?
     private var borrowed: [(cell: NSGridCell, view: NSView)] = []
-    private static let modeKey = "profileEditorMode"
+    /// A ring's name on the board ("volume"), in its popover; "ring encoder" when it has none.
+    private var ringNames: [String: NSTextField] = [:]
+    private static let ringDefault = "ring encoder"
 
     var onChange: (() -> Void)?
     var onChangeMatch: (() -> Void)?
@@ -245,10 +259,10 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         }
         nameField.placeholderString = "profile name"
         nameField.delegate = self
-        formRow("Profile name:", [nameField])
         labelField.placeholderString = "up to 8 characters"
         labelField.delegate = self
-        formRow("Display label:", [labelField])
+        // the label first: it's what the keyboard's screens show (on the board above)
+        formRow("Display label:", [labelField, label("Profile name:"), nameField])
         colour.addItem(withTitle: "None")
         colour.addItems(withTitles: colourNames)
         colour.target = self
@@ -292,7 +306,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 row.action.widthAnchor.constraint(equalToConstant: 330).isActive = true
                 let turn = direction == "ccw" ? "  ⟲" : direction == "cw" ? "  ⟳" : ""
                 let title = label(slot.title + turn)
-                title.toolTip = "Without a profile: \(slot.base)" + (direction == "ccw" ? " (counter-clockwise)" : direction == "cw" ? " (clockwise)" : "")
+                title.toolTip = "Without a profile: \(baseText(slot))" + (direction == "ccw" ? " (counter-clockwise)" : direction == "cw" ? " (clockwise)" : "")
                 if direction != nil { row.led.toolTip = Self.turnLedHelp }
                 grid.addRow(with: [title, row.action, row.led, row.record])
                 rows.append(row)
@@ -315,18 +329,41 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         labels += [shortcutStatus, status]
 
         board.state = { [weak self] slot in self?.boardState(slot) ?? BoardView.ControlState(set: false, led: nil, summary: "") }
-        board.onSelect = { [weak self] slot, rect in self?.openSlot(slot, at: rect) }
-        modeSwitch.target = self
-        modeSwitch.action = #selector(modeChanged)
-        modeSwitch.selectedSegment = UserDefaults.standard.string(forKey: Self.modeKey) == "list" ? 1 : 0
-        modeSwitch.toolTip = "Board: click a control on the drawing to set it. List: every control at once."
-        showMode()
+        board.onSelect = { [weak self] slot, rect in
+            guard let self else { return }
+            self.openSlot(slot, at: rect, of: self.board)
+        }
+        keyboardBoard.slotState = { [weak self] slot in self?.boardState(slot) ?? BoardView.ControlState(set: false, led: nil, summary: "") }
+        keyboardBoard.onSelect = { [weak self] slot, rect in
+            guard let self else { return }
+            self.openSlot(slot, at: rect, of: self.keyboardBoard)
+        }
+        // the keyboard's screens show the profile's label in place of the layer's name, as the keyboard does
+        keyboardBoard.screenTitle = { [weak self] in
+            let label = self?.labelField.stringValue.trimmingCharacters(in: .whitespaces) ?? ""
+            return label.isEmpty ? "APP" : label
+        }
+        boards.orientation = .vertical
+        boards.alignment = .centerX
+        boards.spacing = 16
+        keyboardBoard.translatesAutoresizingMaskIntoConstraints = false
+        keyboardBoard.heightAnchor.constraint(equalTo: keyboardBoard.widthAnchor, multiplier: 1 / LayerBoardView.aspect).isActive = true
+        keyboardBoard.widthAnchor.constraint(equalTo: boards.widthAnchor).isActive = true
+        for slot in editorSlots where slot.name.hasSuffix("_RING") {
+            let field = NSTextField()
+            field.placeholderString = Self.ringDefault
+            field.delegate = self
+            field.font = Theme.field
+            field.widthAnchor.constraint(equalToConstant: 200).isActive = true
+            ringNames[slot.name] = field
+        }
 
         view.orientation = .vertical
         view.alignment = .leading
         view.spacing = 12
         view.edgeInsets = NSEdgeInsets(top: Theme.paneInset, left: Theme.paneInset, bottom: 8, right: Theme.paneInset)
-        for v in [form, shortcutBar, modeSwitch, board, grid, status] as [NSView] { view.addView(v, in: .top) }
+        for v in [form, shortcutBar, boards, status] as [NSView] { view.addView(v, in: .top) }
+        boards.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.paneInset).isActive = true
         view.addView(matchBar(), in: .bottom)
     }
 
@@ -394,27 +431,17 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         shortcutStatus.textColor = Theme.secondaryText
         status.textColor = Theme.secondaryText
         board.needsDisplay = true
+        keyboardBoard.needsDisplay = true
     }
 
     /// Tells the window, and redraws the board, whenever the profile changes.
     private func notifyChange() {
         board.needsDisplay = true
+        keyboardBoard.needsDisplay = true
         onChange?()
     }
 
     // MARK: board
-
-    @objc private func modeChanged() {
-        UserDefaults.standard.set(modeSwitch.selectedSegment == 1 ? "list" : "board", forKey: Self.modeKey)
-        showMode()
-    }
-
-    private func showMode() {
-        closeSlotEditor()
-        let list = modeSwitch.selectedSegment == 1
-        board.isHidden = list
-        listGrid.isHidden = !list
-    }
 
     /// What the board shows for a control: set if any of its actions is (an encoder has two), its LED colour, and what
     /// each action does, for the tooltip.
@@ -423,19 +450,69 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         // a key shows its led; an encoder its own colour, the one it has while still
         let ledPopup = stillLeds[slot] ?? slotRows.first { !$0.slot.encoder }?.led
         let led = ledPopup.flatMap { $0.indexOfSelectedItem > 0 ? Theme.qmkColour($0.titleOfSelectedItem) : nil }
-        var summary = slotRows.map { row in
+        let set = slotRows.contains { $0.selection != nil }
+        var summary = !set && !slotRows.contains(where: { $0.led.indexOfSelectedItem > 0 })
+            ? ["Without a profile: \(slotRows.first.map { baseText($0.slot) } ?? "")"] : slotRows.map { row in
             (row.direction == "ccw" ? "⟲ " : row.direction == "cw" ? "⟳ " : "") + (row.action.titleOfSelectedItem ?? "")
                 + (row.direction != nil && row.led.indexOfSelectedItem > 0 ? " (\(row.led.titleOfSelectedItem ?? ""))" : "")
         }
         if let still = stillLeds[slot], still.indexOfSelectedItem > 0 { summary.append("◯ \(still.titleOfSelectedItem ?? "")") }
-        return BoardView.ControlState(set: slotRows.contains { $0.selection != nil }, led: led, summary: summary.joined(separator: "\n"))
+        // a ring is labelled with its name; what its turns do is in the tooltip
+        if let field = ringNames[slot] {
+            let name = field.stringValue.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { summary.insert("Named \"\(name)\" on the board", at: 0) }
+            return BoardView.ControlState(set: set, led: led, summary: summary.joined(separator: "\n"),
+                                          label: name.isEmpty ? Self.ringDefault : name, named: !name.isEmpty)
+        }
+        // the board's label: what the profile has it do (an encoder's two turns), or what it does without a profile
+        let label = !set ? slotRows.first.map { baseLabel($0.slot) } ?? ""
+            : slotRows.map { row in
+                (row.direction == "ccw" ? "⟲ " : row.direction == "cw" ? "⟳ " : "") + (row.selection.map(shortLabel) ?? "–")
+            }.joined(separator: "  ")
+        return BoardView.ControlState(set: set, led: led, summary: summary.joined(separator: "\n"), label: label)
+    }
+
+    /// What a slot does without a profile, in words: the editor's own words for the encoders and the left dpad, else
+    /// the bottom layer's keycode from layers.json.
+    private func baseText(_ slot: Slot) -> String {
+        if !slot.base.isEmpty { return slot.base }
+        guard let index = slot.layoutIndex, let bottom = bottomLayer, index < bottom.keys.count else { return "the keyboard's own key" }
+        let keycode = bottom.keys[index]
+        let label = keyLabel(keycode)
+        return label.isEmpty || label == keycode ? keycode : "\(label)  (\(keycode))"
+    }
+
+    /// The same, short, for the board.
+    private func baseLabel(_ slot: Slot) -> String {
+        if !slot.base.isEmpty { return slot.base }
+        guard let index = slot.layoutIndex, let bottom = bottomLayer, index < bottom.keys.count else { return "" }
+        return keyLabel(bottom.keys[index])
+    }
+
+    /// A chosen keycode, short, for the board: the app's menu item it's the shortcut for, or the keycode's label.
+    private func shortLabel(_ keycode: String) -> String {
+        shortcuts.first { $0.keystroke.keycode == keycode }?.title ?? keyLabel(keycode)
+    }
+
+    /// Why changing a key could cost something: the bottom layer has a layer key or a reset there, which the profile
+    /// would cover while it's on.
+    private func layerKeyWarning(_ slot: Slot) -> String? {
+        guard let index = slot.layoutIndex, let bottom = bottomLayer, index < bottom.keys.count else { return nil }
+        let keycode = bottom.keys[index]
+        let layerKey = ["MO(", "TG(", "TO(", "TT(", "OSL(", "DF(", "LT("].contains { keycode.hasPrefix($0) } && !keycode.hasPrefix("LT(0")
+        guard layerKey || ["QK_BOOT", "EE_CLR", "QK_RBT"].contains(keycode) else { return nil }
+        return "On \(bottom.title) this key is \(keycode). Set here, it does this profile's action instead while the profile is on."
     }
 
     /// The control's editor, in a popover by the control: its own rows' popups and Record buttons, borrowed from the list.
-    private func openSlot(_ slot: String, at rect: NSRect) {
+    private func openSlot(_ slot: String, at rect: NSRect, of anchor: NSView) {
         closeSlotEditor()
         let indices = rows.indices.filter { rows[$0].slot.name == slot }
         guard let first = indices.first else { return }
+        for i in indices where !fullMenus.contains(i) {
+            fullMenus.insert(i)
+            buildMenu(i)
+        }
         let grid = NSGridView(views: [])
         for i in indices {
             let row = rows[i]
@@ -443,19 +520,32 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             if let direction = row.direction {
                 views.append(popoverLabel(direction == "ccw" ? "⟲  counter-clockwise" : "⟳  clockwise"))
             }
-            for v in [row.action, row.led, row.record] as [NSView] {
-                views.append(borrow(v))
+            // a key's colour only where the firmware shows it (the dpads, the encoders)
+            for v in [row.action, row.slot.led ? row.led : nil, row.record] as [NSView?] {
+                views.append(v.map(borrow) ?? NSView())
             }
             grid.addRow(with: views)
         }
         if let still = stillLeds[slot] {
             grid.addRow(with: [popoverLabel("◯  still"), NSView(), borrow(still)])
         }
+        if let name = ringNames[slot] {
+            grid.addRow(with: [popoverLabel("Name on the board"), name])
+            grid.cell(for: name)?.row?.mergeCells(in: NSRange(location: 1, length: max(1, grid.numberOfColumns - 1)))
+        }
         let title = NSTextField(labelWithString: rows[first].slot.title)
         title.font = Theme.heading
-        let base = popoverLabel("Without a profile: \(rows[first].slot.base)")
+        let base = popoverLabel("Without a profile: \(baseText(rows[first].slot))")
         base.textColor = Theme.secondaryText
-        let stack = NSStackView(views: [title, base, grid])
+        var views: [NSView] = [title, base]
+        if let warning = layerKeyWarning(rows[first].slot) {
+            let field = NSTextField(wrappingLabelWithString: warning)
+            field.font = Theme.label
+            field.textColor = Theme.problem
+            field.preferredMaxLayoutWidth = 420
+            views.append(field)
+        }
+        let stack = NSStackView(views: views + [grid])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
@@ -468,7 +558,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         slotPopover = popover
         popoverGrid = grid
         board.openSlot = slot
-        popover.show(relativeTo: rect, of: board, preferredEdge: .maxY)
+        keyboardBoard.openSlot = slot
+        popover.show(relativeTo: rect, of: anchor, preferredEdge: .maxY)
     }
 
     private func popoverLabel(_ text: String) -> NSTextField {
@@ -512,6 +603,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         borrowed = []
         popoverGrid = nil
         board.openSlot = nil
+        keyboardBoard.openSlot = nil
     }
 
     private func updateMatchLabel() {
@@ -522,23 +614,32 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     /// Fills each row's menu, keeping its selection.
     private func rebuildActionMenus() {
         sectionMenus = []
-        for i in rows.indices {
+        for i in rows.indices { buildMenu(i) }
+    }
+
+    /// A row's action menu: in full once its slot's popover has opened (fullMenus), else only Keep and its choice.
+    private func buildMenu(_ i: Int) {
+        do {
             let row = rows[i]
+            let full = fullMenus.contains(i)
             let menu = NSMenu()
             menu.autoenablesItems = false
             func item(_ title: String, _ keycode: String?, indent: Bool = false) {
+                if !full && (keycode == nil || keycode != row.selection) { return }
                 let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 it.representedObject = keycode
                 it.indentationLevel = indent ? 1 : 0
                 menu.addItem(it)
             }
             func header(_ title: String) {
+                guard full else { return }
                 menu.addItem(.separator())
                 let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 it.isEnabled = false
                 menu.addItem(it)
             }
-            item("Keep: \(row.slot.base)", nil)
+            let keep = NSMenuItem(title: "Keep: \(baseText(row.slot))", action: nil, keyEquivalent: "")
+            menu.addItem(keep)
             if let recorded = row.recorded { item("Recorded: \(recorded.display)", recorded.keycode) }
             if let current = row.current, row.recorded?.keycode != current,
                !shortcuts.contains(where: { $0.keystroke.keycode == current }),
@@ -559,6 +660,11 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             } else if !custom.isEmpty {
                 header("Keyboard")
                 custom.keys.sorted().forEach { item($0, $0, indent: true) }
+            }
+            guard full else {
+                row.action.menu = menu
+                select(row.action, row.selection)
+                return
             }
             menu.addItem(.separator())
             let qmk = NSMenuItem(title: "QMK keycodes", action: nil, keyEquivalent: "")
@@ -617,6 +723,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 popup.selectItem(withTitle: led.uppercased())
             }
         }
+        for (name, field) in ringNames { field.stringValue = slots[name]?["label"] as? String ?? "" }
         rebuildActionMenus()
     }
 
@@ -640,6 +747,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         for (name, popup) in stillLeds where popup.indexOfSelectedItem > 0 {
             var spec = slots[name] ?? [:]
             spec["led"] = popup.titleOfSelectedItem
+            slots[name] = spec
+        }
+        for (name, field) in ringNames {
+            let text = field.stringValue.trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
+            var spec = slots[name] ?? [:]
+            spec["label"] = text
             slots[name] = spec
         }
         profile["slots"] = slots
