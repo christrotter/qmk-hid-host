@@ -301,14 +301,15 @@ func resolveSyncConflicts(_ status: SyncStatus, monitor: SyncMonitor) {
 
 /// The snapshots the host keeps in sync/snapshots/<file>/ (this Mac's copy from just before a pull or merge replaced it),
 /// newest first, with a preview and Restore.
-final class BackupHistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+final class BackupHistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, TabPage {
     private struct Snapshot {
         let file: String
         let url: URL
         let title: String
     }
 
-    let window: NSWindow
+    let view: NSView
+    let undoManager = UndoManager()
     private let dir: URL
     private let restartHost: () -> Void
     private let table = NSTableView()
@@ -336,9 +337,10 @@ final class BackupHistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDel
         split.addArrangedSubview(list)
         split.addArrangedSubview(previewScroll)
         list.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
-        window = makeWindow(title: "Keyboard Backup History", autosave: "backupHistory", content: split, bar: [status, restore])
+        split.setHoldingPriority(.init(260), forSubviewAt: 0) // the list keeps its width; the preview takes the rest
+        view = makePage(content: split, bar: [status, restore])
         super.init()
-        followTheme(window, textViews: [preview]) { [weak self] in
+        followTheme(nil, textViews: [preview]) { [weak self] in
             self?.preview.textColor = Theme.editorText
             self?.status.textColor = Theme.secondaryText
         }
@@ -349,11 +351,7 @@ final class BackupHistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDel
         restore.isEnabled = false
     }
 
-    func show() {
-        reload()
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
+    func willShow() { reload() }
 
     private func reload() {
         let formatter = DateFormatter()

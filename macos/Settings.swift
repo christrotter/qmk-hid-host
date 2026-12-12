@@ -1,9 +1,10 @@
 import AppKit
 
-/// Settings… (⌘,): the look, whether 8-bit takes the keyboard's colour palette, and light / dark. Themed like the other
-/// windows. New app-wide settings go here, not in the menu.
-final class SettingsWindow: NSObject {
-    private var window: NSWindow?
+/// The Settings tab (Settings…, ⌘,): the look, whether 8-bit takes the keyboard's colour palette, and light / dark.
+/// New app-wide settings go here, not in the menu.
+final class SettingsWindow: NSObject, TabPage {
+    private(set) lazy var view: NSView = build()
+    let undoManager = UndoManager()
     private let look = ThemedSegmentedControl(labels: Theme.Look.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
     private let match = NSButton(checkboxWithTitle: "Match keyboard colour palette", target: nil, action: nil)
     private let swatches = PaletteSwatches()
@@ -12,15 +13,9 @@ final class SettingsWindow: NSObject {
                                                 target: nil, action: nil)
     private var labels: [NSTextField] = []
 
-    func show() {
-        let window = self.window ?? build()
-        self.window = window
-        refresh()
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
+    func willShow() { refresh() }
 
-    private func build() -> NSWindow {
+    private func build() -> NSView {
         look.target = self
         look.action = #selector(lookChanged)
         match.target = self
@@ -58,19 +53,10 @@ final class SettingsWindow: NSObject {
             grid.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
             grid.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             grid.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -20),
-            grid.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -20),
-            root.widthAnchor.constraint(greaterThanOrEqualToConstant: 400),
+            grid.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -20), // at the top left of the tab
         ])
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 180), styleMask: [.titled, .closable],
-                              backing: .buffered, defer: false)
-        window.title = "Settings"
-        window.isReleasedWhenClosed = false
-        window.contentView = root
-        window.backgroundColor = Theme.windowBackground
-        window.center()
-        window.setFrameAutosaveName("settings")
-        followTheme(window, textViews: []) { [weak self] in self?.refresh() }
-        return window
+        followTheme(nil, textViews: []) { [weak self] in self?.refresh() }
+        return root
     }
 
     /// The controls from the current settings, and the colours and fonts that don't follow the look by themselves.

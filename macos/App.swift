@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let picker = Picker(), profilesWindow: ProfilesWindow
     private let sync: SyncMonitor, backupWindow: BackupHistoryWindow
     private let settingsWindow = SettingsWindow()
+    private let mainWindow: MainWindow
     private var statusItem: NSStatusItem!
     private let badgeView = NSImageView() // over the button, so the logo can stay a template image
     private var signals: [DispatchSourceSignal] = []
@@ -22,6 +23,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         profilesWindow = ProfilesWindow(configPath: config, picker: picker)
         sync = SyncMonitor(configPath: config)
         backupWindow = BackupHistoryWindow(configPath: config) { supervisor.restart() }
+        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .backup: backupWindow, .logs: logWindow,
+                                        .config: configWindow, .settings: settingsWindow])
+        super.init()
+        let main = mainWindow
+        profilesWindow.present = { main.show(.profiles) }
+        profilesWindow.hide = { main.orderOut() }
+        configWindow.present = { main.show(.config) }
+        profilesWindow.dirtyChanged = { main.updateEdited() }
+        configWindow.dirtyChanged = { main.updateEdited() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -148,8 +158,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item)
     }
 
-    @objc private func showLogs() { logWindow.show() }
-    @objc private func showProfiles() { profilesWindow.show() }
+    @objc private func showLogs() { mainWindow.show(.logs) }
+    @objc private func showProfiles() { mainWindow.show(.profiles) }
     @objc private func customizeApp() {
         // the menu is still closing; start once it's gone so the overlay gets the next click
         DispatchQueue.main.async { [weak self] in
@@ -158,9 +168,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
     }
-    @objc private func showConfig() { configWindow.show() }
-    @objc private func showSettings() { settingsWindow.show() }
-    @objc private func showBackupHistory() { backupWindow.show() }
+    @objc private func showConfig() { mainWindow.show(.config) }
+    @objc private func showSettings() { mainWindow.show(.settings) }
+    @objc private func showBackupHistory() { mainWindow.show(.backup) }
     @objc private func resolveConflict() {
         guard let status = sync.status else { return }
         DispatchQueue.main.async { [weak self] in if let self { resolveSyncConflicts(status, monitor: self.sync) } }

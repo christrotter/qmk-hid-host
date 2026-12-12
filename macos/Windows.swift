@@ -21,12 +21,8 @@ func makeTextView(editable: Bool) -> (NSScrollView, NSTextView) {
     return (scroll, text)
 }
 
-func makeWindow(title: String, autosave: String, content: NSView, bar: [NSView]) -> NSWindow {
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 480),
-                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-    window.title = title
-    window.isReleasedWhenClosed = false
-    window.minSize = NSSize(width: 480, height: 240)
+/// A page's content above a bar of buttons, inset from its edges: a tab of the main window, or a window's content.
+func makePage(content: NSView, bar: [NSView]) -> NSView {
     let buttons = NSStackView(views: bar)
     let root = NSView()
     for view in [content, buttons] as [NSView] {
@@ -40,19 +36,29 @@ func makeWindow(title: String, autosave: String, content: NSView, bar: [NSView])
         buttons.topAnchor.constraint(equalTo: content.bottomAnchor, constant: 10),
         buttons.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -Theme.windowInset),
     ])
-    window.contentView = root
+    return root
+}
+
+/// A window of its own for a page (Edit as JSON…; everything else is a tab of the main window).
+func makeWindow(title: String, autosave: String, page: NSView) -> NSWindow {
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 480),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+    window.title = title
+    window.isReleasedWhenClosed = false
+    window.minSize = NSSize(width: 480, height: 240)
+    window.contentView = page
     window.backgroundColor = Theme.windowBackground
     window.center()
     window.setFrameAutosaveName(autosave)
     return window
 }
 
-/// Keeps a makeWindow window in the current look: its background and its text views' background now, and `also` for
-/// whatever else it set (text colours, labels), whenever the look changes. The windows live as long as the app, so the
-/// observer is never removed.
-func followTheme(_ window: NSWindow, textViews: [NSTextView], also: @escaping () -> Void) {
+/// Keeps a page in the current look whenever it changes: its window's background (one of its own; the main window
+/// keeps its own), its text views' background, and `also` for whatever else it set (text colours, labels). The pages
+/// live as long as the app, so the observer is never removed.
+func followTheme(_ window: NSWindow?, textViews: [NSTextView], also: @escaping () -> Void) {
     NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { _ in
-        window.backgroundColor = Theme.windowBackground
+        window?.backgroundColor = Theme.windowBackground
         for text in textViews {
             text.backgroundColor = Theme.editorBackground
             text.insertionPointColor = Theme.editorText
@@ -72,8 +78,9 @@ func spacerLabel() -> NSTextField {
 
 // MARK: - Logs
 
-final class LogWindow: NSObject {
-    let window: NSWindow
+final class LogWindow: NSObject, TabPage {
+    let view: NSView
+    let undoManager = UndoManager()
     private let text: NSTextView, scroll: NSScrollView, log: LogStore
     private let follow = NSButton(checkboxWithTitle: "Follow", target: nil, action: nil)
     private var shown = 0
@@ -85,9 +92,9 @@ final class LogWindow: NSObject {
         label.stringValue = (path as NSString).abbreviatingWithTildeInPath
         let clear = NSButton(title: "Clear View", target: nil, action: nil)
         follow.state = .on
-        window = makeWindow(title: "QMK HID Host Logs", autosave: "logs", content: scroll, bar: [label, follow, clear])
+        view = makePage(content: scroll, bar: [label, follow, clear])
         super.init()
-        followTheme(window, textViews: [text]) { [weak self] in
+        followTheme(nil, textViews: [text]) { [weak self] in
             label.textColor = Theme.secondaryText
             self?.recolour()
         }
@@ -99,11 +106,7 @@ final class LogWindow: NSObject {
         log.onAppend = { [weak self] in self?.append($0) }
     }
 
-    func show() {
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        followChanged()
-    }
+    func didShow() { followChanged() }
 
     private func append(_ line: String) {
         guard let storage = text.textStorage else { return }
@@ -119,7 +122,7 @@ final class LogWindow: NSObject {
             storage.deleteCharacters(in: NSRange(location: 0, length: end))
             shown -= 500
         }
-        if window.isVisible { followChanged() }
+        if text.window?.isVisible == true { followChanged() }
     }
 
     /// Each line's colour again, from the current look; each line keeps the colour it was added with until then.
@@ -154,8 +157,13 @@ final class LogWindow: NSObject {
 
 // MARK: - Config
 
-final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
-    let window: NSWindow
+final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate, TabPage {
+    let view: NSView
+    let undoManager = UndoManager()
+    var dirtyChanged: () -> Void = {}
+    /// Brings the page to the front: its tab in the main window (set by it), or its own window.
+    var present: () -> Void = {}
+    private var window: NSWindow? // only for a page of its own (Edit as JSON…)
     let text: NSTextView
     let status = spacerLabel()
     private let url: URL
@@ -170,8 +178,8 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
     var isDirty: Bool { readable && text.string != loaded }
 
     /// Edits a JSON file: the host's config by default, which restarts the host on save. `problem` checks the text
-    /// before it's saved; `restart` runs after a save.
-    init(path: String, title: String = "QMK HID Host Configuration", saveTitle: String = "Save & Restart Host",
+    /// before it's saved; `restart` runs after a save. With a `title` it's a window of its own, otherwise a tab.
+    init(path: String, title: String? = nil, saveTitle: String = "Save & Restart Host",
          autosave: String = "config", savedMessage: String = "Saved. Restarting host.",
          problem: @escaping (String) -> String? = configProblem, restart: @escaping () -> Void) {
         url = URL(fileURLWithPath: path)
@@ -181,14 +189,22 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
         save = NSButton(title: saveTitle, target: nil, action: nil)
         let scroll: NSScrollView
         (scroll, text) = makeTextView(editable: true)
-        window = makeWindow(title: title, autosave: autosave, content: scroll, bar: [status, revert, save])
+        view = makePage(content: scroll, bar: [status, revert, save])
+        if let title { window = makeWindow(title: title, autosave: autosave, page: view) }
         super.init()
         followTheme(window, textViews: [text]) { [weak self] in
             self?.text.textColor = Theme.editorText
             self?.update()
         }
         text.delegate = self
-        window.delegate = self
+        if let window {
+            window.delegate = self
+            present = { [weak self, weak window] in
+                self?.willShow()
+                NSApp.activate(ignoringOtherApps: true)
+                window?.makeKeyAndOrderFront(nil)
+            }
+        }
         save.target = self
         save.action = #selector(saveDocument)
         save.keyEquivalent = "s"
@@ -197,17 +213,22 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
         revert.action = #selector(reload)
     }
 
-    func show() {
+    func show() { present() }
+
+    func willShow() {
         if !isDirty { reload() }
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
     }
 
     /// The host can rewrite its config, so pick that up unless there are edits to lose.
-    func windowDidBecomeKey(_ notification: Notification) {
+    func windowDidBecomeKey() {
         if !isDirty, let disk = try? String(contentsOf: url, encoding: .utf8), disk != loaded { reload() }
     }
 
+    func windowDidBecomeKey(_ notification: Notification) { windowDidBecomeKey() }
+
+    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { undoManager }
+
+    /// Only for a window of its own: a tab keeps its edits when the window closes, and only quitting asks.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard confirmDiscard() else { return false }
         reload()
@@ -217,7 +238,9 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
     func textDidChange(_ notification: Notification) { update() }
 
     func confirmDiscard() -> Bool {
-        !isDirty || ask("Discard unsaved configuration changes?", "Discard")
+        guard isDirty else { return true }
+        present()
+        return ask("Discard unsaved configuration changes?", "Discard")
     }
 
     @objc func reload() {
@@ -261,7 +284,8 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate {
     private func update() {
         save.isEnabled = isDirty
         revert.isEnabled = isDirty
-        window.isDocumentEdited = isDirty
+        window?.isDocumentEdited = isDirty
+        dirtyChanged()
         guard readable else { return }
         let problem = self.problem(text.string)
         status.stringValue = problem ?? (isDirty ? "Unsaved changes" : "")

@@ -1,6 +1,6 @@
 import AppKit
 
-// The App Profiles window: every profile in profiles.json in a list on the left (apps, then sites; running ones first,
+// The App Profiles tab: every profile in profiles.json in a list on the left (apps, then sites; running ones first,
 // ones that aren't running dimmed at the bottom; the profile the keyboard is using now marked), and the selected one's
 // editor on the right. "Customize an App…" opens it on the picked app. Saving writes the file; the host reloads it on
 // the next app switch, so a profile picked with the crosshair brings its app back to the front to take effect.
@@ -134,21 +134,18 @@ private final class ProfileRowView: NSTableRowView {
     }
 }
 
-private extension NSToolbarItem.Identifier {
-    static let addProfile = Self("addProfile")
-    static let searchProfiles = Self("searchProfiles")
-    static let deleteProfile = Self("deleteProfile")
-    static let editJSON = Self("editJSON")
-}
-
-final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate,
-    NSToolbarDelegate {
+final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate, TabPage {
     private let file: ProfilesFile
     private let picker: Picker
-    private var window: NSWindow?
+    /// Brings the main window to the front on this tab; set by the main window.
+    var present: () -> Void = {}
+    var dirtyChanged: () -> Void = {}
+    /// Gets the window out of the way of the crosshair; set by the main window.
+    var hide: () -> Void = {}
+    private var root: NSView?
+    private var window: NSWindow? { root?.window }
     private let table = NSTableView()
     private let search = NSSearchField()
-    private let searchItem = NSSearchToolbarItem(itemIdentifier: .searchProfiles)
     private var sourceListBackground: NSColor? // the list's own background in the System look, put back on leaving an 8-bit one
     private var messageIsProblem = false
     // flipped, and at least as tall and as wide as the scroll view, so a short profile starts at the top-left instead of
@@ -164,19 +161,18 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private var loadedAt: Date?
     private var lastFront: (bundleId: String?, name: String?, domain: String?) = (nil, nil, nil)
     private var observers: [NSObjectProtocol] = []
-    private var keyMonitor: Any?
     private let undo = UndoManager()
     private let saveButton = ThemedButton(title: "Save", target: nil, action: nil)
     private let discardButton = ThemedButton(title: "Discard Changes", target: nil, action: nil)
     private let revertButton = ThemedButton(title: "Revert to Previous", target: nil, action: nil)
     private let message = NSTextField(labelWithString: "")
     private let undoButton = ThemedButton(title: "Undo", target: nil, action: nil)
-    // in an 8-bit look the toolbar is swapped for this bar of the window's own: macOS 26 puts toolbar buttons on glass
-    // capsules that can't be turned off (neither a plain container view nor a tinted prominent style hides them)
-    private let pixelBar = NSStackView()
-    private let windowTitle = NSTextField(labelWithString: "App Profiles")
-    private let pixelSearch = NSSearchField()
-    private var toolbar: NSToolbar?
+    // search, add and delete centred along the top of the tab, Edit as JSON… at the right. Not in the window's toolbar,
+    // which holds the tabs (and in 8-bit isn't there: macOS 26 puts toolbar buttons on glass capsules that can't be
+    // turned off)
+    private let topBar = NSStackView()
+    private var split: NSSplitView?
+    private var dividerPlaced = false
     private let backupBar: BackupBar
     private lazy var jsonWindow = ConfigWindow(path: file.url.path, title: "App Profiles (JSON)", saveTitle: "Save",
                                                autosave: "profiles-json",
@@ -215,12 +211,42 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     // MARK: opening
 
-    func show() {
-        buildWindowIfNeeded()
-        if loadedAt == nil || (file.modified != loadedAt && !hasUnsavedChanges) { reloadFromFile() }
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+    func show() { present() }
+
+    // MARK: tab
+
+    var view: NSView {
+        buildIfNeeded()
+        return root!
     }
+
+    var undoManager: UndoManager { undo }
+    var isDirty: Bool { hasUnsavedChanges }
+    var capturesKeys: Bool { form?.isRecording == true }
+
+    func willShow() {
+        buildIfNeeded()
+        if loadedAt == nil || (file.modified != loadedAt && !hasUnsavedChanges) { reloadFromFile() }
+    }
+
+    func didShow() {
+        // once it has a size in the window
+        if !dividerPlaced, let split {
+            split.layoutSubtreeIfNeeded()
+            split.setPosition(300, ofDividerAt: 0)
+            dividerPlaced = true
+        }
+    }
+
+    func windowDidBecomeKey() { reloadIfChanged() }
+
+    // another tab, or the window closing: unsaved edits stay, and only quitting asks
+    func didHide() {
+        form?.closeSlotEditor()
+        form?.stopRecording()
+    }
+
+    var firstResponder: NSView? { table }
 
     /// Shows the picked app's (or site's) profile, starting a new one if it has none.
     func open(_ target: Target) {
@@ -277,32 +303,14 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         }
     }
 
-    // MARK: window
+    // MARK: building
 
-    private func buildWindowIfNeeded() {
-        guard window == nil else { return }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 760),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "App Profiles"
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        window.minSize = NSSize(width: 860, height: 520)
-        window.autorecalculatesKeyViewLoop = true
-
-        // search, add and delete centred in the toolbar, Edit as JSON… at its right; the 8-bit bar has them the same way
+    private func buildIfNeeded() {
+        guard root == nil else { return }
         search.placeholderString = "Search  ⌘F"
         search.delegate = self
-        searchItem.searchField = search
-        searchItem.preferredWidthForSearchField = Theme.searchWidth
-        let toolbar = NSToolbar(identifier: "profiles")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        toolbar.allowsUserCustomization = false
-        toolbar.centeredItemIdentifiers = [.searchProfiles, .addProfile, .deleteProfile]
-        window.toolbar = toolbar
-        window.toolbarStyle = .unified
-        self.toolbar = toolbar
-        buildPixelBar()
+        search.widthAnchor.constraint(equalToConstant: Theme.searchWidth).isActive = true
+        buildTopBar()
 
         let column = NSTableColumn(identifier: .init("profile"))
         table.addTableColumn(column)
@@ -365,19 +373,16 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         split.addArrangedSubview(right)
         split.setHoldingPriority(.init(260), forSubviewAt: 0)
         let root = NSView()
-        for v in [pixelBar, split] as [NSView] {
+        for v in [topBar, split] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
             v.leadingAnchor.constraint(equalTo: root.leadingAnchor).isActive = true
             v.trailingAnchor.constraint(equalTo: root.trailingAnchor).isActive = true
         }
-        pixelBar.topAnchor.constraint(equalTo: root.topAnchor).isActive = true
+        topBar.topAnchor.constraint(equalTo: root.topAnchor).isActive = true
+        split.topAnchor.constraint(equalTo: topBar.bottomAnchor).isActive = true
         split.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
-        // the split starts under the bar in an 8-bit look, at the top otherwise
-        splitUnderBar = split.topAnchor.constraint(equalTo: pixelBar.bottomAnchor)
-        splitAtTop = split.topAnchor.constraint(equalTo: root.topAnchor)
-        splitAtTop?.isActive = true // applyTheme picks the right one
-        window.contentView = root
+        self.root = root
         detail.topAnchor.constraint(equalTo: detailScroll.contentView.topAnchor).isActive = true
         detail.leadingAnchor.constraint(equalTo: detailScroll.contentView.leadingAnchor).isActive = true
         detail.widthAnchor.constraint(equalTo: detailScroll.contentView.widthAnchor).isActive = true
@@ -385,28 +390,13 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let fit = detail.heightAnchor.constraint(equalTo: detailScroll.contentView.heightAnchor)
         fit.priority = .init(500) // taller only when the editor needs it, then it scrolls
         fit.isActive = true
-        window.center()
-        window.setFrameAutosaveName("profiles")
-        split.setPosition(300, ofDividerAt: 0)
-        self.window = window
-
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.window === self.window, self.form?.isRecording != true else { return event }
-            return self.handleShortcut(event) ? nil : event
-        }
+        self.split = split
         updateButtons()
         applyTheme()
     }
 
-    private var splitUnderBar: NSLayoutConstraint?
-    private var splitAtTop: NSLayoutConstraint?
-
-    /// The 8-bit look's bar along the top, under the traffic lights: the title at the left, search, add and delete
-    /// centred, Edit as JSON… at the right.
-    private func buildPixelBar() {
-        pixelSearch.placeholderString = "Search  ⌘F"
-        pixelSearch.delegate = self
-        pixelSearch.widthAnchor.constraint(equalToConstant: Theme.searchWidth).isActive = true
+    /// The bar along the top of the tab: search, add and delete centred, Edit as JSON… at the right.
+    private func buildTopBar() {
         let add = ThemedButton(title: "+", target: self, action: #selector(addProfile))
         add.toolTip = "New profile: pick an app (and Chrome tab) with the crosshair  ⌘N"
         add.setAccessibilityLabel("Add")
@@ -415,44 +405,18 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         delete.setAccessibilityLabel("Delete")
         let json = ThemedButton(title: "Edit as JSON…", target: self, action: #selector(editJSON))
         json.toolTip = "Edit profiles.json as text"
-        pixelBar.orientation = .horizontal
-        pixelBar.spacing = 8
-        // the traffic lights sit over the bar's left end
-        pixelBar.edgeInsets = NSEdgeInsets(top: 4, left: 84, bottom: 4, right: Theme.windowInset)
-        pixelBar.addView(windowTitle, in: .leading)
-        for v in [pixelSearch, add, delete] as [NSView] { pixelBar.addView(v, in: .center) }
-        pixelBar.addView(json, in: .trailing)
-        pixelBar.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        topBar.orientation = .horizontal
+        topBar.spacing = 8
+        topBar.edgeInsets = NSEdgeInsets(top: 6, left: Theme.windowInset, bottom: 4, right: Theme.windowInset)
+        for v in [search, add, delete] as [NSView] { topBar.addView(v, in: .center) }
+        topBar.addView(json, in: .trailing)
+        topBar.heightAnchor.constraint(equalToConstant: 38).isActive = true
     }
 
-    /// The search field in use: the toolbar's, or the 8-bit bar's.
-    private var activeSearch: NSSearchField { Theme.isPixel ? pixelSearch : search }
-
-    /// The look's window and list colours; the rows and editors restyle themselves on the reload and their own notice.
+    /// The look's list colours and fonts; the rows and editors restyle themselves on the reload and their own notice.
     private func applyTheme() {
-        guard let window else { return }
-        window.backgroundColor = Theme.windowBackground
-        let pixel = Theme.isPixel
-        // 8-bit: no toolbar, and the content (the bar first) runs up under the transparent title bar
-        if pixel, window.toolbar != nil {
-            pixelSearch.stringValue = search.stringValue
-            window.toolbar = nil
-            window.styleMask.insert(.fullSizeContentView)
-        } else if !pixel, window.toolbar == nil {
-            search.stringValue = pixelSearch.stringValue
-            window.styleMask.remove(.fullSizeContentView)
-            window.toolbar = toolbar
-        }
-        window.titlebarAppearsTransparent = pixel
-        window.titleVisibility = pixel ? .hidden : .visible
-        pixelBar.isHidden = !pixel
-        splitAtTop?.isActive = false
-        splitUnderBar?.isActive = false
-        (pixel ? splitUnderBar : splitAtTop)?.isActive = true
-        windowTitle.font = Theme.heading
-        windowTitle.textColor = Theme.text
+        guard root != nil else { return }
         search.font = Theme.field
-        pixelSearch.font = Theme.field
         message.font = Theme.label
         table.style = Theme.isPixel ? .plain : .sourceList
         table.backgroundColor = Theme.isPixel ? Theme.sidebarBackground : sourceListBackground ?? table.backgroundColor
@@ -460,62 +424,9 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         refreshList()
     }
 
-    // MARK: toolbar
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, .searchProfiles, .addProfile, .deleteProfile, .flexibleSpace, .editJSON]
-    }
-
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        func button(_ symbol: String, _ label: String, _ action: Selector, _ tip: String) -> NSToolbarItem {
-            let item = NSToolbarItem(itemIdentifier: id)
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-            item.label = label
-            item.isBordered = true
-            item.target = self
-            item.action = action
-            item.toolTip = tip
-            return item
-        }
-        switch id {
-        case .addProfile:
-            return button("plus", "Add", #selector(addProfile), "New profile: pick an app (and Chrome tab) with the crosshair  ⌘N")
-        case .deleteProfile:
-            return button("minus", "Delete", #selector(deleteSelected), "Delete the selected profile; Undo brings it back  ⌘⌫")
-        case .searchProfiles:
-            return searchItem
-        case .editJSON:
-            let item = NSToolbarItem(itemIdentifier: id)
-            item.title = "Edit as JSON…"
-            item.label = "Edit as JSON"
-            item.isBordered = true
-            item.target = self
-            item.action = #selector(editJSON)
-            item.toolTip = "Edit profiles.json as text"
-            return item
-        default:
-            return nil
-        }
-    }
-
-    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? { undo }
-
-    func windowDidBecomeKey(_ notification: Notification) { reloadIfChanged() }
-
-    // closing keeps any unsaved edits: they're still there when the window opens again, and only quitting asks
-    func windowWillClose(_ notification: Notification) {
-        form?.closeSlotEditor()
-        form?.stopRecording()
-    }
-
-    /// The window's own shortcuts. ⌘Z isn't here: it goes through the window's undo manager, so it undoes typing in a
-    /// field and the profile actions everywhere else.
-    private func handleShortcut(_ event: NSEvent) -> Bool {
+    /// The tab's own shortcuts, while it's showing. ⌘Z isn't here: it goes through the window's undo manager (this tab's
+    /// while it's showing), so it undoes typing in a field and the profile actions everywhere else.
+    func handleShortcut(_ event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .option, .shift, .control])
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let tableFocused = window?.firstResponder === table
@@ -525,8 +436,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         case (.command, "."): discard()
         case ([.command, .option], "r"): revertToPrevious()
         case (.command, "d"): selectedName.map(duplicate)
-        // the toolbar's: expands the field first if the toolbar collapsed it
-        case (.command, "f"): if Theme.isPixel { window?.makeFirstResponder(pixelSearch) } else { searchItem.beginSearchInteraction() }
+        case (.command, "f"): window?.makeFirstResponder(search)
         // ⌘⌫ only deletes the profile from the list: in a text field it's the usual delete-to-start-of-line
         case (.command, _) where event.keyCode == 51 && tableFocused: deleteSelected()
         default: return false
@@ -569,7 +479,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     private func reloadIfChanged() {
-        guard window != nil, file.modified != loadedAt, !hasUnsavedChanges else { return }
+        guard root != nil, file.modified != loadedAt, !hasUnsavedChanges else { return }
         reloadFromFile()
     }
 
@@ -586,8 +496,8 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     private func refreshList() {
-        guard window != nil else { return }
-        let query = activeSearch.stringValue.lowercased()
+        guard root != nil else { return }
+        let query = search.stringValue.lowercased()
         let visible = entries.indices.filter { i in
             query.isEmpty || entries[i].name.lowercased().contains(query)
                 || ((entries[i].profile["label"] as? String)?.lowercased().contains(query) ?? false)
@@ -686,7 +596,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     /// ↓ (or Return) in the search field moves into the list.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard control === activeSearch, selector == #selector(NSResponder.moveDown(_:)) || selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+        guard control === search, selector == #selector(NSResponder.moveDown(_:)) || selector == #selector(NSResponder.insertNewline(_:)) else { return false }
         window?.makeFirstResponder(table)
         if let first = rows.firstIndex(where: { if case .entry = $0 { return true } else { return false } }) {
             table.selectRowIndexes([first], byExtendingSelection: false)
@@ -756,7 +666,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let dirty = form?.isDirty == true
         saveButton.isEnabled = dirty
         discardButton.isEnabled = dirty
-        window?.isDocumentEdited = hasUnsavedChanges
+        dirtyChanged()
         let previous = selectedName.map { file.history.count(for: $0) } ?? 0
         revertButton.isEnabled = form != nil && form?.draft == false && previous > 0
         revertButton.toolTip = (previous > 0
@@ -846,7 +756,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     }
 
     @objc private func addProfile() {
-        window?.orderOut(nil)
+        hide()
         picker.start { [weak self] target in
             guard let self else { return }
             if let target { self.open(target) } else { self.show() }
@@ -855,7 +765,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     private func changeMatch() {
         guard let form else { return }
-        window?.orderOut(nil)
+        hide()
         picker.start { [weak self] target in
             self?.show()
             guard let self, let target else { return }
