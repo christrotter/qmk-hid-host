@@ -55,41 +55,186 @@ private func shortened(_ text: String) -> String { text.count > 70 ? text.prefix
 private let qmkDescriptions: [String: String] = Dictionary(
     qmkKeycodeSections.flatMap { $0.entries.map { ($0.keycode, $0.description) } }, uniquingKeysWith: { a, _ in a })
 
-/// The small field a QMK keycode is typed in, under a row's menu, checked as the host would read it.
-private final class KeycodeEntry: NSViewController, NSTextFieldDelegate {
+/// Something a slot can do, as the keycode search lists it: an app's menu shortcut, one of the keyboard's own keycodes,
+/// a pedal's, or a QMK keycode. A function (MO(layer)) fills the field instead, to type its arguments.
+struct KeycodeCandidate {
+    let keycode: String
+    let title: String  // what's shown first: the menu item, or the keycode
+    let detail: String // after it: the keystroke and menu, or the keycode's description
+
+    /// How well it matches a search, lower first; nil when it doesn't. The keycode counts with or without its KC_.
+    func rank(_ query: String) -> Int? {
+        let k = keycode.lowercased(), bare = k.hasPrefix("kc_") ? String(k.dropFirst(3)) : k
+        let t = title.lowercased(), d = detail.lowercased()
+        func wordStarts(_ text: String) -> Bool {
+            text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { $0.hasPrefix(query) }
+        }
+        if k == query || bare == query { return 0 }
+        if k.hasPrefix(query) || bare.hasPrefix(query) { return 1 }
+        if t != k && wordStarts(t) { return 2 } // a menu item: "copy" finds Edit > Copy
+        if k.contains(query) { return 3 }
+        if wordStarts(d) { return 4 }
+        if t.contains(query) || d.contains(query) { return 5 }
+        return nil
+    }
+}
+
+/// The search a slot's keycode is picked or typed in, under its row's menu: typing lists what matches, best first,
+/// ↑ and ↓ move through the list and Return picks; text that isn't in the list is checked as the host would read it.
+private final class KeycodeEntry: NSViewController, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     let field = NSTextField()
     let message = NSTextField(wrappingLabelWithString: "")
+    var candidates: [KeycodeCandidate] = []
     var check: ((String) -> String?)? // a problem with the text, or nil
     var done: ((String) -> Void)?
     weak var popover: NSPopover?
+    private let table = NSTableView()
+    private var shown: [KeycodeCandidate] = []
+    private static let rowHeight: CGFloat = 24, maxShown = 60
 
     override func loadView() {
-        let hint = NSTextField(wrappingLabelWithString: "Any QMK keycode, e.g. KC_F13, MO(3), LT(2, KC_SPC), MT(MOD_LCTL, KC_ESC), OSM(MOD_LSFT).")
+        let hint = NSTextField(wrappingLabelWithString: "Search by keycode, key or menu item, or type any QMK keycode, e.g. KC_F13, MO(3), LT(2, KC_SPC), MT(MOD_LCTL, KC_ESC).")
         hint.textColor = Theme.secondaryText
         hint.font = Theme.label
         message.textColor = Theme.problem
         message.font = Theme.label
         field.font = Theme.field
+        field.placeholderString = "Search"
         field.delegate = self
         field.target = self
         field.action = #selector(ok)
-        field.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        field.widthAnchor.constraint(equalToConstant: 460).isActive = true
+        let column = NSTableColumn(identifier: .init("keycode"))
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.rowHeight = Self.rowHeight
+        table.intercellSpacing = .zero
+        table.dataSource = self
+        table.delegate = self
+        table.target = self
+        table.doubleAction = #selector(ok)
+        table.refusesFirstResponder = true // the field keeps the keys; ↑ and ↓ move the list from there
+        table.backgroundColor = Theme.isPixel ? Theme.panelBackground : .controlBackgroundColor
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .lineBorder
+        scroll.heightAnchor.constraint(equalToConstant: Self.rowHeight * 9 + 2).isActive = true
         let link = ThemedButton(title: "QMK's keycode list", target: self, action: #selector(openDocs))
         link.bezelStyle = .inline
         let okButton = ThemedButton(title: "OK", target: self, action: #selector(ok))
         okButton.keyEquivalent = "\r"
         let buttons = NSStackView(views: [link, NSView(), ThemedButton(title: "Cancel", target: self, action: #selector(cancel)), okButton])
-        let stack = NSStackView(views: [hint, field, message, buttons])
+        let stack = NSStackView(views: [hint, field, scroll, message, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
-        for v in [hint, message, buttons] { v.widthAnchor.constraint(equalTo: field.widthAnchor).isActive = true }
+        for v in [hint, scroll, message, buttons] { v.widthAnchor.constraint(equalTo: field.widthAnchor).isActive = true }
         view = ThemedBackground(stack)
     }
 
-    func controlTextDidChange(_ obj: Notification) { message.stringValue = "" }
+    /// Puts text in the field and lists what matches it; a function's placeholder arguments (MO(layer)) are selected,
+    /// ready to type over.
+    func fill(_ text: String) {
+        field.stringValue = text
+        search()
+        guard let open = text.firstIndex(of: "("), text.hasSuffix(")") else { return }
+        let start = text.distance(from: text.startIndex, to: open) + 1
+        field.currentEditor()?.selectedRange = NSRange(location: start, length: text.count - start - 1)
+    }
+
+    /// Lists the candidates matching the field, best first, and selects the best, so Return takes it; with nothing
+    /// typed, all of them in their own order (the app's menus first) and none selected.
+    private func search() {
+        let query = field.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
+        if query.isEmpty {
+            shown = Array(candidates.prefix(Self.maxShown))
+        } else {
+            shown = candidates.enumerated()
+                .compactMap { i, c in c.rank(query).map { (rank: $0, length: c.keycode.count, order: i, c: c) } }
+                .sorted { ($0.rank, $0.length, $0.order) < ($1.rank, $1.length, $1.order) }
+                .prefix(Self.maxShown).map(\.c)
+        }
+        table.reloadData()
+        // typed text that's a keycode function of its own (MO(3)) is taken as typed
+        let typedFunction = query.contains("(") && check?(field.stringValue) == nil
+        if query.isEmpty || shown.isEmpty || typedFunction {
+            table.deselectAll(nil)
+        } else {
+            table.selectRowIndexes([0], byExtendingSelection: false)
+            table.scrollRowToVisible(0)
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        message.stringValue = ""
+        search()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        let step: Int
+        switch selector {
+        case #selector(NSResponder.moveDown(_:)): step = 1
+        case #selector(NSResponder.moveUp(_:)): step = -1
+        default: return false
+        }
+        guard !shown.isEmpty else { return true }
+        let row = table.selectedRow < 0 ? (step > 0 ? 0 : shown.count - 1) : max(0, min(shown.count - 1, table.selectedRow + step))
+        table.selectRowIndexes([row], byExtendingSelection: false)
+        table.scrollRowToVisible(row)
+        return true
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let c = shown[row]
+        let selected = tableView.selectedRow == row
+        let text = NSMutableAttributedString(string: c.title + (c.keycode.contains("(") ? "…" : ""), attributes: [
+            .font: Theme.field, .foregroundColor: selected ? Theme.onSelection : Theme.text])
+        if !c.detail.isEmpty {
+            text.append(NSAttributedString(string: "    " + c.detail, attributes: [
+                .font: Theme.label, .foregroundColor: selected ? Theme.onSelection : Theme.secondaryText]))
+        }
+        let label = NSTextField(labelWithAttributedString: text)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.cell?.usesSingleLineMode = true
+        label.cell?.truncatesLastVisibleLine = true
+        label.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        label.toolTip = c.title == c.keycode ? c.detail : "\(c.keycode)    \(c.detail)"
+        let cell = NSTableCellView()
+        cell.addSubview(label)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -6),
+            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+        ])
+        return cell
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { KeycodeRowView() }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        // the rows' text colours follow the selection
+        table.reloadData(forRowIndexes: IndexSet(integersIn: 0..<shown.count), columnIndexes: [0])
+    }
 
     @objc private func ok() {
+        let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
+        if row >= 0, row < shown.count {
+            let c = shown[row]
+            if c.keycode.contains("(") && field.stringValue != c.keycode {
+                fill(c.keycode) // its arguments are still to be typed
+                return
+            }
+            if check?(c.keycode) == nil {
+                done?(c.keycode)
+                popover?.close()
+                return
+            }
+        }
         let text = field.stringValue.trimmingCharacters(in: .whitespaces)
         if let problem = check?(text) {
             message.stringValue = problem
@@ -103,6 +248,20 @@ private final class KeycodeEntry: NSViewController, NSTextFieldDelegate {
 
     @objc private func openDocs() {
         if let url = URL(string: "https://docs.qmk.fm/keycodes") { NSWorkspace.shared.open(url) }
+    }
+}
+
+/// The search's row: in an 8-bit look the selection is a block of the palette's selection colour.
+private final class KeycodeRowView: NSTableRowView {
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard Theme.isPixel else { return super.drawSelection(in: dirtyRect) }
+        Theme.selection.setFill()
+        bounds.fill()
+    }
+
+    override var isEmphasized: Bool {
+        get { true } // the field has the focus, not the table, but the selection is what Return takes
+        set {}
     }
 }
 
@@ -537,6 +696,10 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             for v in [row.action, row.slot.led ? row.led : nil, row.record] as [NSView?] {
                 views.append(v.map(borrow) ?? NSView())
             }
+            let search = ThemedButton(title: "Search…", target: self, action: #selector(searchPressed(_:)))
+            search.tag = i
+            search.toolTip = "Search for what this does: a keycode, a key or one of the app's menu items"
+            views.append(search)
             grid.addRow(with: views)
         }
         if let still = stillLeds[slot] {
@@ -691,7 +854,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 qmk.submenu?.addItem(sub)
             }
             menu.addItem(qmk)
-            let type = NSMenuItem(title: "Type a keycode…", action: #selector(typeKeycode(_:)), keyEquivalent: "")
+            let type = NSMenuItem(title: "Search or type a keycode…", action: #selector(typeKeycode(_:)), keyEquivalent: "")
             type.target = self
             type.tag = i
             menu.addItem(type)
@@ -877,7 +1040,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         popover.contentViewController = entry
         entry.popover = popover
         _ = entry.view
-        entry.field.stringValue = text
+        entry.candidates = keycodeCandidates(row: index)
         let custom = rows[index].slot.pedal ? [:] : self.custom
         entry.check = { text in
             if text.isEmpty { return "Type a keycode." }
@@ -891,11 +1054,26 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         entryPopover = popover
         popover.show(relativeTo: rows[index].action.bounds, of: rows[index].action, preferredEdge: .maxY)
         popover.contentViewController?.view.window?.makeFirstResponder(entry.field)
-        // a function's placeholder arguments (MO(layer)) are selected, ready to type over
-        if let open = text.firstIndex(of: "("), text.hasSuffix(")") {
-            let start = text.distance(from: text.startIndex, to: open) + 1
-            entry.field.currentEditor()?.selectedRange = NSRange(location: start, length: text.count - start - 1)
+        entry.fill(text)
+    }
+
+    /// What the search lists for a row: the app's menu shortcuts, then the pedal's mouse and modifier keys or the
+    /// keyboard's own keycodes, then every QMK keycode.
+    private func keycodeCandidates(row index: Int) -> [KeycodeCandidate] {
+        var list = shortcuts.map { KeycodeCandidate(keycode: $0.keystroke.keycode, title: $0.title, detail: "\($0.keystroke.display)    \($0.menu) menu") }
+        if rows[index].slot.pedal {
+            list += pedalKeycodes.map { KeycodeCandidate(keycode: $0.1, title: $0.0, detail: $0.1) }
+        } else {
+            list += custom.keys.sorted().map { KeycodeCandidate(keycode: $0, title: $0, detail: "the keyboard's own") }
         }
+        list += qmkKeycodeSections.flatMap { section in
+            section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description) }
+        }
+        return list
+    }
+
+    @objc private func searchPressed(_ sender: NSButton) {
+        showKeycodeEntry(row: sender.tag, text: "")
     }
     func controlTextDidChange(_ obj: Notification) { notifyChange() }
 
