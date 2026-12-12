@@ -2,7 +2,7 @@ import AppKit
 
 // The App Profiles tab: every profile in profiles.json in a list on the left (apps, then sites; running ones first,
 // ones that aren't running dimmed at the bottom; the profile the keyboard is using now marked), and the selected one's
-// editor on the right. "Customize an App…" opens it on the picked app. Saving writes the file; the host reloads it on
+// editor on the right. `+` (⌘N) picks an app with the crosshair. Saving writes the file; the host reloads it on
 // the next app switch, so a profile picked with the crosshair brings its app back to the front to take effect.
 // It's built to stay out of the way: no dialogs while you work. Unsaved edits stay with their profile while you look
 // at others (a dot marks them), delete, revert and discard happen at once and can be undone (⌘Z, or the Undo button in
@@ -212,6 +212,14 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     // MARK: opening
 
     func show() { present() }
+
+    /// Shows the tab on the profile of the app that was in front (the one marked IN USE), if it has one.
+    func showInUse() {
+        show()
+        // Chrome's tab is only asked for while the window is open, so ask now for a site's profile
+        if lastFront.bundleId == chromeBundleId, lastFront.domain == nil { lastFront.domain = activeChromeDomain() }
+        if let name = liveName() { select(name) }
+    }
 
     // MARK: tab
 

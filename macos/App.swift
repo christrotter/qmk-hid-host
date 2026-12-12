@@ -1,16 +1,18 @@
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private let log: LogStore, supervisor: Supervisor
     private let logWindow: LogWindow, configWindow: ConfigWindow
     private let picker = Picker(), profilesWindow: ProfilesWindow
     private let sync: SyncMonitor, backupWindow: BackupHistoryWindow
     private let settingsWindow = SettingsWindow()
     private let mainWindow: MainWindow
+    private let hostPage: HostPage
     private var statusItem: NSStatusItem!
     private let badgeView = NSImageView() // over the button, so the logo can stay a template image
     private var signals: [DispatchSourceSignal] = []
     private var quitWithoutAsking = false
+    private var openedOnce = false
     private let configPath: String
 
     init(host: String, config: String, logPath: String) {
@@ -23,7 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         profilesWindow = ProfilesWindow(configPath: config, picker: picker)
         sync = SyncMonitor(configPath: config)
         backupWindow = BackupHistoryWindow(configPath: config) { supervisor.restart() }
-        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .backup: backupWindow, .logs: logWindow,
+        hostPage = HostPage(supervisor: supervisor, log: log, sync: sync, hostPath: host, configPath: config)
+        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .backup: backupWindow, .host: hostPage, .logs: logWindow,
                                         .config: configWindow, .settings: settingsWindow])
         super.init()
         let main = mainWindow
@@ -32,17 +35,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         configWindow.present = { main.show(.config) }
         profilesWindow.dirtyChanged = { main.updateEdited() }
         configWindow.dirtyChanged = { main.updateEdited() }
+        hostPage.showLogs = { main.show(.logs) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Theme.start(configPath: configPath)
         NSApp.mainMenu = makeMainMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let menu = NSMenu()
-        menu.delegate = self
-        menu.autoenablesItems = false
-        statusItem.menu = menu
+        // a left click opens the window; a right (or control-) click shows the short menu (statusClicked)
         if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusClicked)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             badgeView.translatesAutoresizingMaskIntoConstraints = false
             badgeView.setAccessibilityElement(false)
             button.addSubview(badgeView)
@@ -53,7 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 badgeView.heightAnchor.constraint(equalToConstant: StatusIcon.size),
             ])
         }
-        supervisor.onChange = { [weak self] in self?.updateIcon() }
+        supervisor.onChange = { [weak self] in
+            self?.updateIcon()
+            self?.hostPage.refresh()
+        }
         sync.onChange = { [weak self] in self?.updateIcon() }
         sync.onNewConflict = { [weak self] status in
             // not from inside the timer: the alerts run modally
@@ -115,40 +122,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             + (supervisor.missingDevices.isEmpty ? "" : "\nDisconnected: " + supervisor.missingDevices.joined(separator: ", "))
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        add(menu, statusText, nil)
-        if case .running = supervisor.state {
-            let devices = supervisor.connectedDevices
-            for name in devices.isEmpty ? ["No devices connected"] : devices {
-                add(menu, name, nil)
-                menu.items.last?.indentationLevel = 1
-            }
-            menu.addItem(.separator())
-            for line in sync.menuLines { add(menu, line, nil) }
-            if sync.hasConflict { add(menu, "Resolve Sync Conflict…", #selector(resolveConflict)) }
-        }
-        menu.addItem(.separator())
-        add(menu, "Customize an App…", #selector(customizeApp))
-        menu.items.last?.image = NSImage(systemSymbolName: "scope", accessibilityDescription: "Customize an app")
-        add(menu, "App Profiles…", #selector(showProfiles))
-        menu.items.last?.image = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: "App profiles")
-        add(menu, "Keyboard Backup History…", #selector(showBackupHistory))
-        menu.items.last?.image = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "Keyboard backup history")
-        menu.addItem(.separator())
-        add(menu, "Show Logs…", #selector(showLogs))
-        add(menu, "Edit Configuration…", #selector(showConfig))
-        add(menu, "Settings…", #selector(showSettings))
-        menu.items.last?.keyEquivalent = ","
-        menu.addItem(.separator())
-        if supervisor.state == .stopped {
-            add(menu, "Start Host", #selector(restartHost))
+    @objc private func statusClicked() {
+        guard let event = NSApp.currentEvent else { return }
+        if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            // shown by the button itself, so it sits under the icon like any status menu, then taken off again so
+            // the next left click opens the window instead
+            statusItem.menu = makeStatusMenu()
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
         } else {
-            add(menu, "Restart Host", #selector(restartHost))
-            add(menu, "Stop Host", #selector(stopHost))
+            openApp()
         }
+    }
+
+    /// The right-click menu: open the app, the host (its state, then start or restart and stop), a sync conflict
+    /// left for later, quit. Everything else is in the window.
+    private func makeStatusMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        add(menu, "Open QMK HID Host", #selector(openApp))
+        let host = NSMenu()
+        host.autoenablesItems = false
+        add(host, statusText, #selector(showHost))
+        host.addItem(.separator())
+        if supervisor.state == .stopped {
+            add(host, "Start Host", #selector(restartHost))
+        } else {
+            add(host, "Restart Host", #selector(restartHost))
+            add(host, "Stop Host", #selector(stopHost))
+        }
+        let hostItem = NSMenuItem(title: "Host", action: nil, keyEquivalent: "")
+        hostItem.submenu = host
+        menu.addItem(hostItem)
+        if sync.hasConflict { add(menu, "Resolve Sync Conflict…", #selector(resolveConflict)) }
         menu.addItem(.separator())
         add(menu, "Quit", #selector(quit))
+        return menu
     }
 
     private func add(_ menu: NSMenu, _ title: String, _ action: Selector?) {
@@ -158,19 +167,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item)
     }
 
-    @objc private func showLogs() { mainWindow.show(.logs) }
-    @objc private func showProfiles() { mainWindow.show(.profiles) }
-    @objc private func customizeApp() {
-        // the menu is still closing; start once it's gone so the overlay gets the next click
-        DispatchQueue.main.async { [weak self] in
-            self?.picker.start { target in
-                if let target { self?.profilesWindow.open(target) }
-            }
+    /// The window: the first time, on App Profiles with the profile of the app in front (the one IN USE) selected;
+    /// after that, on whichever tab was showing.
+    @objc private func openApp() {
+        if openedOnce {
+            mainWindow.show()
+        } else {
+            openedOnce = true
+            profilesWindow.showInUse()
         }
     }
-    @objc private func showConfig() { mainWindow.show(.config) }
-    @objc private func showSettings() { mainWindow.show(.settings) }
-    @objc private func showBackupHistory() { mainWindow.show(.backup) }
+
+    @objc private func showHost() { mainWindow.show(.host) }
+    @objc private func showSettings() { mainWindow.show(.settings) } // the main menu's Settings… (⌘,)
     @objc private func resolveConflict() {
         guard let status = sync.status else { return }
         DispatchQueue.main.async { [weak self] in if let self { resolveSyncConflicts(status, monitor: self.sync) } }

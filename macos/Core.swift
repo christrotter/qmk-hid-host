@@ -114,7 +114,7 @@ final class Supervisor {
     var onChange: (() -> Void)?
     private let host: String, config: String, log: LogStore
     private var process: Process?
-    private var startedAt = Date()
+    private(set) var startedAt = Date()
     private var backoff = 1
     private var startWhenStopped = false
     private var generation = 0
