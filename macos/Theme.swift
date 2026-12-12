@@ -242,8 +242,12 @@ enum Theme {
         return cg
     }
 
-    /// QMK's colour names (quantum/color.h) as AppKit colours, from their hue and saturation at full brightness.
+    /// QMK's colour names (quantum/color.h) as AppKit colours, from their hue and saturation at full brightness; a
+    /// custom colour's title, its hex code ("#FF8000", ColourPicker.swift), as itself.
     static func qmkColour(_ name: String?) -> NSColor? {
+        if let name, name.hasPrefix("#"), name.count == 7, let v = Int(name.dropFirst(), radix: 16) {
+            return NSColor(srgbRed: CGFloat(v >> 16 & 0xFF) / 255, green: CGFloat(v >> 8 & 0xFF) / 255, blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+        }
         let hs: [String: (CGFloat, CGFloat)] = [
             "RED": (0, 255), "CORAL": (11, 176), "ORANGE": (21, 255), "GOLDENROD": (30, 218), "GOLD": (36, 255),
             "YELLOW": (43, 255), "CHARTREUSE": (64, 255), "GREEN": (85, 255), "SPRINGGREEN": (106, 255),

@@ -312,6 +312,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private var heldModifier: Int? // a modifier pressed while recording, recorded on its own if it's let go first
     private var sectionMenus: [QMKSectionMenu] = [] // the submenus' delegates, which NSMenu doesn't keep
     private var entryPopover: NSPopover?
+    private var colourPopover: NSPopover?
+    private var colourShown: [ObjectIdentifier: Int] = [:] // each colour popup's choice, for Custom… to put back
     private var themeObserver: NSObjectProtocol?
     private var menuObservers: [NSObjectProtocol] = []
 
@@ -422,10 +424,9 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         labelField.delegate = self
         // the label first: it's what the keyboard's screens show (on the board above)
         formRow("Display label:", [labelField, label("Profile name:"), nameField])
-        colour.addItem(withTitle: "None")
-        colour.addItems(withTitles: colourNames)
+        fillColours(colour, none: "None")
         colour.target = self
-        colour.action = #selector(changed)
+        colour.action = #selector(changed(_:))
         formRow("Layer colour:", [colour])
         urlField.placeholderString = "https://… (the app's keyboard shortcuts page, optional)"
         urlField.delegate = self
@@ -458,9 +459,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 row.action.action = #selector(actionChanged(_:))
                 row.action.tag = rows.count
                 row.led.target = self
-                row.led.action = #selector(changed)
-                row.led.addItem(withTitle: "No change")
-                row.led.addItems(withTitles: colourNames)
+                row.led.action = #selector(changed(_:))
+                fillColours(row.led, none: "No change")
                 row.action.widthAnchor.constraint(equalToConstant: 330).isActive = true
                 let turn = direction == "ccw" ? "  ⟲" : direction == "cw" ? "  ⟳" : ""
                 let title = label(slot.title + turn)
@@ -573,10 +573,71 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private func ledPopup() -> NSPopUpButton {
         let popup = ThemedPopUpButton()
         popup.target = self
-        popup.action = #selector(changed)
-        popup.addItem(withTitle: "No change")
-        popup.addItems(withTitles: colourNames)
+        popup.action = #selector(changed(_:))
+        fillColours(popup, none: "No change")
         return popup
+    }
+
+    // MARK: colours
+
+    /// A colour popup's items: none, QMK's colour names, then any custom colours (added as they're picked) and
+    /// Custom…, which opens the wheel.
+    private func fillColours(_ popup: NSPopUpButton, none: String) {
+        popup.addItem(withTitle: none)
+        popup.addItems(withTitles: colourNames)
+        popup.menu?.addItem(.separator())
+        let custom = NSMenuItem(title: "Custom…", action: #selector(customColour(_:)), keyEquivalent: "")
+        custom.target = self
+        custom.representedObject = popup
+        popup.menu?.addItem(custom)
+        colourShown[ObjectIdentifier(popup)] = 0
+    }
+
+    /// Shows a colour value from the profile (a QMK name, or [hue, sat]) in a colour popup, adding a custom colour's
+    /// item if it hasn't one; nothing, or a value it can't read, shows the popup's first item.
+    private func showColour(_ value: Any?, in popup: NSPopUpButton) {
+        guard let choice = colourChoice(value) else {
+            popup.selectItem(at: 0)
+            colourShown[ObjectIdentifier(popup)] = 0
+            return
+        }
+        if popup.item(withTitle: choice.title) == nil, let hs = choice.hueSat, let menu = popup.menu {
+            let item = NSMenuItem(title: choice.title, action: nil, keyEquivalent: "")
+            item.representedObject = hs
+            menu.insertItem(item, at: 1 + colourNames.count) // after the names, before the separator
+        }
+        popup.selectItem(withTitle: choice.title)
+        colourShown[ObjectIdentifier(popup)] = popup.indexOfSelectedItem
+    }
+
+    /// A colour popup's choice as the profile saves it: a QMK name, [hue, sat] for a custom colour, nil for none.
+    private func colourValue(_ popup: NSPopUpButton) -> Any? {
+        guard popup.indexOfSelectedItem > 0, let item = popup.selectedItem else { return nil }
+        return item.representedObject as? [Int] ?? item.title
+    }
+
+    @objc private func customColour(_ sender: NSMenuItem) {
+        guard let popup = sender.representedObject as? NSPopUpButton else { return }
+        // the system's popup selects Custom… before sending its action; show the choice it had until one's picked
+        popup.selectItem(at: colourShown[ObjectIdentifier(popup)] ?? 0)
+        let start = (colourValue(popup) as? [Int]).map { ($0[0], $0[1]) }
+            ?? (popup.selectedItem.flatMap { Theme.qmkColour($0.title) }).map { c -> (Int, Int) in
+                let rgb = c.usingColorSpace(.sRGB) ?? c
+                return (Int((rgb.hueComponent * 255).rounded()) % 255, Int((rgb.saturationComponent * 255).rounded()))
+            } ?? (0, 255)
+        colourPopover?.close()
+        let picker = ColourPicker(hue: start.0, sat: start.1)
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = picker
+        picker.popover = popover
+        picker.done = { [weak self, weak popup] h, s in
+            guard let self, let popup else { return }
+            self.showColour([h, s], in: popup)
+            self.notifyChange()
+        }
+        colourPopover = popover
+        popover.show(relativeTo: popup.bounds, of: popup, preferredEdge: .maxY)
     }
 
     private func label(_ text: String) -> NSTextField {
@@ -880,9 +941,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private func prefill() {
         nameField.stringValue = originalName
         labelField.stringValue = original["label"] as? String ?? ""
-        if let c = original["colour"] as? String, colourNames.contains(c.uppercased()) {
-            colour.selectItem(withTitle: c.uppercased())
-        }
+        showColour(original["colour"], in: colour)
         urlField.stringValue = original["shortcutsUrl"] as? String ?? ""
         updateMatchLabel()
         let slots = original["slots"] as? [String: [String: Any]] ?? [:]
@@ -890,16 +949,9 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             let spec = slots[rows[i].slot.name] ?? [:]
             rows[i].current = spec[rows[i].direction ?? "keycode"] as? String
             rows[i].selection = rows[i].current
-            let ledKey = rows[i].direction.map { $0 + "Led" } ?? "led"
-            if let led = spec[ledKey] as? String, colourNames.contains(led.uppercased()) {
-                rows[i].led.selectItem(withTitle: led.uppercased())
-            }
+            showColour(spec[rows[i].direction.map { $0 + "Led" } ?? "led"], in: rows[i].led)
         }
-        for (name, popup) in stillLeds {
-            if let led = slots[name]?["led"] as? String, colourNames.contains(led.uppercased()) {
-                popup.selectItem(withTitle: led.uppercased())
-            }
-        }
+        for (name, popup) in stillLeds { showColour(slots[name]?["led"], in: popup) }
         for (name, field) in ringNames { field.stringValue = slots[name]?["label"] as? String ?? "" }
         rebuildActionMenus()
     }
@@ -910,7 +962,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         profile["match"] = match
         let label = labelField.stringValue.trimmingCharacters(in: .whitespaces)
         profile["label"] = label.isEmpty ? nil : label
-        profile["colour"] = colour.indexOfSelectedItem <= 0 ? nil : colour.titleOfSelectedItem
+        profile["colour"] = colourValue(colour)
         let url = urlField.stringValue.trimmingCharacters(in: .whitespaces)
         profile["shortcutsUrl"] = url.isEmpty ? nil : url
         var slots = original["slots"] as? [String: [String: Any]] ?? [:]
@@ -918,12 +970,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         for row in rows {
             var spec = slots[row.slot.name] ?? [:]
             spec[row.direction ?? "keycode"] = row.selection
-            if row.led.indexOfSelectedItem > 0 { spec[row.direction.map { $0 + "Led" } ?? "led"] = row.led.titleOfSelectedItem }
+            if let led = colourValue(row.led) { spec[row.direction.map { $0 + "Led" } ?? "led"] = led }
             if !spec.isEmpty { slots[row.slot.name] = spec }
         }
-        for (name, popup) in stillLeds where popup.indexOfSelectedItem > 0 {
+        for (name, popup) in stillLeds {
+            guard let led = colourValue(popup) else { continue }
             var spec = slots[name] ?? [:]
-            spec["led"] = popup.titleOfSelectedItem
+            spec["led"] = led
             slots[name] = spec
         }
         for (name, field) in ringNames {
@@ -1010,7 +1063,12 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
 
     // MARK: actions
 
-    @objc private func changed() { notifyChange() }
+    @objc private func changed(_ sender: Any?) {
+        if let popup = sender as? NSPopUpButton, colourShown[ObjectIdentifier(popup)] != nil {
+            colourShown[ObjectIdentifier(popup)] = popup.indexOfSelectedItem
+        }
+        notifyChange()
+    }
 
     @objc private func actionChanged(_ sender: NSPopUpButton) {
         rows[sender.tag].selection = sender.selectedItem?.representedObject as? String

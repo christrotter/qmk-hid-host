@@ -559,6 +559,9 @@ mod tests {
         // R_R2_C1 is matrix (14, 5), L_THUMB_3 (0, 2)
         assert_eq!(slot_entries("R_R2_C1", &colour_only, &none), Ok(vec![[89, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert_eq!(slot_entries("L_THUMB_3", &colour_only, &none), Ok(vec![[2, 1, 0x00, 0x01, 0, 0, 128, 255]]));
+        // a custom colour, as the menu-bar app's colour wheel saves it: [hue, sat]
+        let custom: SlotSpec = serde_json::from_str(r#"{"led": [21, 200]}"#).unwrap();
+        assert_eq!(slot_entries("R_R2_C1", &custom, &none), Ok(vec![[89, 1, 0x00, 0x01, 0, 0, 21, 200]]));
     }
 
     // every key in keyboard.json's LAYOUT, by name, at its matrix row * 6 + column

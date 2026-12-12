@@ -698,7 +698,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             let detail = running ? (label ?? "") : "not running" + (label.map { " · \($0)" } ?? "")
             cell.subtitle.stringValue = detail
             cell.running = running
-            cell.swatchColour = Theme.qmkColour(entry.profile["colour"] as? String)
+            cell.swatchColour = profileColour(entry.profile["colour"])
             cell.applyTheme()
             cell.isLive = !entry.draft && entry.name == liveName()
             return cell
