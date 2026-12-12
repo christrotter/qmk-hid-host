@@ -29,6 +29,7 @@ enum Sub {
     Commit = 6,
     Abort = 7,
     Read = 8,
+    Delete = 9,
     SyncBegin = 0x0B,
     SyncEnd = 0x0C,
 }
@@ -227,6 +228,15 @@ impl Client {
             }
         })?, &format!("commit {name}"))?;
         Ok(get32(&r, 6))
+    }
+
+    // deletes the file and its older versions; fine if it isn't there
+    pub fn delete(&mut self, name: &str) -> Result<(), Error> {
+        let r = self.request(Sub::Delete, |p| set_name(p, name))?;
+        if r[5] == NOT_FOUND {
+            return Ok(());
+        }
+        Self::check(r, &format!("delete {name}")).map(|_| ())
     }
 
     // reads the whole current file and checks it against its checksum

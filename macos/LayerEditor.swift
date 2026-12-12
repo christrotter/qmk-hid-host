@@ -1,9 +1,9 @@
 import AppKit
 
-// Editing a base layer at home base (step 4c of the firmware's menu-bar-app-redesign.md): a popover by the part clicked
-// on the board, with its keycode (an encoder's two turns) and its led. Each change goes into the window's draft of the
-// layer at once, undoably; Save Layers writes layers.json and layers.c (BaseLayers.save). Building and flashing stay
-// build.sh's, and so do the firmware's VERSION and release.md.
+// Editing a base layer (step 4c of the firmware's menu-bar-app-redesign.md): a popover by the part clicked on the board,
+// with its keycode (an encoder's two turns) and its led, and the factory default to go back to. Each change goes into
+// the window's draft of the layer at once, undoably; Save Layers writes layers-overlay.json (BaseLayers.save), which
+// the host puts on the keyboard: no flashing.
 
 final class LayerEditController: NSObject, NSPopoverDelegate {
     /// The layer as edited so far.
@@ -11,6 +11,8 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
     /// Changes a layer's draft, undoably; the string names the change for Undo.
     var change: (String, String, (inout BaseLayer) -> Void) -> Void = { _, _, _ in }
     var layerNames: () -> [String] = { [] }
+    /// The layer as compiled into the firmware (layers.json), for Use Factory.
+    var factory: (String) -> BaseLayer? = { _ in nil }
     var keymap = KeymapNames()
     var colours = LedColours(defines: [:])
     /// The popover closed.
@@ -112,8 +114,10 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         let title = NSTextField(labelWithString: name)
         title.font = Theme.heading
         content.addArrangedSubview(title)
-        content.addArrangedSubview(secondary("On \(layer.title). Saved with Save Layers; on the keyboard once build.sh builds and flashes it."))
+        content.addArrangedSubview(secondary("On \(layer.title). Save Layers puts it on the keyboard, no flashing needed."))
         let cells = values(layer, target)
+        let base = factory(layerName)
+        let factoryCells = base.map { values($0, target) }
         for warning in Set(cells.compactMap(Self.warning)).sorted() {
             let field = NSTextField(wrappingLabelWithString: warning)
             field.font = Theme.label
@@ -141,7 +145,14 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
             clear.tag = row
             clear.isEnabled = value != "_______"
             clear.toolTip = "Let the layer below's key through (_______)"
-            grid.addRow(with: [label, shown, search, record, clear])
+            var row5: NSView = NSGridCell.emptyContentView
+            if let was = factoryCells?[row], was != value {
+                let reset = ThemedButton(title: "Use Factory", target: self, action: #selector(factoryPressed(_:)))
+                reset.tag = row
+                reset.toolTip = "Go back to the firmware's \(was == "_______" ? "transparent (_______)" : was)"
+                row5 = reset
+            }
+            grid.addRow(with: [label, shown, search, record, clear, row5])
         }
         if let current = led(layer, target) {
             let popup = ThemedPopUpButton()
@@ -155,10 +166,33 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
             popup.selectItem(withTitle: current)
             popup.target = self
             popup.action = #selector(ledChosen(_:))
-            grid.addRow(with: [label("LED:"), popup])
+            var views: [NSView] = [label("LED:"), popup]
+            if let base, let was = led(base, target), was != current {
+                let reset = ThemedButton(title: "Use Factory", target: self, action: #selector(factoryLedPressed(_:)))
+                reset.toolTip = "Go back to the firmware's \(was)"
+                views += [NSGridCell.emptyContentView, NSGridCell.emptyContentView, NSGridCell.emptyContentView, reset]
+            }
+            grid.addRow(with: views)
         }
         grid.column(at: 0).xPlacement = .trailing
         content.addArrangedSubview(grid)
+    }
+
+    @objc private func factoryPressed(_ sender: NSButton) {
+        guard let (layer, target, _) = current, let base = factory(layer) else { return }
+        setValue(values(base, target)[sender.tag], row: sender.tag)
+    }
+
+    @objc private func factoryLedPressed(_ sender: NSButton) {
+        guard let (layer, target, name) = current, let base = factory(layer), let was = led(base, target) else { return }
+        change(layer, "Change \(name)'s LED") { l in
+            switch target {
+            case .key(_, let led?): l.leds[led] = was
+            case .dpad(_, let led?): l.dpad[led] = was
+            default: break
+            }
+        }
+        refresh()
     }
 
     private static let ledHelp = ["___t___": "Transparent: the layer below's colour", "___o___": "Off", "___b___": "The keyboard's base effect"]

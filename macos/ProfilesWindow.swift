@@ -173,7 +173,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let topBar = NSStackView()
     private var profileBarViews: [NSView] = [] // search, +, −, Edit as JSON…: only on the APP layer
     // the layer picker, at the left of the top bar: APP is the profiles (the list and the editor), any other layer the
-    // whole board from the firmware repo's layers.json (step 4b), edited there (4c: LayerEditor.swift)
+    // whole board from the firmware repo's layers.json (step 4b) with layers-overlay.json's changes over it, edited there
+    // (LayerEditor.swift) and saved to the overlay, which the host puts on the keyboard
+
     private let layers = BaseLayers()
     private var layerPicker: ThemedSegmentedControl?
     private var layerNames: [String] = []
@@ -183,14 +185,18 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let layerPage = NSView()
     private let layerBoard = LayerBoardView()
     private let layerNote = NSTextField(wrappingLabelWithString: "")
-    // editing base layers (step 4c): each edited layer's draft until Save Layers writes layers.json
+    // editing base layers: each edited layer's draft until Save Layers writes layers-overlay.json
     private var layerDrafts: [String: BaseLayer] = [:]
-    private var layersStale = false // layers.json changed on disk under the drafts: Save refuses until Discard
+    private var layersStale = false // layers.json or the overlay changed on disk under the drafts: Save refuses until Discard
     private var layerGuardShown = false // Save's warning about QK_BOOT or _MGMT was shown; a second Save goes ahead
     private let layerEditor = LayerEditController()
     private let layerMessage = NSTextField(labelWithString: "")
     private let layerSave = ThemedButton(title: "Save Layers", target: nil, action: nil)
     private let layerDiscard = ThemedButton(title: "Discard Changes", target: nil, action: nil)
+    private let layerReset = ThemedButton(title: "Reset Layer", target: nil, action: nil)
+    // the host's layers-status.json: what the keyboard did with the overlay; read every 2 s while a base layer shows
+    private var layerStatus: [String: Any] = [:]
+    private var layerStatusTimer: Timer?
     private var profileViews: [NSView] = [] // the split, the rule and the save section
     private var split: NSSplitView?
     private var dividerPlaced = false
@@ -258,6 +264,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         buildIfNeeded()
         if loadedAt == nil || (file.modified != loadedAt && !hasUnsavedChanges) { reloadFromFile() }
         reloadLayers()
+        followLayerStatus(!layerPage.isHidden)
     }
 
     func didShow() {
@@ -279,6 +286,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         form?.closeSlotEditor()
         form?.stopRecording()
         layerEditor.close()
+        followLayerStatus(false)
     }
 
     var firstResponder: NSView? { table }
@@ -491,18 +499,22 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerEditor.layer = { [weak self] name in self?.layerDrafts[name] ?? self?.layers.layers.first { $0.name == name } }
         layerEditor.change = { [weak self] name, action, edit in self?.editLayer(name, action, edit) }
         layerEditor.layerNames = { [weak self] in self?.layers.layers.map(\.name) ?? [] }
+        layerEditor.factory = { [weak self] name in self?.layers.factory.first { $0.name == name } }
         layerEditor.onClose = { [weak self] in self?.layerBoard.openPart = nil }
         layerSave.target = self
         layerSave.action = #selector(saveLayersClicked)
         layerSave.isPrimary = true
-        layerSave.toolTip = "Write the layers to layers.json and regenerate layers.c  ⌘S"
+        layerSave.toolTip = "Save your layer changes to layers-overlay.json; the host puts them on the keyboard, no flashing  ⌘S"
         layerDiscard.target = self
         layerDiscard.action = #selector(discardLayers)
-        layerDiscard.toolTip = "Throw away the unsaved layer changes and read layers.json again  ⌘."
+        layerDiscard.toolTip = "Throw away the unsaved layer changes  ⌘."
+        layerReset.target = self
+        layerReset.action = #selector(resetLayer)
+        layerReset.toolTip = "Put this layer back to the firmware's compiled layout (layers.json); Save Layers to put that on the keyboard"
         layerMessage.textColor = Theme.secondaryText
         layerMessage.lineBreakMode = .byTruncatingTail
         layerMessage.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        let bar = NSStackView(views: [layerMessage, layerDiscard, layerSave])
+        let bar = NSStackView(views: [layerMessage, layerReset, layerDiscard, layerSave])
         bar.alignment = .centerY
         bar.spacing = 10
         bar.translatesAutoresizingMaskIntoConstraints = false
@@ -555,7 +567,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerMessageIsProblem = false
         undo.registerUndo(withTarget: self) { target in target.setLayerDraft(name, before, action: action) }
         undo.setActionName(action)
-        if name == shownLayer, let shown = shownBaseLayer { layerBoard.shown = shown }
+        if name == shownLayer, let shown = shownBaseLayer {
+            layerBoard.shown = shown
+            layerBoard.changed = layers.isChanged(shown, from: layers.factory.first { $0.name == name })
+        }
         updateLayerBar()
     }
 
@@ -565,6 +580,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerSave.isEnabled = dirty
         layerSave.wantsAttention = dirty
         layerDiscard.isEnabled = dirty
+        layerReset.isEnabled = shownBaseLayer.map { shown in shown != layers.factory.first { $0.name == shown.name } } ?? false
         if let picker = layerPicker {
             for (i, name) in layerNames.enumerated() where i < picker.segmentCount {
                 let title = name.hasPrefix("_") ? String(name.dropFirst()) : name
@@ -575,15 +591,71 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if layerMessageIsProblem { return } // a save's result or problem stays until the next change
         let edited = layerDrafts.keys.sorted().map { $0.hasPrefix("_") ? String($0.dropFirst()) : $0 }
         if layersStale {
-            sayLayers("layers.json changed on disk under your changes. Discard them to load it.", problem: true)
+            sayLayers("layers.json or layers-overlay.json changed on disk under your changes. Discard them to load it.", problem: true)
         } else if dirty {
             sayLayers("Unsaved changes on \(edited.joined(separator: ", ")).", problem: false)
-        } else if layers.changedSinceBuild {
-            sayLayers("Changed since the last build: not on the keyboard until build.sh builds and flashes it (bump VERSION and add a release.md entry first).",
-                      problem: false, notice: true)
         } else {
-            sayLayers("", problem: false)
+            let (text, problem) = keyboardLayerStatus()
+            sayLayers(text, problem: problem, notice: !problem)
         }
+    }
+
+    /// What the keyboard is doing with the saved changes, from the host's layers-status.json.
+    private func keyboardLayerStatus() -> (String, Bool) {
+        let saved = layers.layers.reduce(0) { $0 + layers.changeCount($1.name) }
+        let overlay = file.url.deletingLastPathComponent().appendingPathComponent(BaseLayers.overlayName)
+        let savedAt = ((try? FileManager.default.attributesOfItem(atPath: overlay.path))?[.modificationDate] as? Date)
+            .map { Int($0.timeIntervalSince1970) } ?? 0
+        let builtFrom = layerStatus["source_mtime"] as? Int ?? 0
+        let applied = layerStatus["applied"] as? Int ?? 0
+        let errors = layerStatus["errors"] as? [String] ?? []
+        let changes = { (n: Int) in n == 1 ? "1 change" : "\(n) changes" }
+        if saved == 0, savedAt == 0 { return ("No changes from the factory layout.", false) }
+        if savedAt > builtFrom { return ("Saved. Waiting for the host to put it on the keyboard (is it running?).", false) }
+        var text: String
+        var problem = false
+        switch layerStatus["keyboard"] as? String {
+        case "applied": text = saved == 0 ? "The factory layout, on the keyboard." : "On the keyboard: \(changes(applied)) from the factory layout."
+        case "pending": text = "On the keyboard once every key is up."
+        case "none": text = saved == 0 ? "The factory layout, on the keyboard." : "Not on the keyboard yet."
+        case "other-firmware": text = "The keyboard's firmware changed; the host is building your changes for it again."
+        case "damaged": text = "The keyboard couldn't read your changes, so it's using the factory layout; the host sends them once more."; problem = true
+        case "refused":
+            text = "The keyboard refused your changes: no key would be QK_BOOT or reach _MGMT. It's using the factory layout."; problem = true
+        case "safe-start": text = "Safe start: the keyboard is ignoring your changes until it's plugged in again."; problem = true
+        case "unsupported": text = "Saved, but the keyboard's firmware is older than 5.11.0, so it can't use them yet."; problem = true
+        case "offline": text = "Saved. On the keyboard when one connects."
+        default: text = "Saved."
+        }
+        if let first = errors.first {
+            text += " \(errors.count == 1 ? "1 change" : "\(errors.count) changes") left out: \(first)"
+            problem = true
+        }
+        return (text, problem)
+    }
+
+    /// Rereads the host's layers-status.json; the bar follows it.
+    private func readLayerStatus() {
+        let url = file.url.deletingLastPathComponent().appendingPathComponent("layers-status.json")
+        let status = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        guard !NSDictionary(dictionary: status).isEqual(to: layerStatus) else { return }
+        layerStatus = status
+        if !layerMessageIsProblem { updateLayerBar() }
+    }
+
+    private func followLayerStatus(_ on: Bool) {
+        layerStatusTimer?.invalidate()
+        layerStatusTimer = nil
+        guard on else { return }
+        readLayerStatus()
+        layerStatusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.readLayerStatus() }
+    }
+
+    /// The shown layer back to the firmware's compiled one, as an unsaved change.
+    @objc private func resetLayer() {
+        guard let shown = shownBaseLayer, let factory = layers.factory.first(where: { $0.name == shown.name }) else { return }
+        layerEditor.close()
+        setLayerDraft(shown.name, factory, action: "Reset \(shown.title)")
     }
 
     private var layerMessageIsProblem = false
@@ -597,7 +669,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     @objc private func saveLayersClicked() { saveLayers() }
 
-    /// Writes the drafts to layers.json. Warns once first if no key would be QK_BOOT or reach _MGMT any more.
+    /// Writes the drafts to layers-overlay.json. Warns once first if no key would be QK_BOOT or reach _MGMT any more (the
+    /// keyboard refuses such a file too).
     @discardableResult
     private func saveLayers() -> Bool {
         guard !layerDrafts.isEmpty else { return false }
@@ -618,7 +691,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             return false
         }
         do {
-            try layers.save(layerDrafts)
+            try layers.save(layerDrafts, keymap: layerEditor.keymap)
         } catch {
             sayLayers("Not saved: \(error.localizedDescription)", problem: true)
             layerMessageIsProblem = true
@@ -628,9 +701,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerGuardShown = false
         // Undo after a save brings the change back as an unsaved one, against the file as it is now
         showLayer(shownLayer)
-        sayLayers("Saved layers.json and layers.c. Not on the keyboard until build.sh builds and flashes it (bump VERSION and add a release.md entry first).",
-                  problem: false, notice: true)
-        layerMessageIsProblem = true // keep this message until the next change
+        updateLayerBar() // the keyboard's status follows from layers-status.json
         return true
     }
 
@@ -653,6 +724,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// Rereads layers.json if it (or the repo setting) changed, and rebuilds the picker and the page.
     private func reloadLayers() {
         guard root != nil else { return }
+        layers.overlayFile = file.url.deletingLastPathComponent().appendingPathComponent(BaseLayers.overlayName)
         let changed = layers.reloadIfChanged()
         let names = layers.layers.isEmpty ? [Self.appLayer] : layers.layers.map(\.name)
         if names != layerNames || layerPicker == nil {
@@ -664,7 +736,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerPicker = picker
         }
         layerPicker?.toolTip = layers.problem.map { "Only APP: \($0)" }
-            ?? "The keyboard's layers: APP is the app profiles; the others are the firmware's, from layers.json"
+            ?? "The keyboard's layers: APP is the app profiles; the others are the firmware's, from layers.json, with your changes"
 
         if changed { forms.values.forEach { $0.bottomLayer = layers.layers.first { !$0.host } } }
         if changed, !layerDrafts.isEmpty { layersStale = true }
@@ -696,14 +768,15 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         profileViews.forEach { $0.isHidden = !isApp }
         profileBarViews.forEach { $0.isHidden = !isApp }
         layerPage.isHidden = isApp
+        followLayerStatus(!isApp)
         guard let layer, !isApp else { return }
         layerBoard.colours = layers.colours
         layerBoard.below = layers.layers.first { !$0.host }
         layerBoard.below = layerDrafts[layerBoard.below?.name ?? ""] ?? layerBoard.below
         layerBoard.shown = layerDrafts[layer.name] ?? layer
-        let file = FirmwareRepo.layersFile.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "layers.json"
+        layerBoard.changed = layers.isChanged(layerBoard.shown!, from: layers.factory.first { $0.name == layer.name })
         let below = layerBoard.below.flatMap { $0.name == layer.name ? nil : $0.title }
-        layerNote.stringValue = "\(layer.title), from \(file). Click a key, dpad or encoder to change it."
+        layerNote.stringValue = "\(layer.title): the firmware's layout with your changes, marked with a dot. Click a key, dpad or encoder to change it."
             + (below.map { " Faint labels are transparent keys, showing \($0)'s." } ?? "")
         updateLayerBar()
     }

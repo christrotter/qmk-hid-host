@@ -6,6 +6,7 @@
 mod config;
 mod data_type;
 mod keyboard;
+mod layers;
 mod profiles;
 mod providers;
 mod sync;

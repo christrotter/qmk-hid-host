@@ -115,6 +115,57 @@ pub fn resolve_profiles(merged: &mut Value, conflicts: &[Conflict], keep_keyboar
     }
 }
 
+// layers-overlay.json: { "version": 1, "defines": { name: expression }, "cells": { cell: value } }. Merged per cell and
+// per define; the other top-level keys as wholes. A conflict is named by its cell ("_NAV.keys.3.4"), "define NAME", or
+// "(key)" for a top-level one
+pub fn merge_overlay(base: Option<&Value>, local: &Value, keyboard: &Value) -> Merged {
+    let empty = Value::Object(Map::new());
+    let base = base.unwrap_or(&empty);
+    let mut conflicts = Vec::new();
+    let strip = |v: &Value| {
+        let mut m = object(v);
+        m.remove("cells");
+        m.remove("defines");
+        m
+    };
+    let mut top = Map::new();
+    merge_keys(&strip(base), &strip(local), &strip(keyboard), &mut top, &mut conflicts);
+    for c in conflicts.iter_mut() {
+        c.name = format!("({})", c.name);
+    }
+    for (section, prefix) in [("defines", "define "), ("cells", "")] {
+        let part = |v: &Value| v.get(section).map(object).unwrap_or_default();
+        let (mut out, mut found) = (Map::new(), Vec::new());
+        merge_keys(&part(base), &part(local), &part(keyboard), &mut out, &mut found);
+        conflicts.extend(found.into_iter().map(|c| Conflict { name: format!("{prefix}{}", c.name), ..c }));
+        top.insert(section.to_string(), Value::Object(out));
+    }
+    Merged { value: Value::Object(top), conflicts }
+}
+
+// applies the user's choices to an overlay merge, as resolve_profiles does for profiles
+pub fn resolve_overlay(merged: &mut Value, conflicts: &[Conflict], keep_keyboard: &dyn Fn(&str) -> bool) {
+    for c in conflicts.iter().filter(|c| keep_keyboard(&c.name)) {
+        let (map, key) = if let Some(top) = c.name.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
+            (merged.as_object_mut(), top.to_string())
+        } else if let Some(name) = c.name.strip_prefix("define ") {
+            (merged.get_mut("defines").and_then(|p| p.as_object_mut()), name.to_string())
+        } else {
+            (merged.get_mut("cells").and_then(|p| p.as_object_mut()), c.name.clone())
+        };
+        if let Some(map) = map {
+            match &c.keyboard {
+                Some(v) => {
+                    map.insert(key, v.clone());
+                }
+                None => {
+                    map.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 // profiles-history.json: { name: [ { "savedAt": ..., "profile": {...} }, ... ] }, oldest first. Each entry is kept if
 // both sides have it, or if it's new on one side; one that the other side removed (Revert to Previous pops it) stays
 // gone. Never a conflict. Each list is then sorted by savedAt and cut to the newest `limit`
@@ -204,6 +255,19 @@ mod tests {
         let m = merge_profiles(None, &local, &keyboard);
         assert_eq!(m.conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["B"]);
         assert_eq!(m.value, profiles(&[("A", 1), ("B", 1), ("C", 1)]));
+    }
+
+    #[test]
+    fn overlay_merge_per_cell() {
+        let base = json!({ "version": 1, "cells": { "_NAV.keys.0.0": "KC_A", "_NAV.keys.0.1": "KC_B" } });
+        let local = json!({ "version": 1, "cells": { "_NAV.keys.0.0": "KC_X", "_NAV.keys.0.1": "KC_B", "_NAV.keys.0.2": "KC_C" } });
+        let keyboard = json!({ "version": 1, "cells": { "_NAV.keys.0.0": "KC_Y" }, "defines": { "KC_TAB_R": "LCTL(KC_TAB)" } });
+        let mut m = merge_overlay(Some(&base), &local, &keyboard);
+        assert_eq!(m.conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["_NAV.keys.0.0"]);
+        // 0.1 was removed on the keyboard, 0.2 added here, the define added there
+        assert_eq!(m.value, json!({ "version": 1, "defines": { "KC_TAB_R": "LCTL(KC_TAB)" }, "cells": { "_NAV.keys.0.0": "KC_X", "_NAV.keys.0.2": "KC_C" } }));
+        resolve_overlay(&mut m.value, &m.conflicts, &|_| true);
+        assert_eq!(m.value["cells"]["_NAV.keys.0.0"], json!("KC_Y"));
     }
 
     fn entry(at: &str) -> Value {

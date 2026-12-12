@@ -48,6 +48,10 @@ impl Provider for RelayProvider {
                     if data.get(2) == Some(&super::meeting::MEETING_TYPE) {
                         continue;
                     }
+                    // nor are the layers overlay's replies, which are for the sync (layers.rs)
+                    if data.get(2) == Some(&crate::layers::LAYERS_TYPE) {
+                        continue;
+                    }
                     // nor is the keyboard's palette, which is for the menu-bar app (keyboard::save_keyboard_palette)
                     if data.get(2) == Some(&crate::keyboard::PALETTE_TYPE) {
                         continue;

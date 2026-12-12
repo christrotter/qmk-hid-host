@@ -22,15 +22,18 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use crate::providers::_base::Provider;
-use client::{crc32, Client, Error, Meta};
-use merge::{decide, merge_history, merge_profiles, resolve_profiles, Action, Conflict};
+use client::{Client, Error, Meta};
+use crate::layers::{self, KeyboardLayers, LayersClient, KEYBOARD_FILE, OVERLAY_FILE, STATUS_FILE};
+use crate::profiles::CustomKeycodes;
+use merge::{decide, merge_history, merge_overlay, merge_profiles, resolve_overlay, resolve_profiles, Action, Conflict};
 use store::{ConflictView, Decision, Progress, PullInfo, Status, Store};
 
-pub use client::FILES_TYPE;
+pub use client::{crc32, FILES_TYPE};
 
 // the host files that travel with the keyboard. Not the ones rebuilt from the keyboard or the apps
-// (keyboard-keycodes.json, shortcuts-cache.json), wled-sleep.json (state of this Mac's WLED), or backups
-const FILES: &[&str] = &["profiles.json", "profiles-history.json", "qmk-hid-host.json"];
+// (keyboard-keycodes.json, shortcuts-cache.json, layers-status.json), wled-sleep.json (state of this Mac's WLED), or
+// backups. layers.bin is built from layers-overlay.json for the keyboard (layers_task), not synced
+const FILES: &[&str] = &["profiles.json", "profiles-history.json", "qmk-hid-host.json", OVERLAY_FILE];
 const PROFILES: &str = "profiles.json";
 const HISTORY: &str = "profiles-history.json";
 const HISTORY_LIMIT: usize = 5; // versions per profile; the menu-bar app's ProfileHistory.limit matches
@@ -50,6 +53,10 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 const RECHECK_EVERY: usize = 10;
 // how often a transfer's progress is written to sync-status.json, which the App Profiles editor reads after a save
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
+// how often the keyboard is asked how its layers overlay is doing, for layers-status.json; and how long after a failed
+// build or push of layers.bin it's tried again
+const LAYERS_INFO_EVERY: Duration = Duration::from_secs(5);
+const LAYERS_RETRY: Duration = Duration::from_secs(5);
 
 enum Event {
     Connected,
@@ -64,7 +71,8 @@ impl SyncProvider {
     pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, device_to_host: broadcast::Sender<Vec<u8>>, config_dir: PathBuf) -> Box<dyn Provider> {
         let (events, rx) = mpsc::channel();
         let replies = device_to_host.subscribe();
-        std::thread::spawn(move || Worker::new(Client::new(host_to_device, replies), Store::open(config_dir)).run(rx));
+        let layers = LayersSync::new(host_to_device.clone(), device_to_host.subscribe(), device_to_host.subscribe());
+        std::thread::spawn(move || Worker::new(Client::new(host_to_device, replies), Store::open(config_dir), layers).run(rx));
         Box::new(SyncProvider { events })
     }
 }
@@ -97,8 +105,59 @@ struct Pending {
     keyboard_meta: Meta,
 }
 
+// the layers overlay's side of the worker: what the keyboard said about its layers on this connect, and what was last
+// built and pushed from layers-overlay.json
+struct LayersSync {
+    client: LayersClient,
+    host_to_device: broadcast::Sender<Vec<u8>>,
+    acks: broadcast::Receiver<Vec<u8>>, // custom keycode replies
+    generation: u16,
+    asked: bool,                        // the keyboard was asked about its layers since it connected
+    keyboard: Option<(KeyboardLayers, CustomKeycodes)>, // None: it didn't answer (firmware older than 5.11.0)
+    built: Option<Option<u32>>,         // layers-overlay.json's checksum (None: no file) when layers.bin was last made from it
+    built_entries: usize,
+    errors: Vec<String>,
+    info_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    status: Option<serde_json::Value>,  // what layers-status.json says, without its time
+    resent: Option<u32>,                // the build sent again because the keyboard said its copy was damaged, once per build
+    resend: bool,                       // send the next build even if the keyboard's checksum matches it
+}
+
+impl LayersSync {
+    fn new(host_to_device: broadcast::Sender<Vec<u8>>, replies: broadcast::Receiver<Vec<u8>>, acks: broadcast::Receiver<Vec<u8>>) -> Self {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        LayersSync {
+            client: LayersClient::new(host_to_device.clone(), replies),
+            host_to_device,
+            acks,
+            generation: (seed >> 8) as u16,
+            asked: false,
+            keyboard: None,
+            built: None,
+            built_entries: 0,
+            errors: vec![],
+            info_at: None,
+            retry_at: None,
+            status: None,
+            resent: None,
+            resend: false,
+        }
+    }
+
+    // a keyboard disconnected: the next one is asked again, and gets layers.bin built for it
+    fn reset(&mut self) {
+        self.asked = false;
+        self.keyboard = None;
+        self.built = None;
+        self.info_at = None;
+        self.retry_at = None;
+    }
+}
+
 struct Worker {
     client: Client,
+    layers: LayersSync,
     store: Store,
     connected: bool,
     check_all: bool,             // compare every file at the next chance (after a connect)
@@ -150,9 +209,10 @@ fn pretty(value: &serde_json::Value) -> Vec<u8> {
 }
 
 impl Worker {
-    fn new(client: Client, store: Store) -> Self {
+    fn new(client: Client, store: Store, layers: LayersSync) -> Self {
         Worker {
             client,
+            layers,
             store,
             connected: false,
             check_all: false,
@@ -223,7 +283,11 @@ impl Worker {
                     self.retry_at = None;
                     self.retry_wait = RETRY_FIRST;
                 }
-                Ok(Event::Disconnected) => self.connected = false,
+                Ok(Event::Disconnected) => {
+                    self.connected = false;
+                    self.layers.reset();
+                    self.write_layers_status(None);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
@@ -261,6 +325,8 @@ impl Worker {
             Ok(()) => {
                 self.retry_at = None;
                 self.retry_wait = RETRY_FIRST;
+                // after the files, so a layers-overlay.json just pulled from the keyboard is what gets built
+                self.layers_task(now);
             }
             // not a failure: the next pass, once the new save has settled, syncs the latest under a new SYNC_BEGIN
             Err(Error::Superseded) => {
@@ -465,6 +531,10 @@ impl Worker {
                 (m.value, m.conflicts)
             }
             (HISTORY, Some(l), Some(k)) => (merge_history(base.as_ref(), &l, &k, HISTORY_LIMIT), vec![]),
+            (OVERLAY_FILE, Some(l), Some(k)) => {
+                let m = merge_overlay(base.as_ref(), &l, &k);
+                (m.value, m.conflicts)
+            }
             // qmk-hid-host.json, or something that isn't json: one side or the other, whole
             _ => (serde_json::Value::Null, vec![Conflict { name: WHOLE_FILE.to_string(), local: None, keyboard: None }]),
         };
@@ -510,11 +580,129 @@ impl Worker {
             return result;
         }
         let mut merged = p.merged.clone();
-        resolve_profiles(&mut merged, &p.conflicts, &keep);
+        if p.file == OVERLAY_FILE {
+            resolve_overlay(&mut merged, &p.conflicts, &keep);
+        } else {
+            resolve_profiles(&mut merged, &p.conflicts, &keep);
+        }
         let merged = pretty(&merged);
         self.client.sync_begin(merged.len() as u32, 0);
         let result = self.finish_merge(&p.file, &merged);
         self.end_sync(&result);
         result
+    }
+
+    // the layers overlay: asks a newly connected keyboard about its layers, builds layers.bin from layers-overlay.json
+    // whenever either changes and pushes it if the keyboard's differs, and keeps layers-status.json current for the
+    // menu-bar app
+    fn layers_task(&mut self, now: Instant) {
+        if self.layers.retry_at.is_some_and(|t| now < t) {
+            return;
+        }
+        if !self.layers.asked {
+            self.layers.asked = true;
+            let l = &mut self.layers;
+            let info = l.client.info();
+            let names = info.as_ref().and_then(|i| l.client.layers(i));
+            let custom = names.as_ref().and_then(|_| crate::profiles::pusher::request_custom_keycodes(&l.host_to_device, &mut l.acks, &mut l.generation));
+            match (names, custom) {
+                (Some(names), Some(custom)) => {
+                    tracing::info!("layers: the keyboard has layers {} (layout {:08x})", names.names.join(", "), names.layout_id);
+                    l.keyboard = Some((names, custom));
+                }
+                _ => tracing::info!("layers: the keyboard didn't describe its layers (firmware older than 5.11.0?); no layers overlay"),
+            }
+            l.built = None;
+        }
+        let Some((keyboard, custom)) = self.layers.keyboard.clone() else {
+            self.write_layers_status(None);
+            return;
+        };
+        let local = self.store.read_local(OVERLAY_FILE);
+        let local_crc = local.as_deref().map(crc32);
+        if self.layers.built != Some(local_crc) {
+            if let Err(e) = self.build_layers(local.as_deref(), &keyboard, &custom) {
+                tracing::warn!("layers: {e}; trying again in {}s", LAYERS_RETRY.as_secs());
+                self.layers.retry_at = Some(now + LAYERS_RETRY);
+                return;
+            }
+            self.layers.built = Some(local_crc);
+            self.layers.info_at = None; // ask how it went straight away
+        }
+        if self.layers.info_at.is_none_or(|t| now.duration_since(t) >= LAYERS_INFO_EVERY) {
+            self.layers.info_at = Some(now);
+            let info = self.layers.client.info();
+            if info.as_ref().is_some_and(|i| i.layout_id != keyboard.layout_id) {
+                self.layers.reset(); // reflashed without a replug: ask again and rebuild
+                return;
+            }
+            // the keyboard couldn't read its copy, though it has the right checksum: write it again, once per build
+            if info.as_ref().is_some_and(|i| i.status == layers::STATUS_DAMAGED) && self.layers.resent != local_crc {
+                tracing::warn!("layers: the keyboard couldn't read its {KEYBOARD_FILE}; sending it again");
+                self.layers.resent = local_crc;
+                self.layers.resend = true;
+                self.layers.built = None;
+            }
+            self.write_layers_status(info.as_ref());
+        }
+    }
+
+    // builds layers.bin and puts it on the keyboard if what it has differs; deletes it once layers-overlay.json is gone
+    fn build_layers(&mut self, local: Option<&[u8]>, keyboard: &KeyboardLayers, custom: &CustomKeycodes) -> Result<(), Error> {
+        let have = self.client.meta(KEYBOARD_FILE)?;
+        let Some(local) = local else {
+            self.layers.errors.clear();
+            self.layers.built_entries = 0;
+            if have.is_some() {
+                self.client.delete(KEYBOARD_FILE)?;
+                tracing::info!("layers: no {OVERLAY_FILE}; removed {KEYBOARD_FILE} from the keyboard");
+            }
+            return Ok(());
+        };
+        let overlay: layers::Overlay = serde_json::from_slice(local).map_err(|e| Error::Status(3, format!("{OVERLAY_FILE}: {e}")))?;
+        let built = layers::compile(&overlay, keyboard, custom);
+        for e in &built.errors {
+            tracing::warn!("layers: left out {e}");
+        }
+        self.layers.errors = built.errors;
+        self.layers.built_entries = built.entries;
+        if !self.layers.resend && have.as_ref().is_some_and(|m| m.crc == crc32(&built.data) && m.size as usize == built.data.len()) {
+            return Ok(());
+        }
+        self.layers.resend = false;
+        let mtime = file_mtime(&self.store.local_path(OVERLAY_FILE));
+        let machine = self.store.state.machine.clone();
+        self.client.put(KEYBOARD_FILE, &built.data, mtime, &machine, &mut |_| true)?;
+        tracing::info!("layers: put {KEYBOARD_FILE} on the keyboard ({} cells)", built.entries);
+        Ok(())
+    }
+
+    // layers-status.json, for the menu-bar app: what the keyboard is doing with the overlay, and what was built for it.
+    // written only when it changes
+    fn write_layers_status(&mut self, info: Option<&layers::Info>) {
+        let keyboard = match (&self.layers.keyboard, info) {
+            (None, _) if self.connected => "unsupported",
+            (None, _) | (_, None) => "offline",
+            (Some(_), Some(i)) => layers::STATUS_NAMES.get(i.status as usize).copied().unwrap_or("unknown"),
+        };
+        let status = serde_json::json!({
+            "keyboard": keyboard,
+            "applied": info.map_or(0, |i| i.entries),
+            "built": self.layers.built_entries,
+            "errors": self.layers.errors,
+            // the layers-overlay.json this is about (its mtime), so the app can tell a save the host hasn't seen yet
+            "source_mtime": file_mtime(&self.store.local_path(OVERLAY_FILE)),
+        });
+        if self.layers.status.as_ref() == Some(&status) {
+            return;
+        }
+        self.layers.status = Some(status.clone());
+        let mut out = status;
+        out["at"] = serde_json::Value::String(Store::now());
+        if let Ok(json) = serde_json::to_vec_pretty(&out) {
+            if let Err(e) = store::write_atomic(&self.store.local_path(STATUS_FILE), &json) {
+                tracing::warn!("layers: couldn't write {STATUS_FILE}: {e}");
+            }
+        }
     }
 }

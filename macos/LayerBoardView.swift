@@ -79,6 +79,8 @@ final class LayerBoardView: NSView {
     var openSlot: String? { didSet { needsDisplay = true } }
     /// A base layer being edited (step 4c): a part was clicked, or opened from the keyboard; with its name and where it is.
     var onEdit: ((BoardTarget, String, NSRect) -> Void)? { didSet { needsDisplay = true } }
+    /// A base layer's parts that differ from the firmware's compiled layer (the layers overlay), marked with a dot.
+    var changed: ((BoardTarget) -> Bool)? { didSet { needsDisplay = true } }
     /// The base layer part whose editor is open (its name), outlined until it closes.
     var openPart: String? { didSet { needsDisplay = true } }
     /// App mode: the part the keyboard moves between (BoardFocus.swift), outlined while the board has the focus.
@@ -383,6 +385,20 @@ final class LayerBoardView: NSView {
         (hovered ? Theme.highlight : Theme.line).setStroke()
         outline.lineWidth = hovered ? 2.5 : 1
         outline.stroke()
+        if !appMode, changed?(target(part)) == true {
+            // a dot in the part's top corner: changed from the factory layer
+            NSGraphicsContext.saveGraphicsState()
+            (transform(part.element, left: part.left) as NSAffineTransform).concat()
+            let e = part.element, r = 4 / scale
+            let dot = NSRect(x: e.size.width / 2 - 3 * r, y: -e.size.height / 2 + r, width: 2 * r, height: 2 * r)
+            Theme.accent.setFill()
+            (Theme.isPixel ? NSBezierPath(rect: dot) : NSBezierPath(ovalIn: dot)).fill()
+            Theme.line.setStroke()
+            let ring = Theme.isPixel ? NSBezierPath(rect: dot) : NSBezierPath(ovalIn: dot)
+            ring.lineWidth = 1 / scale
+            ring.stroke()
+            NSGraphicsContext.restoreGraphicsState()
+        }
 
         let ink = look.led != nil || look.set ? Theme.readable(on: fill) : look.faint ? Theme.faintText : Theme.text
         switch part.kind {
@@ -529,6 +545,7 @@ final class LayerBoardView: NSView {
             lines.append("clockwise: \(layer.encoders[encoder][1])")
         }
         if let led = ledName(part) { lines.append("led: \(led)") }
+        if changed?(target(part)) == true { lines.append("changed from the factory layout") }
         return lines.joined(separator: "\n")
     }
 
