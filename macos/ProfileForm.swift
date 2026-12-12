@@ -270,7 +270,6 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         formRow("Layer colour:", [colour])
         urlField.placeholderString = "https://… (the app's keyboard shortcuts page, optional)"
         urlField.delegate = self
-        formRow("Shortcuts page:", [urlField, ThemedButton(title: "Open", target: self, action: #selector(openShortcutsPage))])
         form.column(at: 0).xPlacement = .trailing
         form.rowAlignment = .firstBaseline
         // the pane's spare height goes below the editor, not between the form's rows
@@ -324,7 +323,6 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         accessButton.action = #selector(openAccessibilitySettings)
         launchButton.target = self
         launchButton.action = #selector(launch)
-        let shortcutBar = NSStackView(views: [shortcutStatus, launchButton, accessButton])
         status.textColor = Theme.secondaryText
         labels += [shortcutStatus, status]
 
@@ -362,9 +360,24 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         view.alignment = .leading
         view.spacing = 12
         view.edgeInsets = NSEdgeInsets(top: Theme.paneInset, left: Theme.paneInset, bottom: 8, right: Theme.paneInset)
-        for v in [form, shortcutBar, boards, status] as [NSView] { view.addView(v, in: .top) }
+        for v in [form, boards, status] as [NSView] { view.addView(v, in: .top) }
         boards.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.paneInset).isActive = true
+        view.addView(shortcutsSection(), in: .bottom)
         view.addView(matchBar(), in: .bottom)
+    }
+
+    /// The app's shortcuts, at the bottom of the pane above For:: its shortcuts page, and how the lookup of its menu
+    /// shortcuts went, with Launch and Accessibility when they'd help.
+    private func shortcutsSection() -> NSView {
+        let open = ThemedButton(title: "Open", target: self, action: #selector(openShortcutsPage))
+        let page = NSStackView(views: [label("Shortcuts page:"), urlField, open])
+        page.alignment = .firstBaseline
+        let lookup = NSStackView(views: [shortcutStatus, launchButton, accessButton])
+        let section = NSStackView(views: [page, lookup])
+        section.orientation = .vertical
+        section.alignment = .leading
+        section.spacing = 8
+        return section
     }
 
     /// What the profile is for, at the bottom of the pane: set when it's made and seldom changed after.

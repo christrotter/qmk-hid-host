@@ -376,7 +376,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let messageBar = NSStackView(views: [message, undoButton, NSView()])
         let buttons = NSStackView(views: [revertButton, NSView(), discardButton, saveButton])
         // the save section, across the whole bottom of the tab under the list and the editor: messages, the keyboard
-        // backup with Sync Now, and the selected profile's Revert / Discard / Save
+        // backup, and the selected profile's Revert / Discard / Save
         let bottom = NSStackView(views: [messageBar, backupBar, buttons])
         bottom.orientation = .vertical
         bottom.alignment = .width
@@ -789,6 +789,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private func updateButtons() {
         let dirty = form?.isDirty == true
         saveButton.isEnabled = dirty
+        saveButton.wantsAttention = dirty
         discardButton.isEnabled = dirty
         dirtyChanged()
         let previous = selectedName.map { file.history.count(for: $0) } ?? 0

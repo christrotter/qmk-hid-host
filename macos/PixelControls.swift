@@ -50,15 +50,82 @@ final class ThemedButton: NSButton {
     var pixelTitle: String? { didSet { invalidateIntrinsicContentSize() } }
     /// Filled with the accent colour, as the window's main button (Save); a Return key equivalent does this too.
     var isPrimary = false { didSet { needsDisplay = true } }
+    /// Asking to be pressed (Save with unsaved changes): a glow in the accent colour pulses around it and its title is
+    /// bold, white with a black outline, in every look. With Reduce Motion on the glow holds still.
+    var wantsAttention = false {
+        didSet {
+            guard wantsAttention != oldValue else { return }
+            updateAttention()
+        }
+    }
     private var observer: NSObjectProtocol?
+    private var themeObserver: NSObjectProtocol?
+    private var plainFont: NSFont?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         observer = followLook(self)
+        themeObserver = NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
+            self?.updateAttention()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
-    deinit { observer.map(NotificationCenter.default.removeObserver) }
+    deinit { [observer, themeObserver].compactMap { $0 }.forEach(NotificationCenter.default.removeObserver) }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if wantsAttention { updateAttention() }
+    }
+
+    private static let pulse = "attention"
+
+    private func updateAttention() {
+        // the System look's title: bold, white with a black outline while asking, else plain in the font it had; the
+        // 8-bit look draws its own
+        if plainFont == nil { plainFont = font }
+        if let plain = plainFont {
+            font = plain
+            if wantsAttention && isEnabled && !Theme.isPixel {
+                // the button's own title, bold but clear, keeps its size; draw(_:) puts the outlined one over it, as
+                // the button doesn't draw a stroke
+                let centred = NSMutableParagraphStyle()
+                centred.alignment = .center
+                attributedTitle = NSAttributedString(string: title, attributes: [
+                    .font: NSFontManager.shared.convert(plain, toHaveTrait: .boldFontMask), .paragraphStyle: centred,
+                    .foregroundColor: NSColor.clear])
+            } else {
+                let plainTitle = title
+                title = plainTitle // a plain title again, in the button's own colour
+            }
+        }
+        needsDisplay = true
+        guard wantsAttention || layer != nil else { return }
+        wantsLayer = true
+        guard let layer else { return }
+        layer.removeAnimation(forKey: Self.pulse)
+        guard wantsAttention, isEnabled else {
+            layer.shadowOpacity = 0
+            return
+        }
+        layer.shadowColor = Theme.cgColor(Theme.accent, in: self)
+        layer.shadowOffset = .zero
+        layer.shadowRadius = 6
+        layer.shadowOpacity = 0.8
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let pulse = CABasicAnimation(keyPath: "shadowOpacity")
+        pulse.fromValue = 0.2
+        pulse.toValue = 0.9
+        pulse.duration = 0.9
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(pulse, forKey: Self.pulse)
+    }
+
+    override var isEnabled: Bool {
+        didSet { if wantsAttention, isEnabled != oldValue { updateAttention() } }
+    }
 
     private var shownTitle: String { pixelTitle ?? title }
 
@@ -72,13 +139,31 @@ final class ThemedButton: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard Theme.isPixel else { return super.draw(dirtyRect) }
+        guard Theme.isPixel else {
+            super.draw(dirtyRect)
+            if wantsAttention, isEnabled, let cell, let bold = attributedTitle.attribute(.font, at: 0, effectiveRange: nil) as? NSFont {
+                // white with a black outline: the outline stroked first, then the white over its inner half
+                let rect = cell.titleRect(forBounds: bounds)
+                let size = (title as NSString).size(withAttributes: [.font: bold])
+                let point = NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2)
+                (title as NSString).draw(at: point, withAttributes: [.font: bold, .strokeColor: NSColor.black, .strokeWidth: 8])
+                (title as NSString).draw(at: point, withAttributes: [.font: bold, .foregroundColor: NSColor.white])
+            }
+            return
+        }
         let ink = isEnabled ? Theme.text : Theme.faintText
         let primary = (isPrimary || keyEquivalent == "\r") && isEnabled
         let pressed = isHighlighted
         let fill = pressed ? ink : primary ? Theme.accent : Theme.panelBackground
         let box = drawPixelBox(in: self, fill: fill, ink: ink, shadow: !pressed)
-        drawCentred(shownTitle, in: box, colour: pressed ? Theme.panelBackground : primary ? Theme.onAccent : ink)
+        let colour = pressed ? Theme.panelBackground : primary ? Theme.onAccent : ink
+        guard wantsAttention, isEnabled else { return drawCentred(shownTitle, in: box, colour: colour) }
+        // asking: white with a black outline, a point wide all round, and bold by drawing it twice a point apart, as
+        // the pixel font has no bold
+        for dx in -1...2 {
+            for dy in -1...1 { drawCentred(shownTitle, in: box.offsetBy(dx: CGFloat(dx), dy: CGFloat(dy)), colour: .black) }
+        }
+        for dx in 0...1 { drawCentred(shownTitle, in: box.offsetBy(dx: CGFloat(dx), dy: 0), colour: .white) }
     }
 }
 
@@ -137,7 +222,8 @@ final class ThemedSegmentedControl: NSSegmentedControl {
     }
 }
 
-/// A bar of blocks, like the keyboard's fins: fraction filled, or a block sweeping across while it's nil and running.
+/// A bar of blocks, like the keyboard's fins: fraction filled (0 for an empty bar), or blocks sweeping across while
+/// it's nil. The blocks share the bar's width evenly, at most 16 of them.
 final class PixelProgressBar: NSView {
     var fraction: Double? {
         didSet {
@@ -145,11 +231,9 @@ final class PixelProgressBar: NSView {
             updateSweep()
         }
     }
-    /// Shown at all; a hidden bar keeps its space, so the section doesn't jump.
-    var showsBar = true { didSet { needsDisplay = true } }
     private var sweep = 0
     private var timer: Timer?
-    private static let block: CGFloat = 6, gap: CGFloat = 2
+    private static let maxBlocks = 16, minBlock: CGFloat = 6, gap: CGFloat = 2
 
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 18) }
 
@@ -159,7 +243,7 @@ final class PixelProgressBar: NSView {
     }
 
     private func updateSweep() {
-        let running = fraction == nil && showsBar && window != nil
+        let running = fraction == nil && window != nil
         if running, timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
                 self?.sweep += 1
@@ -172,22 +256,24 @@ final class PixelProgressBar: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard showsBar else { return }
         let box = bounds.insetBy(dx: 1, dy: 1)
         Theme.text.setFill()
         box.frame(withWidth: 2)
         let inner = box.insetBy(dx: 4, dy: 3)
-        let count = max(1, Int((inner.width + Self.gap) / (Self.block + Self.gap)))
+        let count = min(Self.maxBlocks, max(1, Int((inner.width + Self.gap) / (Self.minBlock + Self.gap))))
         let lit: Range<Int>
         if let fraction {
             lit = 0..<Int((Double(count) * min(1, max(0, fraction))).rounded())
         } else {
-            let start = sweep % (count + 4) - 4
-            lit = max(0, start)..<min(count, start + 4)
+            let run = max(1, count / 4), start = sweep % (count + run) - run
+            lit = max(0, start)..<min(count, start + run)
         }
+        // each block's edges on whole points, so the blocks differ by a point at most and the last ends at the edge
+        let pitch = (inner.width + Self.gap) / CGFloat(count)
         Theme.accent.setFill()
         for i in lit {
-            NSRect(x: inner.minX + CGFloat(i) * (Self.block + Self.gap), y: inner.minY, width: Self.block, height: inner.height).fill()
+            let left = (CGFloat(i) * pitch).rounded(), right = (CGFloat(i + 1) * pitch).rounded() - Self.gap
+            NSRect(x: inner.minX + left, y: inner.minY, width: right - left, height: inner.height).fill()
         }
     }
 }
