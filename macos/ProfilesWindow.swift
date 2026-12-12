@@ -348,23 +348,35 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         undoButton.toolTip = "⌘Z"
         undoButton.isHidden = true
         let messageBar = NSStackView(views: [message, undoButton, NSView()])
-        messageBar.edgeInsets = NSEdgeInsets(top: 6, left: Theme.paneInset, bottom: 0, right: Theme.paneInset)
         let buttons = NSStackView(views: [revertButton, NSView(), discardButton, saveButton])
-        buttons.edgeInsets = NSEdgeInsets(top: 6, left: Theme.paneInset, bottom: 12, right: Theme.paneInset)
+        // the save section, across the whole bottom of the tab under the list and the editor: messages, the keyboard
+        // backup with Sync Now, and the selected profile's Revert / Discard / Save
+        let bottom = NSStackView(views: [messageBar, backupBar, buttons])
+        bottom.orientation = .vertical
+        bottom.alignment = .width
+        bottom.spacing = 8
+        // its own height, row by row; the split takes the rest
+        for v in [bottom, messageBar, backupBar, buttons] { v.setHuggingPriority(.required, for: .vertical) }
+        bottom.edgeInsets = NSEdgeInsets(top: 10, left: Theme.windowInset, bottom: 12, right: Theme.windowInset)
+        for v in [messageBar, backupBar, buttons] as [NSView] {
+            v.leadingAnchor.constraint(equalTo: bottom.leadingAnchor, constant: Theme.windowInset).isActive = true
+            v.trailingAnchor.constraint(equalTo: bottom.trailingAnchor, constant: -Theme.windowInset).isActive = true
+        }
+        let rule = NSBox()
+        rule.boxType = .separator
+        rule.heightAnchor.constraint(equalToConstant: 1).isActive = true
         let detailScroll = NSScrollView()
         detailScroll.documentView = detail
         detailScroll.hasVerticalScroller = true
         detailScroll.drawsBackground = false
         detail.translatesAutoresizingMaskIntoConstraints = false
-        let right = NSStackView(views: [detailScroll, backupBar, messageBar, buttons])
+        let right = NSStackView(views: [detailScroll])
         right.orientation = .vertical
         right.alignment = .width
         right.spacing = 0
-        // each section the pane's full width: without this the editor sat centred, or right, in the pane
-        for v in [detailScroll, backupBar, messageBar, buttons] as [NSView] {
-            v.leadingAnchor.constraint(equalTo: right.leadingAnchor).isActive = true
-            v.trailingAnchor.constraint(equalTo: right.trailingAnchor).isActive = true
-        }
+        // the editor the pane's full width: without this it sat centred, or right, in the pane
+        detailScroll.leadingAnchor.constraint(equalTo: right.leadingAnchor).isActive = true
+        detailScroll.trailingAnchor.constraint(equalTo: right.trailingAnchor).isActive = true
 
         let split = NSSplitView()
         split.isVertical = true
@@ -373,7 +385,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         split.addArrangedSubview(right)
         split.setHoldingPriority(.init(260), forSubviewAt: 0)
         let root = NSView()
-        for v in [topBar, split] as [NSView] {
+        for v in [topBar, split, rule, bottom] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
             v.leadingAnchor.constraint(equalTo: root.leadingAnchor).isActive = true
@@ -381,7 +393,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
         topBar.topAnchor.constraint(equalTo: root.topAnchor).isActive = true
         split.topAnchor.constraint(equalTo: topBar.bottomAnchor).isActive = true
-        split.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
+        rule.topAnchor.constraint(equalTo: split.bottomAnchor).isActive = true
+        bottom.topAnchor.constraint(equalTo: rule.bottomAnchor).isActive = true
+        bottom.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
         self.root = root
         detail.topAnchor.constraint(equalTo: detailScroll.contentView.topAnchor).isActive = true
         detail.leadingAnchor.constraint(equalTo: detailScroll.contentView.leadingAnchor).isActive = true

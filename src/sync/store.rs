@@ -6,6 +6,7 @@
 // and, for the menu-bar app, next to the config:
 //   sync-status.json            what the sync is doing, and any conflict waiting for a decision
 //   sync-decision.json          written by the menu-bar app: which side to keep for each conflict
+//   sync-request.json           written by the menu-bar app's Sync Now: compare every file at the next tick
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -177,6 +178,12 @@ impl Store {
         if let Ok(json) = serde_json::to_vec_pretty(&status) {
             let _ = write_atomic(&self.dir.join("sync-status.json"), &json);
         }
+    }
+
+    // the menu-bar app's Sync Now, taken (and removed) once; its contents don't matter
+    pub fn take_sync_request(&self) -> bool {
+        let path = self.dir.join("sync-request.json");
+        path.exists() && std::fs::remove_file(&path).is_ok()
     }
 
     // the menu-bar app's answer to a conflict, taken (and removed) once

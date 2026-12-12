@@ -241,6 +241,18 @@ impl Worker {
                 *entry = (crc, changed_at(&self.store.local_path(file), now));
             }
         }
+        // Sync Now: every file compared now, even while waiting after a failure
+        if self.store.take_sync_request() {
+            if self.connected {
+                tracing::info!("sync: sync now requested");
+                self.check_all = true;
+                self.retry_at = None;
+                self.retry_wait = RETRY_FIRST;
+                self.status("syncing", "checking every file with the keyboard".to_string());
+            } else {
+                self.status("offline", "no keyboard connected".to_string());
+            }
+        }
         if !self.connected || self.retry_at.is_some_and(|t| now < t) {
             return;
         }
