@@ -139,7 +139,6 @@ private extension NSToolbarItem.Identifier {
     static let searchProfiles = Self("searchProfiles")
     static let deleteProfile = Self("deleteProfile")
     static let editJSON = Self("editJSON")
-    static let windowTitle = Self("windowTitle")
 }
 
 final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate,
@@ -172,7 +171,12 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private let revertButton = ThemedButton(title: "Revert to Previous", target: nil, action: nil)
     private let message = NSTextField(labelWithString: "")
     private let undoButton = ThemedButton(title: "Undo", target: nil, action: nil)
-    private let windowTitle = NSTextField(labelWithString: "App Profiles") // in the toolbar, so it can take the pixel font
+    // in an 8-bit look the toolbar is swapped for this bar of the window's own: macOS 26 puts toolbar buttons on glass
+    // capsules that can't be turned off (neither a plain container view nor a tinted prominent style hides them)
+    private let pixelBar = NSStackView()
+    private let windowTitle = NSTextField(labelWithString: "App Profiles")
+    private let pixelSearch = NSSearchField()
+    private var toolbar: NSToolbar?
     private let backupBar: BackupBar
     private lazy var jsonWindow = ConfigWindow(path: file.url.path, title: "App Profiles (JSON)", saveTitle: "Save",
                                                autosave: "profiles-json",
@@ -280,13 +284,12 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 760),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "App Profiles"
-        window.titleVisibility = .hidden // shown by the toolbar's title item instead
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.minSize = NSSize(width: 860, height: 520)
         window.autorecalculatesKeyViewLoop = true
 
-        // the title at the left, search, add and delete centred, Edit as JSON… at the right
+        // search, add and delete centred in the toolbar, Edit as JSON… at its right; the 8-bit bar has them the same way
         search.placeholderString = "Search  ⌘F"
         search.delegate = self
         searchItem.searchField = search
@@ -298,6 +301,8 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         toolbar.centeredItemIdentifiers = [.searchProfiles, .addProfile, .deleteProfile]
         window.toolbar = toolbar
         window.toolbarStyle = .unified
+        self.toolbar = toolbar
+        buildPixelBar()
 
         let column = NSTableColumn(identifier: .init("profile"))
         table.addTableColumn(column)
@@ -359,7 +364,20 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         split.addArrangedSubview(sidebar)
         split.addArrangedSubview(right)
         split.setHoldingPriority(.init(260), forSubviewAt: 0)
-        window.contentView = split
+        let root = NSView()
+        for v in [pixelBar, split] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(v)
+            v.leadingAnchor.constraint(equalTo: root.leadingAnchor).isActive = true
+            v.trailingAnchor.constraint(equalTo: root.trailingAnchor).isActive = true
+        }
+        pixelBar.topAnchor.constraint(equalTo: root.topAnchor).isActive = true
+        split.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
+        // the split starts under the bar in an 8-bit look, at the top otherwise
+        splitUnderBar = split.topAnchor.constraint(equalTo: pixelBar.bottomAnchor)
+        splitAtTop = split.topAnchor.constraint(equalTo: root.topAnchor)
+        splitAtTop?.isActive = true // applyTheme picks the right one
+        window.contentView = root
         detail.topAnchor.constraint(equalTo: detailScroll.contentView.topAnchor).isActive = true
         detail.leadingAnchor.constraint(equalTo: detailScroll.contentView.leadingAnchor).isActive = true
         detail.widthAnchor.constraint(equalTo: detailScroll.contentView.widthAnchor).isActive = true
@@ -380,15 +398,61 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         applyTheme()
     }
 
+    private var splitUnderBar: NSLayoutConstraint?
+    private var splitAtTop: NSLayoutConstraint?
+
+    /// The 8-bit look's bar along the top, under the traffic lights: the title at the left, search, add and delete
+    /// centred, Edit as JSON… at the right.
+    private func buildPixelBar() {
+        pixelSearch.placeholderString = "Search  ⌘F"
+        pixelSearch.delegate = self
+        pixelSearch.widthAnchor.constraint(equalToConstant: Theme.searchWidth).isActive = true
+        let add = ThemedButton(title: "+", target: self, action: #selector(addProfile))
+        add.toolTip = "New profile: pick an app (and Chrome tab) with the crosshair  ⌘N"
+        add.setAccessibilityLabel("Add")
+        let delete = ThemedButton(title: "−", target: self, action: #selector(deleteSelected))
+        delete.toolTip = "Delete the selected profile; Undo brings it back  ⌘⌫"
+        delete.setAccessibilityLabel("Delete")
+        let json = ThemedButton(title: "Edit as JSON…", target: self, action: #selector(editJSON))
+        json.toolTip = "Edit profiles.json as text"
+        pixelBar.orientation = .horizontal
+        pixelBar.spacing = 8
+        // the traffic lights sit over the bar's left end
+        pixelBar.edgeInsets = NSEdgeInsets(top: 4, left: 84, bottom: 4, right: Theme.windowInset)
+        pixelBar.addView(windowTitle, in: .leading)
+        for v in [pixelSearch, add, delete] as [NSView] { pixelBar.addView(v, in: .center) }
+        pixelBar.addView(json, in: .trailing)
+        pixelBar.heightAnchor.constraint(equalToConstant: 36).isActive = true
+    }
+
+    /// The search field in use: the toolbar's, or the 8-bit bar's.
+    private var activeSearch: NSSearchField { Theme.isPixel ? pixelSearch : search }
+
     /// The look's window and list colours; the rows and editors restyle themselves on the reload and their own notice.
     private func applyTheme() {
         guard let window else { return }
         window.backgroundColor = Theme.windowBackground
-        window.titlebarAppearsTransparent = Theme.isPixel // the toolbar on the window's colour, not the system's material
-        windowTitle.font = Theme.isPixel ? Theme.heading : .boldSystemFont(ofSize: NSFont.systemFontSize)
+        let pixel = Theme.isPixel
+        // 8-bit: no toolbar, and the content (the bar first) runs up under the transparent title bar
+        if pixel, window.toolbar != nil {
+            pixelSearch.stringValue = search.stringValue
+            window.toolbar = nil
+            window.styleMask.insert(.fullSizeContentView)
+        } else if !pixel, window.toolbar == nil {
+            search.stringValue = pixelSearch.stringValue
+            window.styleMask.remove(.fullSizeContentView)
+            window.toolbar = toolbar
+        }
+        window.titlebarAppearsTransparent = pixel
+        window.titleVisibility = pixel ? .hidden : .visible
+        pixelBar.isHidden = !pixel
+        splitAtTop?.isActive = false
+        splitUnderBar?.isActive = false
+        (pixel ? splitUnderBar : splitAtTop)?.isActive = true
+        windowTitle.font = Theme.heading
         windowTitle.textColor = Theme.text
-        window.toolbar?.items.forEach(hideSharedBackground)
         search.font = Theme.field
+        pixelSearch.font = Theme.field
         message.font = Theme.label
         table.style = Theme.isPixel ? .plain : .sourceList
         table.backgroundColor = Theme.isPixel ? Theme.sidebarBackground : sourceListBackground ?? table.backgroundColor
@@ -399,7 +463,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     // MARK: toolbar
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.windowTitle, .flexibleSpace, .searchProfiles, .addProfile, .deleteProfile, .flexibleSpace, .editJSON]
+        [.flexibleSpace, .searchProfiles, .addProfile, .deleteProfile, .flexibleSpace, .editJSON]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -408,52 +472,34 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        // buttons as views, so they can draw themselves in an 8-bit look
-        func button(_ symbol: String, _ pixel: String, _ label: String, _ action: Selector, _ tip: String) -> NSToolbarItem {
-            let button = ThemedButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: label) ?? NSImage(),
-                                      target: self, action: action)
-            button.bezelStyle = .texturedRounded
-            button.pixelTitle = pixel
-            button.toolTip = tip
+        func button(_ symbol: String, _ label: String, _ action: Selector, _ tip: String) -> NSToolbarItem {
             let item = NSToolbarItem(itemIdentifier: id)
-            item.view = button
-            hideSharedBackground(item)
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
             item.label = label
+            item.isBordered = true
+            item.target = self
+            item.action = action
+            item.toolTip = tip
             return item
         }
         switch id {
         case .addProfile:
-            return button("plus", "+", "Add", #selector(addProfile), "New profile: pick an app (and Chrome tab) with the crosshair  ⌘N")
+            return button("plus", "Add", #selector(addProfile), "New profile: pick an app (and Chrome tab) with the crosshair  ⌘N")
         case .deleteProfile:
-            return button("minus", "−", "Delete", #selector(deleteSelected), "Delete the selected profile; Undo brings it back  ⌘⌫")
-        case .windowTitle:
-            let item = NSToolbarItem(itemIdentifier: id)
-            item.view = windowTitle
-            item.label = "App Profiles"
-            return item
+            return button("minus", "Delete", #selector(deleteSelected), "Delete the selected profile; Undo brings it back  ⌘⌫")
         case .searchProfiles:
-            hideSharedBackground(searchItem)
             return searchItem
         case .editJSON:
-            let button = ThemedButton(title: "Edit as JSON…", target: self, action: #selector(editJSON))
-            button.bezelStyle = .texturedRounded
-            button.toolTip = "Edit profiles.json as text"
             let item = NSToolbarItem(itemIdentifier: id)
-            item.view = button
-            hideSharedBackground(item)
+            item.title = "Edit as JSON…"
             item.label = "Edit as JSON"
+            item.isBordered = true
+            item.target = self
+            item.action = #selector(editJSON)
+            item.toolTip = "Edit profiles.json as text"
             return item
         default:
             return nil
-        }
-    }
-
-    /// macOS 26 puts toolbar items on a glass capsule, which an 8-bit look's own borders sit badly on. There's no
-    /// turning it off, but a prominent item's capsule takes a tint: the window's colour, so it disappears.
-    private func hideSharedBackground(_ item: NSToolbarItem) {
-        if #available(macOS 26.0, *) {
-            item.style = Theme.isPixel ? .prominent : .plain
-            item.backgroundTintColor = Theme.isPixel ? Theme.windowBackground : nil
         }
     }
 
@@ -479,7 +525,8 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         case (.command, "."): discard()
         case ([.command, .option], "r"): revertToPrevious()
         case (.command, "d"): selectedName.map(duplicate)
-        case (.command, "f"): searchItem.beginSearchInteraction() // expands the field first if the toolbar collapsed it
+        // the toolbar's: expands the field first if the toolbar collapsed it
+        case (.command, "f"): if Theme.isPixel { window?.makeFirstResponder(pixelSearch) } else { searchItem.beginSearchInteraction() }
         // ⌘⌫ only deletes the profile from the list: in a text field it's the usual delete-to-start-of-line
         case (.command, _) where event.keyCode == 51 && tableFocused: deleteSelected()
         default: return false
@@ -540,7 +587,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     private func refreshList() {
         guard window != nil else { return }
-        let query = search.stringValue.lowercased()
+        let query = activeSearch.stringValue.lowercased()
         let visible = entries.indices.filter { i in
             query.isEmpty || entries[i].name.lowercased().contains(query)
                 || ((entries[i].profile["label"] as? String)?.lowercased().contains(query) ?? false)
@@ -639,7 +686,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     /// ↓ (or Return) in the search field moves into the list.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard control === search, selector == #selector(NSResponder.moveDown(_:)) || selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+        guard control === activeSearch, selector == #selector(NSResponder.moveDown(_:)) || selector == #selector(NSResponder.insertNewline(_:)) else { return false }
         window?.makeFirstResponder(table)
         if let first = rows.firstIndex(where: { if case .entry = $0 { return true } else { return false } }) {
             table.selectRowIndexes([first], byExtendingSelection: false)
