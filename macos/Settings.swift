@@ -1,0 +1,130 @@
+import AppKit
+
+/// Settings… (⌘,): the look, whether 8-bit takes the keyboard's colour palette, and light / dark. Themed like the other
+/// windows. New app-wide settings go here, not in the menu.
+final class SettingsWindow: NSObject {
+    private var window: NSWindow?
+    private let look = NSSegmentedControl(labels: Theme.Look.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+    private let match = NSButton(checkboxWithTitle: "Match keyboard colour palette", target: nil, action: nil)
+    private let swatches = PaletteSwatches()
+    private let paletteNote = NSTextField(labelWithString: "")
+    private let appearance = NSSegmentedControl(labels: Theme.Appearance.allCases.map(\.title), trackingMode: .selectOne,
+                                                target: nil, action: nil)
+    private var labels: [NSTextField] = []
+
+    func show() {
+        let window = self.window ?? build()
+        self.window = window
+        refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func build() -> NSWindow {
+        look.target = self
+        look.action = #selector(lookChanged)
+        match.target = self
+        match.action = #selector(matchChanged)
+        match.toolTip = "8-bit in the keyboard's sparkle palette (UI_PALETTE on _MGMT), following it when it changes"
+        appearance.target = self
+        appearance.action = #selector(appearanceChanged)
+        paletteNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+
+        func label(_ text: String) -> NSTextField {
+            let field = NSTextField(labelWithString: text)
+            labels.append(field)
+            return field
+        }
+        let palette = NSStackView(views: [swatches, paletteNote])
+        palette.spacing = 8
+        let grid = NSGridView(views: [
+            [label("Look"), look],
+            [NSGridCell.emptyContentView, match],
+            [NSGridCell.emptyContentView, palette],
+            [label("Appearance"), appearance],
+        ])
+        grid.column(at: 0).xPlacement = .trailing
+        grid.rowAlignment = .firstBaseline
+        grid.row(at: 2).rowAlignment = .none
+        grid.row(at: 2).yPlacement = .center
+        grid.row(at: 3).topPadding = 8
+        grid.columnSpacing = 12
+        grid.rowSpacing = 10
+        grid.translatesAutoresizingMaskIntoConstraints = false
+
+        let root = NSView()
+        root.addSubview(grid)
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
+            grid.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            grid.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -20),
+            grid.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -20),
+            root.widthAnchor.constraint(greaterThanOrEqualToConstant: 400),
+        ])
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 180), styleMask: [.titled, .closable],
+                              backing: .buffered, defer: false)
+        window.title = "Settings"
+        window.isReleasedWhenClosed = false
+        window.contentView = root
+        window.backgroundColor = Theme.windowBackground
+        window.center()
+        window.setFrameAutosaveName("settings")
+        followTheme(window, textViews: []) { [weak self] in self?.refresh() }
+        return window
+    }
+
+    /// The controls from the current settings, and the colours and fonts that don't follow the look by themselves.
+    private func refresh() {
+        look.selectedSegment = Theme.Look.allCases.firstIndex(of: Theme.look) ?? 0
+        appearance.selectedSegment = Theme.Appearance.allCases.firstIndex(of: Theme.appearance) ?? 0
+        match.state = Theme.matchesKeyboard ? .on : .off
+        match.isEnabled = Theme.isPixel
+        match.attributedTitle = NSAttributedString(string: match.title, attributes: [
+            .foregroundColor: Theme.isPixel ? Theme.text : Theme.faintText, .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+        ])
+        labels.forEach { $0.textColor = Theme.secondaryText }
+        let name = Theme.keyboardPaletteName
+        paletteNote.stringValue = name.map { "\($0), from the keyboard" } ?? "none from the keyboard yet (firmware 5.6.0)"
+        paletteNote.textColor = Theme.secondaryText
+        swatches.colours = Theme.keyboardColours
+    }
+
+    @objc private func lookChanged() {
+        Theme.look = Theme.Look.allCases[max(0, look.selectedSegment)]
+    }
+
+    @objc private func matchChanged() {
+        Theme.matchesKeyboard = match.state == .on
+    }
+
+    @objc private func appearanceChanged() {
+        Theme.appearance = Theme.Appearance.allCases[max(0, appearance.selectedSegment)]
+        refresh()
+    }
+}
+
+/// The keyboard's palette colours as squares, for Settings.
+private final class PaletteSwatches: NSView {
+    var colours: [NSColor] = [] {
+        didSet {
+            invalidateIntrinsicContentSize()
+            needsDisplay = true
+        }
+    }
+
+    private static let size: CGFloat = 16, gap: CGFloat = 4
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: colours.isEmpty ? 0 : CGFloat(colours.count) * (Self.size + Self.gap) - Self.gap, height: Self.size)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        for (i, colour) in colours.enumerated() {
+            let r = NSRect(x: CGFloat(i) * (Self.size + Self.gap), y: 0, width: Self.size, height: Self.size)
+            colour.setFill()
+            r.fill()
+            Theme.text.setFill()
+            r.frame(withWidth: Theme.isPixel ? 2 : 1)
+        }
+    }
+}

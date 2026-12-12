@@ -1,8 +1,8 @@
 import AppKit
 import CoreText
 
-/// The menu-bar app's look in one place: the colours, fonts and sizes every window reads, the light / dark choice, and
-/// the look (System, 8-bit, or 8-bit in the keyboard's palette).
+/// The menu-bar app's look in one place: the colours, fonts and sizes every window reads, the light / dark choice, the
+/// look (System or 8-bit), and whether 8-bit takes the keyboard's palette. All three are set in the Settings window.
 ///
 /// In the System look every token is the system's own colour or font, as before the 8-bit looks existed. In an 8-bit
 /// look the colours come from a palette and follow light / dark by themselves. Fonts and the look itself don't, so a
@@ -45,21 +45,21 @@ enum Theme {
     // MARK: look
 
     enum Look: String, CaseIterable {
-        case system, eightBit, keyboard
+        case system, eightBit
 
         var title: String {
             switch self {
             case .system: return "System"
             case .eightBit: return "8-bit"
-            case .keyboard: return "8-bit, Keyboard Palette"
             }
         }
     }
 
-    /// Posted on the main thread when the look, or the keyboard's palette while it's in use, changes.
+    /// Posted on the main thread when the look, matching the keyboard, or the keyboard's palette changes.
     static let didChange = Notification.Name("ThemeDidChange")
 
     private static let lookKey = "look"
+    private static let matchKeyboardKey = "matchKeyboardPalette"
 
     /// The look; kept between launches.
     static var look: Look {
@@ -70,11 +70,25 @@ enum Theme {
         }
     }
 
+    /// 8-bit in the keyboard's sparkle palette instead of Game Boy / amber; kept between launches.
+    static var matchesKeyboard: Bool {
+        get { UserDefaults.standard.bool(forKey: matchKeyboardKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: matchKeyboardKey)
+            changed()
+        }
+    }
+
     /// An 8-bit look: pixel font for names and headings, palette colours, square pixel shapes.
     static var isPixel: Bool { look != .system }
 
     /// At launch: the saved appearance, the pixel font, and following the keyboard's palette file next to the config.
     static func start(configPath: String) {
+        // before matching the keyboard was its own setting it was a third look
+        if UserDefaults.standard.string(forKey: lookKey) == "keyboard" {
+            UserDefaults.standard.set(Look.eightBit.rawValue, forKey: lookKey)
+            UserDefaults.standard.set(true, forKey: matchKeyboardKey)
+        }
         NSApp.appearance = appearance.nsAppearance
         if let url = Bundle.main.url(forResource: "VT323-Regular", withExtension: "ttf") {
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
@@ -157,8 +171,9 @@ enum Theme {
     private static var paletteTimer: Timer?
     private static var keyboardPalettes: (light: Palette, dark: Palette)?
 
-    /// The keyboard's sparkle palette's name (rainbow, blues, …) once the host has saved one, for the menu.
+    /// The keyboard's sparkle palette's name (rainbow, blues, …) and colours once the host has saved one, for Settings.
     private(set) static var keyboardPaletteName: String?
+    private(set) static var keyboardColours: [NSColor] = []
 
     /// Reads keyboard-palette.json, which the host writes when the keyboard sends its palette (firmware 5.6.0).
     private static func loadKeyboardPalette() {
@@ -171,7 +186,8 @@ enum Theme {
               let colours = (json["colours"] as? [String])?.compactMap(colour(hex:)), colours.count == 3 else { return }
         keyboardPalettes = (keyboardPalette(colours, dark: false), keyboardPalette(colours, dark: true))
         keyboardPaletteName = json["name"] as? String
-        if look == .keyboard { changed() }
+        keyboardColours = colours
+        changed() // Settings shows the palette even when it isn't in use
     }
 
     private static func colour(hex text: String) -> NSColor? {
@@ -179,13 +195,14 @@ enum Theme {
         return hex(value)
     }
 
-    /// The palette in use for light or dark; nil in the System look. Until the keyboard has sent its palette, its look
+    /// The palette in use for light or dark; nil in the System look. Matching the keyboard before it has sent a palette
     /// uses the 8-bit one.
     private static func palette(dark: Bool) -> Palette? {
         switch look {
         case .system: return nil
-        case .eightBit: return dark ? amber : gameBoy
-        case .keyboard: return keyboardPalettes.map { dark ? $0.dark : $0.light } ?? (dark ? amber : gameBoy)
+        case .eightBit:
+            if matchesKeyboard, let k = keyboardPalettes { return dark ? k.dark : k.light }
+            return dark ? amber : gameBoy
         }
     }
 
@@ -251,6 +268,7 @@ enum Theme {
     static var smallItalic: NSFont { isPixel ? pixel(17) : NSFontManager.shared.convert(small, toHaveTrait: .italicFontMask) }
     static var heading: NSFont { isPixel ? pixel(21) : .boldSystemFont(ofSize: NSFont.systemFontSize) }
     static var sectionHeading: NSFont { isPixel ? pixel(17) : .boldSystemFont(ofSize: NSFont.smallSystemFontSize) } // Apps / Sites
+    static var control: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // popups and their menus
     static var pill: NSFont { isPixel ? pixel(14) : .systemFont(ofSize: 9, weight: .heavy) }
     static var boardLabel: NSFont { pixel(18) } // the board view's captions; the board is pixel art in every look
     static let mono = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)

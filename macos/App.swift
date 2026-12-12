@@ -5,6 +5,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let logWindow: LogWindow, configWindow: ConfigWindow
     private let picker = Picker(), profilesWindow: ProfilesWindow
     private let sync: SyncMonitor, backupWindow: BackupHistoryWindow
+    private let settingsWindow = SettingsWindow()
     private var statusItem: NSStatusItem!
     private let badgeView = NSImageView() // over the button, so the logo can stay a template image
     private var signals: [DispatchSourceSignal] = []
@@ -127,28 +128,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add(menu, "Show Logs…", #selector(showLogs))
         add(menu, "Edit Configuration…", #selector(showConfig))
-        let look = NSMenuItem(title: "Look", action: nil, keyEquivalent: "")
-        look.submenu = NSMenu()
-        for choice in Theme.Look.allCases {
-            var title = choice.title
-            if choice == .keyboard { title += Theme.keyboardPaletteName.map { " (\($0))" } ?? " (none from the keyboard yet)" }
-            let item = NSMenuItem(title: title, action: #selector(setLook(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = choice.rawValue
-            item.state = Theme.look == choice ? .on : .off
-            look.submenu?.addItem(item)
-        }
-        menu.addItem(look)
-        let appearance = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
-        appearance.submenu = NSMenu()
-        for choice in Theme.Appearance.allCases {
-            let item = NSMenuItem(title: choice.title, action: #selector(setAppearance(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = choice.rawValue
-            item.state = Theme.appearance == choice ? .on : .off
-            appearance.submenu?.addItem(item)
-        }
-        menu.addItem(appearance)
+        add(menu, "Settings…", #selector(showSettings))
+        menu.items.last?.keyEquivalent = ","
         menu.addItem(.separator())
         if supervisor.state == .stopped {
             add(menu, "Start Host", #selector(restartHost))
@@ -178,12 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
     @objc private func showConfig() { configWindow.show() }
-    @objc private func setLook(_ sender: NSMenuItem) {
-        if let choice = (sender.representedObject as? String).flatMap(Theme.Look.init) { Theme.look = choice }
-    }
-    @objc private func setAppearance(_ sender: NSMenuItem) {
-        if let choice = (sender.representedObject as? String).flatMap(Theme.Appearance.init) { Theme.appearance = choice }
-    }
+    @objc private func showSettings() { settingsWindow.show() }
     @objc private func showBackupHistory() { backupWindow.show() }
     @objc private func resolveConflict() {
         guard let status = sync.status else { return }
@@ -203,7 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.submenu = menu
             main.addItem(item)
         }
-        submenu("App", [("Quit", "terminate:", "q")])
+        submenu("App", [("Settings…", "showSettings", ","), ("Quit", "terminate:", "q")])
         submenu("Edit", [
             ("Undo", "undo:", "z"), ("Redo", "redo:", "Z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
             ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a"),
