@@ -113,17 +113,17 @@ fn seg_by_id(state: &Value, id: u64) -> &Value {
 fn wled_state() -> Value {
     json!({ "on": true, "bri": 128, "seg": [
         { "id": 0, "start": 0, "stop": 40, "on": true, "bri": 255, "col": [[66, 205, 255], [0, 0, 0], [0, 0, 0]],
-          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0, "o1": false },
         { "id": 1, "start": 40, "stop": 50, "on": true, "bri": 255, "col": [[192, 192, 192], [0, 0, 0], [0, 0, 0]],
-          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0, "o1": false },
         { "id": 2, "start": 50, "stop": 60, "on": false, "bri": 255, "col": [[255, 128, 0], [76, 38, 0], [0, 0, 0]],
-          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0, "o1": false },
         { "id": 3, "start": 70, "stop": 110, "on": true, "bri": 255, "col": [[66, 205, 255], [0, 0, 0], [0, 0, 0]],
-          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0, "o1": false },
         { "id": 4, "start": 110, "stop": 150, "on": true, "bri": 255, "col": [[66, 205, 255], [0, 0, 0], [0, 0, 0]],
-          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0, "o1": false },
         { "id": 5, "start": 60, "stop": 70, "on": false, "bri": 255, "col": [[255, 140, 40], [77, 42, 12], [0, 0, 0]],
-          "fx": 0, "sx": 128, "ix": 128, "pal": 0 },
+          "fx": 0, "sx": 128, "ix": 128, "pal": 0, "o1": false },
     ]})
 }
 
@@ -213,7 +213,9 @@ fn sleep_then_wake_puts_wled_back() {
     let colours = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
     fake.send(sleep_packet(colours));
     assert!(fake.wled.sleep_path.exists());
-    let seg = |id| json!({ "id": id, "on": true, "bri": 64, "col": colours, "fx": 74, "sx": 0, "ix": 8, "pal": 5 });
+    // the middle colour is black, twinklefox's background
+    let col = [[255, 0, 0], [0, 0, 0], [0, 0, 255]];
+    let seg = |id| json!({ "id": id, "on": true, "bri": 64, "col": col, "fx": 80, "sx": 76, "ix": 32, "pal": 5, "o1": true });
     // every segment, so the whole bezel sparkles
     assert_eq!(fake.posts(), vec![json!({ "tt": 20, "seg": [seg(0), seg(1), seg(2), seg(3), seg(4), seg(5)] })]);
 
@@ -474,7 +476,7 @@ fn wled_reboot_while_asleep_sparkles_again() {
     let posts = fake.posts();
     assert_eq!(posts.len(), 3);
     assert_eq!(posts[2], posts[1]);
-    assert_eq!(fake.seg(0)["fx"], json!(WLED_FX_COLORTWINKLES));
+    assert_eq!(fake.seg(0)["fx"], json!(WLED_FX_TWINKLEFOX));
     assert_eq!(std::fs::read(&fake.wled.sleep_path).unwrap(), saved);
 }
 

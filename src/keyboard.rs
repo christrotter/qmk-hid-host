@@ -432,16 +432,22 @@ const WLED_SLEEP_SEGMENTS: [u8; 6] = [
     WLED_DRAGSCROLL_SEGMENT,
 ];
 // what the sleep sparkle changes on a segment, so what's saved before it and put back on waking
-const WLED_SLEEP_KEYS: [&str; 7] = ["on", "bri", "col", "fx", "sx", "ix", "pal"];
-// colortwinkles: random leds fade up and back down in the palette's colours, like the keyboard's own sleep sparkle
-const WLED_FX_COLORTWINKLES: u8 = 74;
+const WLED_SLEEP_KEYS: [&str; 8] = ["on", "bri", "col", "fx", "sx", "ix", "pal", "o1"];
+// twinklefox: each led rises from black over a third of its twinkle and fades back out over the rest, the nearest wled
+// has to the keyboard's sleep sparkle (5 s, eased up and down). colortwinkles (74) was used until 2026-12-12, but its
+// twinkles pop on at 25%, peak in ~0.4 s and die off within ~1.5 s, and it was already at its slowest
+const WLED_FX_TWINKLEFOX: u8 = 80;
 // wled palettes: "* Colors Only" uses just the segment's three colours (the keyboard's palette); rainbow is wled's own
 const WLED_PAL_COLORS_ONLY: u8 = 5;
 const WLED_PAL_RAINBOW: u8 = 11;
-// colortwinkles fade speed and spawn speed (how often a new twinkle starts), 0-255. a twinkle fades by 8 + speed / 8 per
-// frame on the way down (most of its life), so 0 is the longest it lasts; only while wled's master brightness is over 28
-const WLED_SLEEP_SPEED: u8 = 0;
-const WLED_SLEEP_DENSITY: u8 = 8;
+// twinkle speed, 0-255: a twinkle lasts 256 x (22 + (100 - speed) / 2) ms, divided by a per-led 1-2.9, so 76 gives 3-9 s,
+// ~5 s on average like the keyboard's
+const WLED_SLEEP_SPEED: u8 = 76;
+// twinkle rate, 0-255: each twinkle is lit with a chance of (rate / 32 + 1) in 8, so 32 lights 2 in 8 (a third of those
+// black, below). the keyboard's twinkles come slower than colortwinkles' did
+const WLED_SLEEP_DENSITY: u8 = 32;
+// twinklefox's "Cool" option: on, it keeps a twinkle's colour as it fades instead of drifting it red like a bulb dimming
+const WLED_SLEEP_COOL: bool = true;
 // segment brightness while asleep, 0-255, on top of wled's master brightness
 const WLED_SLEEP_BRI: u8 = 64;
 // fade into the sparkle and back out of it, in wled's 100ms steps
@@ -552,13 +558,16 @@ fn make_wled_sleep_call(wled: &Wled, name: &String, data: &[u8; 32]) {
             return;
         }
     }
-    let colours: Vec<[u8; 3]> = (0..3).map(|i| [data[5 + 3 * i], data[6 + 3 * i], data[7 + 3 * i]]).collect();
+    let rgb = |i: usize| [data[5 + 3 * i], data[6 + 3 * i], data[7 + 3 * i]];
+    // twinklefox lights the gaps between twinkles in the second colour, dimmed, so that one is black to keep them off.
+    // it's in the palette too, so the keyboard's middle colour is left out and a third of the twinkles stay dark
+    let colours = [rgb(0), [0, 0, 0], rgb(2)];
     let pal = if data[4] == 1 { WLED_PAL_RAINBOW } else { WLED_PAL_COLORS_ONLY };
     let segs: Vec<serde_json::Value> = WLED_SLEEP_SEGMENTS
         .iter()
         .map(|id| {
-            json!({ "id": id, "on": true, "bri": WLED_SLEEP_BRI, "col": colours, "fx": WLED_FX_COLORTWINKLES,
-                    "sx": WLED_SLEEP_SPEED, "ix": WLED_SLEEP_DENSITY, "pal": pal })
+            json!({ "id": id, "on": true, "bri": WLED_SLEEP_BRI, "col": colours, "fx": WLED_FX_TWINKLEFOX,
+                    "sx": WLED_SLEEP_SPEED, "ix": WLED_SLEEP_DENSITY, "pal": pal, "o1": WLED_SLEEP_COOL })
         })
         .collect();
     tracing::debug!("{}: wled asleep, colours {:?} pal {}", name, colours, pal);
