@@ -8,8 +8,8 @@ import AppKit
 private struct Row {
     let slot: Slot
     let direction: String? // "ccw" or "cw" for an encoder, nil for a key
-    let action = NSPopUpButton(frame: .zero, pullsDown: false)
-    let led = NSPopUpButton(frame: .zero, pullsDown: false)
+    let action = ThemedPopUpButton()
+    let led = ThemedPopUpButton()
     let record = NSButton(title: "Record", target: nil, action: nil)
     var recorded: Keystroke?
     var current: String? // a keycode that isn't one of the menu's own: the profile's, or a QMK one picked or typed
@@ -151,6 +151,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private var sectionMenus: [QMKSectionMenu] = [] // the submenus' delegates, which NSMenu doesn't keep
     private var entryPopover: NSPopover?
     private var themeObserver: NSObjectProtocol?
+    private var menuObservers: [NSObjectProtocol] = []
 
     // the controls, two ways: the board (a drawing of the keyboard and pedals; a click opens that control's editor in a
     // popover) or the list (every control's row at once). the popover borrows the control's own popups and Record
@@ -171,7 +172,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     let view = NSStackView()
     private let nameField = NSTextField()
     private let labelField = NSTextField()
-    private let colour = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let colour = ThemedPopUpButton()
     private let urlField = NSTextField()
     private let matchLabel = NSTextField(labelWithString: "")
     private let matchTitle = NSTextField(labelWithString: "For")
@@ -195,11 +196,21 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         themeObserver = NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
             self?.applyTheme()
         }
+        // a popup's 8-bit menu is another window, and a click in it would close a transient control popover
+        for (name, behavior) in [(ThemedPopUpButton.menuWillOpen, NSPopover.Behavior.applicationDefined),
+                                 (ThemedPopUpButton.menuDidClose, .transient)] {
+            menuObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self, let popover = self.slotPopover, let button = note.object as? NSView,
+                      button.window === popover.contentViewController?.view.window else { return }
+                popover.behavior = behavior
+            })
+        }
     }
 
     deinit {
         stopRecording()
         themeObserver.map(NotificationCenter.default.removeObserver)
+        menuObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
     var name: String { nameField.stringValue.trimmingCharacters(in: .whitespaces) }
@@ -339,7 +350,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private static let stillLedHelp = "The encoder's leds while it isn't turning"
 
     private func ledPopup() -> NSPopUpButton {
-        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        let popup = ThemedPopUpButton()
         popup.target = self
         popup.action = #selector(changed)
         popup.addItem(withTitle: "No change")
