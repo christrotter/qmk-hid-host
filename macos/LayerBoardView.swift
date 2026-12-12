@@ -68,6 +68,8 @@ final class LayerBoardView: NSView {
     var screenTitle: (() -> String)?
     /// The control whose editor is open, outlined until it closes.
     var openSlot: String? { didSet { needsDisplay = true } }
+    /// App mode: the part the keyboard moves between (BoardFocus.swift), outlined while the board has the focus.
+    private var focused: Int? { didSet { if focused != oldValue { needsDisplay = true } } }
 
     /// Something drawn, in the right half's render pixels and which half; laid out on screen in draw.
     private struct Part {
@@ -229,6 +231,12 @@ final class LayerBoardView: NSView {
         for (i, part) in parts.enumerated() { draw(part, hovered: i == hover || (part.slot != nil && part.slot == openSlot && appMode)) }
         // the rings' labels last, over the keys round them
         for part in parts where isRing(part) { drawRingLabel(part) }
+        if let focused, hasFocus {
+            let outline = isRing(parts[focused]) ? NSBezierPath(rect: anchor(parts[focused]).insetBy(dx: -3, dy: -3)) : path(parts[focused])
+            Theme.accent.setStroke()
+            outline.lineWidth = 3
+            outline.stroke()
+        }
     }
 
     /// The parts that aren't controls: the keywell's frame, the screen and the trackball.
@@ -513,7 +521,71 @@ final class LayerBoardView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard appMode, let i = part(at: convert(event.locationInWindow, from: nil)), let slot = parts[i].slot else { return }
+        focused = i
+        window?.makeFirstResponder(self)
         onSelect?(slot, anchor(parts[i]))
+    }
+
+    // MARK: keyboard
+
+    /// The parts a profile can set, in Tab's order: editorSlots' (the left half's keys row by row, then the right's,
+    /// the thumbs, the paddles, the dpads, the encoders), not the order they're drawn in.
+    private var slotParts: [Int] {
+        let order = Dictionary(editorSlots.enumerated().map { ($1.name, $0) }, uniquingKeysWith: { a, _ in a })
+        return parts.indices.filter { parts[$0].slot != nil }.sorted { (order[parts[$0].slot!] ?? .max, $0) < (order[parts[$1].slot!] ?? .max, $1) }
+    }
+    private var hasFocus: Bool { window?.firstResponder === self && window?.isKeyWindow == true }
+
+    override var acceptsFirstResponder: Bool { appMode }
+    override var canBecomeKeyView: Bool { appMode && !isHiddenOrHasHiddenAncestor }
+
+    override func becomeFirstResponder() -> Bool {
+        // from the window's Tab, the first control; ⇧Tab, the last
+        if focused == nil || parts[focused!].slot == nil {
+            let back = NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+            focused = back ? slotParts.last : slotParts.first
+        }
+        needsDisplay = true
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        needsDisplay = true
+        return true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // the focus outline only while the window is key
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.removeObserver(self, name: name, object: nil)
+            if let window { NotificationCenter.default.addObserver(self, selector: #selector(keyChanged), name: name, object: window) }
+        }
+    }
+
+    @objc private func keyChanged() { needsDisplay = true }
+
+    override func keyDown(with event: NSEvent) {
+        let slots = slotParts
+        guard appMode, !slots.isEmpty else { return super.keyDown(with: event) }
+        let at = focused.flatMap { slots.firstIndex(of: $0) }
+        switch BoardMove(event) {
+        case .next:
+            guard let at, at + 1 < slots.count else { return window?.selectNextKeyView(self) ?? () }
+            focused = slots[at + 1]
+        case .previous:
+            guard let at, at > 0 else { return window?.selectPreviousKeyView(self) ?? () }
+            focused = slots[at - 1]
+        case .open:
+            guard let f = focused, let slot = parts[f].slot else { return }
+            onSelect?(slot, anchor(parts[f]))
+        case .none:
+            super.keyDown(with: event)
+        case let move:
+            guard let at else { focused = slots.first; return }
+            let centres = slots.map { NSPoint(x: anchor(parts[$0]).midX, y: anchor(parts[$0]).midY) }
+            if let i = nearestControl(from: at, move, centres: centres) { focused = slots[i] }
+        }
     }
 
     override func updateTrackingAreas() {

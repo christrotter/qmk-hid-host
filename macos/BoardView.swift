@@ -33,6 +33,8 @@ final class BoardView: NSView, NSViewToolTipOwner {
     /// The control whose editor is open, outlined until it closes.
     var openSlot: String? { didSet { needsDisplay = true } }
     private var hoverSlot: String? { didSet { if hoverSlot != oldValue { needsDisplay = true } } }
+    /// The control the keyboard moves between (BoardFocus.swift), outlined while the board has the focus.
+    private var focused: Int? { didSet { if focused != oldValue { needsDisplay = true } } }
     private var controls: [Control] = []
     private var captions: [(String, NSPoint)] = []
     private var size = NSSize.zero
@@ -119,6 +121,10 @@ final class BoardView: NSView, NSViewToolTipOwner {
                 (caption as NSString).draw(at: NSPoint(x: control.frame.maxX + 2 * p, y: y), withAttributes: labelAttributes)
             }
         }
+        if let focused, focused < controls.count, window?.firstResponder === self, window?.isKeyWindow == true {
+            Theme.accent.setFill()
+            controls[focused].frame.insetBy(dx: -2 * p, dy: -2 * p).frame(withWidth: p)
+        }
         NSGraphicsContext.current?.shouldAntialias = true
     }
 
@@ -180,8 +186,50 @@ final class BoardView: NSView, NSViewToolTipOwner {
     private func control(at point: NSPoint) -> Control? { controls.first { $0.frame.contains(point) } }
 
     override func mouseDown(with event: NSEvent) {
-        guard let c = control(at: convert(event.locationInWindow, from: nil)) else { return }
-        onSelect?(c.slot, c.frame)
+        let point = convert(event.locationInWindow, from: nil)
+        guard let i = controls.firstIndex(where: { $0.frame.contains(point) }) else { return }
+        focused = i
+        window?.makeFirstResponder(self)
+        onSelect?(controls[i].slot, controls[i].frame)
+    }
+
+    // MARK: keyboard
+
+    override var acceptsFirstResponder: Bool { !controls.isEmpty }
+    override var canBecomeKeyView: Bool { !controls.isEmpty && !isHiddenOrHasHiddenAncestor }
+
+    override func becomeFirstResponder() -> Bool {
+        if focused == nil {
+            let back = NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+            focused = back ? controls.count - 1 : 0
+        }
+        needsDisplay = true
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        needsDisplay = true
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard !controls.isEmpty else { return super.keyDown(with: event) }
+        let at = focused ?? 0
+        switch BoardMove(event) {
+        case .next:
+            guard at + 1 < controls.count else { return window?.selectNextKeyView(self) ?? () }
+            focused = at + 1
+        case .previous:
+            guard at > 0 else { return window?.selectPreviousKeyView(self) ?? () }
+            focused = at - 1
+        case .open:
+            onSelect?(controls[at].slot, controls[at].frame)
+        case .none:
+            super.keyDown(with: event)
+        case let move:
+            let centres = controls.map { NSPoint(x: $0.frame.midX, y: $0.frame.midY) }
+            if let i = nearestControl(from: at, move, centres: centres) { focused = i }
+        }
     }
 
     override func updateTrackingAreas() {
