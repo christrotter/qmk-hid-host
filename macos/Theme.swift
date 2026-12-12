@@ -262,12 +262,14 @@ enum Theme {
         NSFont(name: "VT323", size: size) ?? .monospacedSystemFont(ofSize: size * 0.7, weight: .regular)
     }
 
-    // text fields, menus, messages and the JSON and log views keep the system fonts in every look, to stay readable
+    // the JSON and log views, alerts and the menu-bar menu keep the system fonts in every look, to stay readable
     static var body: NSFont { isPixel ? pixel(21) : .systemFont(ofSize: NSFont.systemFontSize) } // a profile's name in the list
     static var small: NSFont { isPixel ? pixel(17) : .systemFont(ofSize: NSFont.smallSystemFontSize) }
     static var smallItalic: NSFont { isPixel ? pixel(17) : NSFontManager.shared.convert(small, toHaveTrait: .italicFontMask) }
     static var heading: NSFont { isPixel ? pixel(21) : .boldSystemFont(ofSize: NSFont.systemFontSize) }
     static var sectionHeading: NSFont { isPixel ? pixel(17) : .boldSystemFont(ofSize: NSFont.smallSystemFontSize) } // Apps / Sites
+    static var label: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // form labels, messages
+    static var field: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // text and search fields
     static var control: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // popups and their menus
     static var pill: NSFont { isPixel ? pixel(14) : .systemFont(ofSize: 9, weight: .heavy) }
     static var boardLabel: NSFont { pixel(18) } // the board view's captions; the board is pixel art in every look
@@ -278,7 +280,7 @@ enum Theme {
     static let listRowHeight: CGFloat = 56 // a profile in the App Profiles list
     static let listHeaderHeight: CGFloat = 24 // the list's Apps / Sites rows
     static let listIconSize: CGFloat = 40 // the app's icon in a profile's row
-    static let swatchSize: CGFloat = 12 // a profile's layer colour in its row
+    static let swatchSize: CGFloat = 24 // a profile's layer colour in its row
     static let searchWidth: CGFloat = 300 // the App Profiles toolbar's search field
     static let windowInset: CGFloat = 12 // from a window's edge to its content
     static let paneInset: CGFloat = 16 // from the App Profiles editor pane's edge to its content

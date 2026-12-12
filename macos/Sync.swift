@@ -20,12 +20,160 @@ struct SyncPull: Decodable, Equatable {
     let at: String
 }
 
+struct SyncProgress: Decodable, Equatable {
+    let done: Double  // bytes moved so far in this pass
+    let total: Double // bytes the pass moves in all
+}
+
 struct SyncStatus: Decodable, Equatable {
     let state: String // idle, syncing, synced, pulled, conflict, no-storage, offline, error
     let detail: String
     let at: String    // local time, "2026-12-09T14:02:33"
     let conflicts: [SyncConflict]
     let lastPull: SyncPull?
+    let progress: SyncProgress? // set while a pass is moving files (host from 2026-12-11)
+}
+
+private let statusDecoder: JSONDecoder = {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    return decoder
+}()
+
+private let stampFormat: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+    return f
+}()
+
+/// The App Profiles editor's backup section, under the editor: after a save, how the host's backup of it to the keyboard
+/// goes, as a progress bar like the keyboard's fins. It reads sync-status.json every 0.25 s while the file changes. The
+/// host backs a file up 1.5 s after it last changed, writes "syncing" with the pass's progress as it goes, and the
+/// pass's last status without progress when it's done; a status from before the save is never taken as its result.
+final class BackupBar: NSStackView {
+    private let label = NSTextField(labelWithString: "")
+    private let bar = PixelProgressBar()
+    private let url: URL
+    private var timer: Timer?
+    private var modified: Date?
+    private var status: SyncStatus?
+    private var savedAt: Date? // a save whose backup is being followed
+    private var themeObserver: NSObjectProtocol?
+    private static let noAnswer: TimeInterval = 8 // after a save, how long before the keyboard counts as not answering
+
+    init(configPath: String) {
+        url = URL(fileURLWithPath: configPath).deletingLastPathComponent().appendingPathComponent("sync-status.json")
+        super.init(frame: .zero)
+        orientation = .vertical
+        spacing = 4
+        edgeInsets = NSEdgeInsets(top: 8, left: Theme.paneInset, bottom: 0, right: Theme.paneInset)
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        addArrangedSubview(label)
+        addArrangedSubview(bar)
+        alignment = .leading
+        for v in [label, bar] {
+            v.widthAnchor.constraint(equalTo: widthAnchor, constant: -2 * Theme.paneInset).isActive = true
+        }
+        bar.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        applyTheme()
+        themeObserver = NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
+            self?.applyTheme()
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.poll() }
+        poll()
+        update() // with no status file yet, poll sees no change
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        timer?.invalidate()
+        themeObserver.map(NotificationCenter.default.removeObserver)
+    }
+
+    /// A profile was just saved: follow its backup.
+    func saved() {
+        savedAt = Date()
+        update()
+    }
+
+    private func applyTheme() {
+        label.font = Theme.label
+        label.textColor = Theme.secondaryText
+        bar.needsDisplay = true
+    }
+
+    private func poll() {
+        let now = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        if now != modified {
+            modified = now
+            status = (try? Data(contentsOf: url)).flatMap { try? statusDecoder.decode(SyncStatus.self, from: $0) }
+            update()
+        } else if savedAt != nil {
+            update() // the wait for an answer runs out without the file changing
+        }
+    }
+
+    private func show(_ text: String, _ fraction: Double?, bar shown: Bool = true) {
+        label.stringValue = text
+        bar.showsBar = shown
+        bar.fraction = fraction
+    }
+
+    private func update() {
+        guard let saved = savedAt else {
+            if label.stringValue.isEmpty || !bar.showsBar { idle() }
+            return
+        }
+        // the status is stamped to the second; one written in the second of the save could be from before it
+        let news = status.flatMap { stampFormat.date(from: $0.at) }.map { $0 >= saved.addingTimeInterval(1).rounded(.down) } ?? false
+        guard let s = status, news else {
+            if Date().timeIntervalSince(saved) < Self.noAnswer {
+                show("Saved. Backing up to the keyboard…", nil)
+            } else {
+                show("Saved on this Mac. The keyboard hasn't answered; it's backed up when it connects.", nil, bar: false)
+                savedAt = nil
+            }
+            return
+        }
+        if let p = s.progress, p.total > 0 {
+            show("Backing up to the keyboard…  \(Int(min(1, p.done / p.total) * 100))%", p.done / p.total)
+            return
+        }
+        switch s.state {
+        case "syncing": show("Backing up to the keyboard…", nil)
+        case "synced", "pulled", "idle":
+            show("Saved and backed up to the keyboard at \(hourMinute(s.at)).", 1)
+            savedAt = nil
+        case "conflict":
+            show("Saved. The keyboard has a different change to it: see Keyboard backup in the menu.", nil, bar: false)
+            savedAt = nil
+        default:
+            show("Saved on this Mac. Keyboard backup: \(s.detail).", nil, bar: false)
+            savedAt = nil
+        }
+    }
+
+    /// No save being followed: the last backup, as the menu shows it.
+    private func idle() {
+        guard let s = status else {
+            show("Keyboard backup: no news from the host yet.", nil, bar: false)
+            return
+        }
+        switch s.state {
+        case "synced", "pulled", "idle": show("Keyboard backup: \(s.detail) (\(hourMinute(s.at))).", nil, bar: false)
+        case "syncing": show("Backing up to the keyboard…", s.progress.map { $0.done / max(1, $0.total) })
+        default: show("Keyboard backup: \(s.state), \(s.detail).", nil, bar: false)
+        }
+    }
+}
+
+private extension Date {
+    func rounded(_ rule: FloatingPointRoundingRule) -> Date {
+        Date(timeIntervalSinceReferenceDate: timeIntervalSinceReferenceDate.rounded(rule))
+    }
 }
 
 private let wholeFile = "(whole file)"

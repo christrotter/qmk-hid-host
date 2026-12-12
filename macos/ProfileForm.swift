@@ -10,7 +10,7 @@ private struct Row {
     let direction: String? // "ccw" or "cw" for an encoder, nil for a key
     let action = ThemedPopUpButton()
     let led = ThemedPopUpButton()
-    let record = NSButton(title: "Record", target: nil, action: nil)
+    let record = ThemedButton(title: "Record", target: nil, action: nil)
     var recorded: Keystroke?
     var current: String? // a keycode that isn't one of the menu's own: the profile's, or a QMK one picked or typed
     var selection: String? // the keycode chosen, nil to keep the base function
@@ -66,22 +66,25 @@ private final class KeycodeEntry: NSViewController, NSTextFieldDelegate {
     override func loadView() {
         let hint = NSTextField(wrappingLabelWithString: "Any QMK keycode, e.g. KC_F13, MO(3), LT(2, KC_SPC), MT(MOD_LCTL, KC_ESC), OSM(MOD_LSFT).")
         hint.textColor = Theme.secondaryText
+        hint.font = Theme.label
         message.textColor = Theme.problem
+        message.font = Theme.label
+        field.font = Theme.field
         field.delegate = self
         field.target = self
         field.action = #selector(ok)
         field.widthAnchor.constraint(equalToConstant: 320).isActive = true
-        let link = NSButton(title: "QMK's keycode list", target: self, action: #selector(openDocs))
+        let link = ThemedButton(title: "QMK's keycode list", target: self, action: #selector(openDocs))
         link.bezelStyle = .inline
-        let okButton = NSButton(title: "OK", target: self, action: #selector(ok))
+        let okButton = ThemedButton(title: "OK", target: self, action: #selector(ok))
         okButton.keyEquivalent = "\r"
-        let buttons = NSStackView(views: [link, NSView(), NSButton(title: "Cancel", target: self, action: #selector(cancel)), okButton])
+        let buttons = NSStackView(views: [link, NSView(), ThemedButton(title: "Cancel", target: self, action: #selector(cancel)), okButton])
         let stack = NSStackView(views: [hint, field, message, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         for v in [hint, message, buttons] { v.widthAnchor.constraint(equalTo: field.widthAnchor).isActive = true }
-        view = stack
+        view = ThemedBackground(stack)
     }
 
     func controlTextDidChange(_ obj: Notification) { message.stringValue = "" }
@@ -157,9 +160,10 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     // popover) or the list (every control's row at once). the popover borrows the control's own popups and Record
     // button from the list's grid and gives them back when it closes, so both share one set of controls
     private let board = BoardView()
-    private let modeSwitch = NSSegmentedControl(labels: ["Board", "List"], trackingMode: .selectOne, target: nil, action: nil)
+    private let modeSwitch = ThemedSegmentedControl(labels: ["Board", "List"], trackingMode: .selectOne, target: nil, action: nil)
     private let listGrid = NSGridView(views: [])
     private var headings: [NSTextField] = []
+    private var labels: [NSTextField] = [] // labels and messages in the label font, set again when the look changes
     private var slotPopover: NSPopover?
     private var popoverGrid: NSGridView?
     private var borrowed: [(cell: NSGridCell, view: NSView)] = []
@@ -177,8 +181,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private let matchLabel = NSTextField(labelWithString: "")
     private let matchTitle = NSTextField(labelWithString: "For")
     private let shortcutStatus = NSTextField(wrappingLabelWithString: "")
-    private let accessButton = NSButton(title: "Open Accessibility Settings", target: nil, action: nil)
-    private let launchButton = NSButton(title: "Launch", target: nil, action: nil)
+    private let accessButton = ThemedButton(title: "Open Accessibility Settings", target: nil, action: nil)
+    private let launchButton = ThemedButton(title: "Launch", target: nil, action: nil)
     let status = NSTextField(wrappingLabelWithString: "")
 
     init(name: String, profile: [String: Any], draft: Bool, file: ProfilesFile) {
@@ -234,7 +238,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private func build() {
         let form = NSGridView(views: [])
         func formRow(_ title: String, _ views: [NSView]) {
-            let label = NSTextField(labelWithString: title)
+            let label = self.label(title)
             let stack = NSStackView(views: views)
             stack.orientation = .horizontal
             form.addRow(with: [label, stack])
@@ -252,8 +256,17 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         formRow("Layer colour:", [colour])
         urlField.placeholderString = "https://… (the app's keyboard shortcuts page, optional)"
         urlField.delegate = self
-        formRow("Shortcuts page:", [urlField, NSButton(title: "Open", target: self, action: #selector(openShortcutsPage))])
+        formRow("Shortcuts page:", [urlField, ThemedButton(title: "Open", target: self, action: #selector(openShortcutsPage))])
         form.column(at: 0).xPlacement = .trailing
+        form.rowAlignment = .firstBaseline
+        // the pane's spare height goes below the editor, not between the form's rows
+        form.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        form.setContentHuggingPriority(.defaultHigh, for: .horizontal) // or the label column takes the pane's spare width
+        listGrid.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        listGrid.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        listGrid.rowAlignment = .none
+        listGrid.yPlacement = .center
+        for field in [nameField, labelField, urlField] { field.font = Theme.field }
         nameField.widthAnchor.constraint(equalToConstant: 260).isActive = true
         labelField.widthAnchor.constraint(equalToConstant: 120).isActive = true
         urlField.widthAnchor.constraint(equalToConstant: 380).isActive = true
@@ -278,7 +291,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 row.led.addItems(withTitles: colourNames)
                 row.action.widthAnchor.constraint(equalToConstant: 330).isActive = true
                 let turn = direction == "ccw" ? "  ⟲" : direction == "cw" ? "  ⟳" : ""
-                let title = NSTextField(labelWithString: slot.title + turn)
+                let title = label(slot.title + turn)
                 title.toolTip = "Without a profile: \(slot.base)" + (direction == "ccw" ? " (counter-clockwise)" : direction == "cw" ? " (clockwise)" : "")
                 if direction != nil { row.led.toolTip = Self.turnLedHelp }
                 grid.addRow(with: [title, row.action, row.led, row.record])
@@ -288,7 +301,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 let still = ledPopup()
                 still.toolTip = Self.stillLedHelp
                 stillLeds[slot.name] = still
-                grid.addRow(with: [NSTextField(labelWithString: slot.title + "  ◯"), NSView(), still, NSView()])
+                grid.addRow(with: [label(slot.title + "  ◯"), NSView(), still, NSView()])
             }
         }
 
@@ -299,6 +312,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         launchButton.action = #selector(launch)
         let shortcutBar = NSStackView(views: [shortcutStatus, launchButton, accessButton])
         status.textColor = Theme.secondaryText
+        labels += [shortcutStatus, status]
 
         board.state = { [weak self] slot in self?.boardState(slot) ?? BoardView.ControlState(set: false, led: nil, summary: "") }
         board.onSelect = { [weak self] slot, rect in self?.openSlot(slot, at: rect) }
@@ -318,12 +332,10 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
 
     /// What the profile is for, at the bottom of the pane: set when it's made and seldom changed after.
     private func matchBar() -> NSView {
-        let change = NSButton(title: "Change…", target: self, action: #selector(changeMatch))
+        let change = ThemedButton(title: "Change…", target: self, action: #selector(changeMatch))
         change.toolTip = "Pick the app (and Chrome tab) this profile is for, with the crosshair"
-        change.controlSize = .small
-        change.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         matchTitle.font = Theme.sectionHeading
-        matchLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        labels.append(matchLabel)
         matchLabel.lineBreakMode = .byTruncatingMiddle
         matchLabel.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         let line = NSBox()
@@ -358,6 +370,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         return popup
     }
 
+    private func label(_ text: String) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.font = Theme.label
+        labels.append(field)
+        return field
+    }
+
     private func bold(_ text: String) -> NSTextField {
         let field = NSTextField(labelWithString: text)
         field.font = Theme.heading
@@ -368,6 +387,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     /// Fonts and colours that don't follow the look by themselves.
     private func applyTheme() {
         headings.forEach { $0.font = Theme.heading }
+        labels.forEach { $0.font = Theme.label }
+        for field in [nameField, labelField, urlField] { field.font = Theme.field }
         matchTitle.font = Theme.sectionHeading
         applyMatchColours()
         shortcutStatus.textColor = Theme.secondaryText
@@ -420,7 +441,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             let row = rows[i]
             var views: [NSView] = []
             if let direction = row.direction {
-                views.append(NSTextField(labelWithString: direction == "ccw" ? "⟲  counter-clockwise" : "⟳  clockwise"))
+                views.append(popoverLabel(direction == "ccw" ? "⟲  counter-clockwise" : "⟳  clockwise"))
             }
             for v in [row.action, row.led, row.record] as [NSView] {
                 views.append(borrow(v))
@@ -428,18 +449,18 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             grid.addRow(with: views)
         }
         if let still = stillLeds[slot] {
-            grid.addRow(with: [NSTextField(labelWithString: "◯  still"), NSView(), borrow(still)])
+            grid.addRow(with: [popoverLabel("◯  still"), NSView(), borrow(still)])
         }
         let title = NSTextField(labelWithString: rows[first].slot.title)
         title.font = Theme.heading
-        let base = NSTextField(labelWithString: "Without a profile: \(rows[first].slot.base)")
+        let base = popoverLabel("Without a profile: \(rows[first].slot.base)")
         base.textColor = Theme.secondaryText
         let stack = NSStackView(views: [title, base, grid])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
         let controller = NSViewController()
-        controller.view = stack
+        controller.view = ThemedBackground(stack)
         let popover = NSPopover()
         popover.behavior = .transient
         popover.contentViewController = controller
@@ -448,6 +469,12 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         popoverGrid = grid
         board.openSlot = slot
         popover.show(relativeTo: rect, of: board, preferredEdge: .maxY)
+    }
+
+    private func popoverLabel(_ text: String) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.font = Theme.label
+        return field
     }
 
     /// Takes a control out of its list cell for the popover; returnBorrowed puts it back.

@@ -4,11 +4,11 @@ import AppKit
 /// windows. New app-wide settings go here, not in the menu.
 final class SettingsWindow: NSObject {
     private var window: NSWindow?
-    private let look = NSSegmentedControl(labels: Theme.Look.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+    private let look = ThemedSegmentedControl(labels: Theme.Look.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
     private let match = NSButton(checkboxWithTitle: "Match keyboard colour palette", target: nil, action: nil)
     private let swatches = PaletteSwatches()
     private let paletteNote = NSTextField(labelWithString: "")
-    private let appearance = NSSegmentedControl(labels: Theme.Appearance.allCases.map(\.title), trackingMode: .selectOne,
+    private let appearance = ThemedSegmentedControl(labels: Theme.Appearance.allCases.map(\.title), trackingMode: .selectOne,
                                                 target: nil, action: nil)
     private var labels: [NSTextField] = []
 
@@ -82,10 +82,14 @@ final class SettingsWindow: NSObject {
         match.attributedTitle = NSAttributedString(string: match.title, attributes: [
             .foregroundColor: Theme.isPixel ? Theme.text : Theme.faintText, .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
         ])
-        labels.forEach { $0.textColor = Theme.secondaryText }
+        labels.forEach {
+            $0.textColor = Theme.secondaryText
+            $0.font = Theme.label
+        }
         let name = Theme.keyboardPaletteName
         paletteNote.stringValue = name.map { "\($0), from the keyboard" } ?? "none from the keyboard yet (firmware 5.6.0)"
         paletteNote.textColor = Theme.secondaryText
+        paletteNote.font = Theme.isPixel ? Theme.small : .systemFont(ofSize: NSFont.smallSystemFontSize)
         swatches.colours = Theme.keyboardColours
     }
 

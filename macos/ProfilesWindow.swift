@@ -139,6 +139,7 @@ private extension NSToolbarItem.Identifier {
     static let searchProfiles = Self("searchProfiles")
     static let deleteProfile = Self("deleteProfile")
     static let editJSON = Self("editJSON")
+    static let windowTitle = Self("windowTitle")
 }
 
 final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate,
@@ -166,11 +167,13 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     private var observers: [NSObjectProtocol] = []
     private var keyMonitor: Any?
     private let undo = UndoManager()
-    private let saveButton = NSButton(title: "Save", target: nil, action: nil)
-    private let discardButton = NSButton(title: "Discard Changes", target: nil, action: nil)
-    private let revertButton = NSButton(title: "Revert to Previous", target: nil, action: nil)
+    private let saveButton = ThemedButton(title: "Save", target: nil, action: nil)
+    private let discardButton = ThemedButton(title: "Discard Changes", target: nil, action: nil)
+    private let revertButton = ThemedButton(title: "Revert to Previous", target: nil, action: nil)
     private let message = NSTextField(labelWithString: "")
-    private let undoButton = NSButton(title: "Undo", target: nil, action: nil)
+    private let undoButton = ThemedButton(title: "Undo", target: nil, action: nil)
+    private let windowTitle = NSTextField(labelWithString: "App Profiles") // in the toolbar, so it can take the pixel font
+    private let backupBar: BackupBar
     private lazy var jsonWindow = ConfigWindow(path: file.url.path, title: "App Profiles (JSON)", saveTitle: "Save",
                                                autosave: "profiles-json",
                                                savedMessage: "Saved. It takes effect on the next app switch.",
@@ -180,6 +183,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     init(configPath: String, picker: Picker) {
         file = ProfilesFile(configPath: configPath)
+        backupBar = BackupBar(configPath: configPath)
         self.picker = picker
         super.init()
         let center = NSWorkspace.shared.notificationCenter
@@ -276,12 +280,13 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 760),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "App Profiles"
+        window.titleVisibility = .hidden // shown by the toolbar's title item instead
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.minSize = NSSize(width: 860, height: 520)
         window.autorecalculatesKeyViewLoop = true
 
-        // add, search and delete centred in the title bar, Edit as JSON… at its right
+        // the title at the left, search, add and delete centred, Edit as JSON… at the right
         search.placeholderString = "Search  ⌘F"
         search.delegate = self
         searchItem.searchField = search
@@ -290,7 +295,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = false
-        toolbar.centeredItemIdentifiers = [.addProfile, .searchProfiles, .deleteProfile]
+        toolbar.centeredItemIdentifiers = [.searchProfiles, .addProfile, .deleteProfile]
         window.toolbar = toolbar
         window.toolbarStyle = .unified
 
@@ -316,6 +321,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         saveButton.target = self
         saveButton.action = #selector(saveClicked)
         saveButton.toolTip = "Save this profile  ⌘S"
+        saveButton.isPrimary = true
         discardButton.target = self
         discardButton.action = #selector(discard)
         discardButton.toolTip = "Throw away this profile's unsaved changes; Undo brings them back  ⌘."
@@ -337,9 +343,15 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         detailScroll.hasVerticalScroller = true
         detailScroll.drawsBackground = false
         detail.translatesAutoresizingMaskIntoConstraints = false
-        let right = NSStackView(views: [detailScroll, messageBar, buttons])
+        let right = NSStackView(views: [detailScroll, backupBar, messageBar, buttons])
         right.orientation = .vertical
+        right.alignment = .width
         right.spacing = 0
+        // each section the pane's full width: without this the editor sat centred, or right, in the pane
+        for v in [detailScroll, backupBar, messageBar, buttons] as [NSView] {
+            v.leadingAnchor.constraint(equalTo: right.leadingAnchor).isActive = true
+            v.trailingAnchor.constraint(equalTo: right.trailingAnchor).isActive = true
+        }
 
         let split = NSSplitView()
         split.isVertical = true
@@ -373,6 +385,11 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         guard let window else { return }
         window.backgroundColor = Theme.windowBackground
         window.titlebarAppearsTransparent = Theme.isPixel // the toolbar on the window's colour, not the system's material
+        windowTitle.font = Theme.isPixel ? Theme.heading : .boldSystemFont(ofSize: NSFont.systemFontSize)
+        windowTitle.textColor = Theme.text
+        window.toolbar?.items.forEach(hideSharedBackground)
+        search.font = Theme.field
+        message.font = Theme.label
         table.style = Theme.isPixel ? .plain : .sourceList
         table.backgroundColor = Theme.isPixel ? Theme.sidebarBackground : sourceListBackground ?? table.backgroundColor
         message.textColor = messageIsProblem ? Theme.problem : Theme.secondaryText
@@ -382,7 +399,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
     // MARK: toolbar
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, .addProfile, .searchProfiles, .deleteProfile, .flexibleSpace, .editJSON]
+        [.windowTitle, .flexibleSpace, .searchProfiles, .addProfile, .deleteProfile, .flexibleSpace, .editJSON]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -391,34 +408,52 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        func button(_ symbol: String, _ label: String, _ action: Selector, _ tip: String) -> NSToolbarItem {
+        // buttons as views, so they can draw themselves in an 8-bit look
+        func button(_ symbol: String, _ pixel: String, _ label: String, _ action: Selector, _ tip: String) -> NSToolbarItem {
+            let button = ThemedButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: label) ?? NSImage(),
+                                      target: self, action: action)
+            button.bezelStyle = .texturedRounded
+            button.pixelTitle = pixel
+            button.toolTip = tip
             let item = NSToolbarItem(itemIdentifier: id)
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+            item.view = button
+            hideSharedBackground(item)
             item.label = label
-            item.isBordered = true
-            item.target = self
-            item.action = action
-            item.toolTip = tip
             return item
         }
         switch id {
         case .addProfile:
-            return button("plus", "Add", #selector(addProfile), "New profile: pick an app (and Chrome tab) with the crosshair  ⌘N")
+            return button("plus", "+", "Add", #selector(addProfile), "New profile: pick an app (and Chrome tab) with the crosshair  ⌘N")
         case .deleteProfile:
-            return button("minus", "Delete", #selector(deleteSelected), "Delete the selected profile; Undo brings it back  ⌘⌫")
+            return button("minus", "−", "Delete", #selector(deleteSelected), "Delete the selected profile; Undo brings it back  ⌘⌫")
+        case .windowTitle:
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.view = windowTitle
+            item.label = "App Profiles"
+            return item
         case .searchProfiles:
+            hideSharedBackground(searchItem)
             return searchItem
         case .editJSON:
+            let button = ThemedButton(title: "Edit as JSON…", target: self, action: #selector(editJSON))
+            button.bezelStyle = .texturedRounded
+            button.toolTip = "Edit profiles.json as text"
             let item = NSToolbarItem(itemIdentifier: id)
-            item.title = "Edit as JSON…"
+            item.view = button
+            hideSharedBackground(item)
             item.label = "Edit as JSON"
-            item.isBordered = true
-            item.target = self
-            item.action = #selector(editJSON)
-            item.toolTip = "Edit profiles.json as text"
             return item
         default:
             return nil
+        }
+    }
+
+    /// macOS 26 puts toolbar items on a glass capsule, which an 8-bit look's own borders sit badly on. There's no
+    /// turning it off, but a prominent item's capsule takes a tint: the window's colour, so it disappears.
+    private func hideSharedBackground(_ item: NSToolbarItem) {
+        if #available(macOS 26.0, *) {
+            item.style = Theme.isPixel ? .prominent : .plain
+            item.backgroundTintColor = Theme.isPixel ? Theme.windowBackground : nil
         }
     }
 
@@ -712,6 +747,7 @@ final class ProfilesWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, N
         } else {
             say("Saved \(form.name). It takes effect the next time its app comes to the front.")
         }
+        backupBar.saved()
         return true
     }
 
