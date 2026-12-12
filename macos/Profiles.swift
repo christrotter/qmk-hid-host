@@ -11,7 +11,7 @@ struct Slot {
     let encoder: Bool     // encoders take ccw and cw, a colour for each (ccwLed, cwLed) and their own (led); keys take keycode and led
     var pedal = false     // a foot pedal (arcpedals_mk2): plain QMK keycodes only, since the keyboard's own are its own
     var layoutIndex: Int? = nil // a key's place in the keymap's LAYOUT, for the board and layers.json
-    var led = true        // the firmware shows a profile's colour on it: the dpads and encoders, not (yet) other keys
+    var led = true        // the firmware shows a profile's colour on it (5.10.0 for the keys and thumbs): all but the paddles and dpad presses
 }
 
 /// Every control a profile can set (app-profiles.md, "Formats"): every key, by its place in the keymap's LAYOUT, the
@@ -25,13 +25,13 @@ let editorSlots: [Slot] = {
             let left = col <= 6
             let c = left ? col : col - 6
             slots.append(Slot(name: "\(left ? "L" : "R")_R\(row)_C\(c)", title: "\(side(left)) row \(row), column \(c)", base: "",
-                              encoder: false, layoutIndex: (row - 1) * 12 + col - 1, led: false))
+                              encoder: false, layoutIndex: (row - 1) * 12 + col - 1))
         }
     }
     for (left, first) in [(true, 48), (false, 53)] {
         for n in 1...5 {
             slots.append(Slot(name: "\(left ? "L" : "R")_THUMB_\(n)", title: "\(side(left)) thumb \(n)", base: "", encoder: false,
-                              layoutIndex: first + n - 1, led: false))
+                              layoutIndex: first + n - 1))
         }
     }
     for (left, first) in [(true, 58), (false, 61)] {

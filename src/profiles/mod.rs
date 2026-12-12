@@ -551,6 +551,16 @@ mod tests {
         assert!(slot_entries("L_DPAD_UP", &key_turn, &none).is_err());
     }
 
+    // a key or thumb's colour (firmware 5.10.0) rides on its slot's entry like a dpad's, KC_TRNS when it has no keycode
+    #[test]
+    fn key_colours() {
+        let none = CustomKeycodes::new();
+        let colour_only = SlotSpec { keycode: None, ccw: None, cw: None, led: Some(ColourSpec::Name("CYAN".into())), ccw_led: None, cw_led: None, label: None };
+        // R_R2_C1 is matrix (14, 5), L_THUMB_3 (0, 2)
+        assert_eq!(slot_entries("R_R2_C1", &colour_only, &none), Ok(vec![[89, 1, 0x00, 0x01, 0, 0, 128, 255]]));
+        assert_eq!(slot_entries("L_THUMB_3", &colour_only, &none), Ok(vec![[2, 1, 0x00, 0x01, 0, 0, 128, 255]]));
+    }
+
     // every key in keyboard.json's LAYOUT, by name, at its matrix row * 6 + column
     #[test]
     fn key_slot_names() {

@@ -454,7 +454,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         var summary = !set && !slotRows.contains(where: { $0.led.indexOfSelectedItem > 0 })
             ? ["Without a profile: \(slotRows.first.map { baseText($0.slot) } ?? "")"] : slotRows.map { row in
             (row.direction == "ccw" ? "⟲ " : row.direction == "cw" ? "⟳ " : "") + (row.action.titleOfSelectedItem ?? "")
-                + (row.direction != nil && row.led.indexOfSelectedItem > 0 ? " (\(row.led.titleOfSelectedItem ?? ""))" : "")
+                + (row.slot.led && row.led.indexOfSelectedItem > 0 ? " (\(row.led.titleOfSelectedItem ?? ""))" : "")
         }
         if let still = stillLeds[slot], still.indexOfSelectedItem > 0 { summary.append("◯ \(still.titleOfSelectedItem ?? "")") }
         // a ring is labelled with its name; what its turns do is in the tooltip
@@ -520,7 +520,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             if let direction = row.direction {
                 views.append(popoverLabel(direction == "ccw" ? "⟲  counter-clockwise" : "⟳  clockwise"))
             }
-            // a key's colour only where the firmware shows it (the dpads, the encoders)
+            // a colour only where the firmware shows one (not the paddles or a dpad's press)
             for v in [row.action, row.slot.led ? row.led : nil, row.record] as [NSView?] {
                 views.append(v.map(borrow) ?? NSView())
             }
