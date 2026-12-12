@@ -755,6 +755,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
 
     /// Closes the control's editor, if one is open, and puts its controls back in the list.
     func closeSlotEditor() {
+        entryPopover?.close() // the keycode search, over the slot's popover
         guard let popover = slotPopover else { return }
         slotPopover = nil
         popover.close()

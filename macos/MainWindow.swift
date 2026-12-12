@@ -182,7 +182,7 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         self.window = window
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.window === self.window, self.pages[self.current]?.capturesKeys != true else { return event }
+            guard let self, self.isOurs(event.window), self.pages[self.current]?.capturesKeys != true else { return event }
             return self.handleShortcut(event) ? nil : event
         }
         applyTheme()
@@ -207,6 +207,17 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         (pixel ? containerUnderBar : containerAtTop)?.isActive = true
         barTitle.font = Theme.heading
         barTitle.textColor = Theme.text
+    }
+
+    /// The window, or one of its popovers (a popover is a child window, and one over another a child of that), so ⌘S
+    /// and the rest work while a control's popover has the focus.
+    private func isOurs(_ other: NSWindow?) -> Bool {
+        var w = other
+        while let current = w {
+            if current === window { return true }
+            w = current.parent
+        }
+        return false
     }
 
     /// ⌘1 to ⌘6 pick a tab; anything else goes to the page showing.
