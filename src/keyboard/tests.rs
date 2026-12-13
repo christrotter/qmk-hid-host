@@ -522,3 +522,38 @@ fn palette_packet_saves_the_palette_once() {
     assert_eq!(saved["rainbow"], true);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+// _FIRMWARE FW_FLASH_OTHER: the keyboard flashing its other half (issue 32). progress holds this device's writes and is
+// saved for the app; the final packet ends the hold
+#[test]
+fn flash_other_progress_holds_writes_until_the_end() {
+    let path = sleep_path("flash-other").with_file_name("flash-other-status.json");
+    let name = String::from("flash-test");
+    let mut progress = [0u8; 32];
+    progress[2] = crate::firmware::FIRMWARE_TYPE;
+    progress[3] = FLASH_OTHER;
+    progress[6] = 0xFF;
+    progress[7] = 6;
+    progress[8..12].copy_from_slice(&4096u32.to_be_bytes());
+    progress[12..16].copy_from_slice(&185500u32.to_be_bytes());
+    progress[20..24].copy_from_slice(&9000u32.to_be_bytes());
+    assert!(!flash_hold_active(&name));
+    flash_other_progress(&path, &name, &progress);
+    assert!(flash_hold_active(&name));
+    assert!(!flash_hold_active("another device"));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["state"], "running");
+    assert_eq!(saved["step_name"], "writing");
+    assert_eq!(saved["done"], 4096);
+    assert_eq!(saved["total"], 185500);
+    assert_eq!(saved["error"], Value::Null);
+
+    let mut failed = progress;
+    failed[6] = 17;
+    failed[7] = 5;
+    flash_other_progress(&path, &name, &failed);
+    assert!(!flash_hold_active(&name));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["state"], "failed");
+    assert_eq!(saved["error"], "an erase failed");
+}

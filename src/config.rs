@@ -60,6 +60,11 @@ pub fn wled_sleep_path() -> PathBuf {
 }
 
 // the keyboard's sparkle palette, as it last sent it (keyboard::save_keyboard_palette), for the menu-bar app's colours
+// the keyboard's flash of its other half over the split link, for the menu-bar app's band (keyboard.rs)
+pub fn flash_other_status_path() -> PathBuf {
+    CONFIG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("./qmk-hid-host.json")).with_file_name("flash-other-status.json")
+}
+
 pub fn keyboard_palette_path() -> PathBuf {
     CONFIG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("./qmk-hid-host.json")).with_file_name("keyboard-palette.json")
 }

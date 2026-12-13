@@ -363,21 +363,87 @@ extension FirmwareStatus {
 final class FirmwareMonitor {
     private let dir: URL
     private var timer: Timer?
+    private var ticks = 0
     private(set) var mismatch: String?
+    /// The flash of the other half over the split link, while it runs and for a while after it fails.
+    private(set) var flashOther: FlashOtherStatus?
     var onChange: (() -> Void)?
 
     init(configPath: String) { dir = URL(fileURLWithPath: configPath).deletingLastPathComponent() }
 
     func start() {
         poll()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.poll() }
+        // flash-other-status.json every 0.5 s, so the band moves; firmware-status.json every 2 s, as before
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
     }
 
     private func poll() {
-        let now = FirmwareStatus.read(dir: dir).mismatch
-        guard now != mismatch else { return }
-        mismatch = now
-        onChange?()
+        var changed = false
+        let flash = FlashOtherStatus.read(dir: dir)
+        if flash != flashOther { flashOther = flash; changed = true }
+        if ticks % 4 == 0 {
+            let now = FirmwareStatus.read(dir: dir).mismatch
+            if now != mismatch { mismatch = now; changed = true }
+        }
+        ticks += 1
+        if changed { onChange?() }
+    }
+}
+
+/// The host's flash-other-status.json: the connected half flashing the other over the split link (firmware 5.14.0,
+/// `claude-tools/flash-other.swift`), from the keyboard's progress packets.
+struct FlashOtherStatus: Equatable {
+    enum State: Equatable { case running, failed(String) }
+    var state: State
+    var step: Int
+    var stepName: String
+    var done: Int, total: Int
+
+    /// A running flash whose last packet is older than this has stopped reporting (the host stopped, the keyboard reset).
+    static let staleAfter: TimeInterval = 25
+    /// How long a failure stays up.
+    static let failedFor: TimeInterval = 120
+
+    static func read(dir: URL, now: Date = Date()) -> FlashOtherStatus? {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("flash-other-status.json")),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let updated = (json["updated"] as? NSNumber)?.doubleValue else { return nil }
+        let age = now.timeIntervalSince1970 - updated / 1000
+        let state: State
+        switch json["state"] as? String {
+        case "running" where age < staleAfter: state = .running
+        case "failed" where age < failedFor: state = .failed(json["error"] as? String ?? "failed")
+        default: return nil
+        }
+        return FlashOtherStatus(state: state, step: (json["step"] as? NSNumber)?.intValue ?? 0,
+                                stepName: json["step_name"] as? String ?? "",
+                                done: (json["done"] as? NSNumber)?.intValue ?? 0, total: (json["total"] as? NSNumber)?.intValue ?? 0)
+    }
+
+    /// The whole flash as one fraction: checking the image is the first 10%, reaching, identifying and erasing the
+    /// other half the next 10%, writing up to 97% (it's most of the ~55 s), restarting the rest.
+    var fraction: Double {
+        let part = total > 0 ? min(1, Double(done) / Double(total)) : 0
+        switch step {
+        case ...1: return 0
+        case 2: return 0.1 * part
+        case 3: return 0.1
+        case 4: return 0.13
+        case 5: return 0.16
+        case 6: return 0.2 + 0.77 * part
+        case 7: return 0.97
+        default: return 0.99
+        }
+    }
+
+    var text: String {
+        switch state {
+        case .running:
+            let percent = step == 6 && total > 0 ? " \(Int((Double(done) / Double(total) * 100).rounded(.down)))%" : ""
+            return "FLASHING THE OTHER HALF: DO NOT UNPLUG THE CABLE · \(stepName)\(percent)"
+        case .failed(let error):
+            return "FLASHING THE OTHER HALF FAILED (\(error)): don't unplug it; run flash-other.swift --staged again"
+        }
     }
 }
 

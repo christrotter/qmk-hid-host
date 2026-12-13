@@ -4,7 +4,7 @@ use std::sync::Arc;
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::config::{get_config, keyboard_palette_path, wled_sleep_path, Device};
+use crate::config::{flash_other_status_path, get_config, keyboard_palette_path, wled_sleep_path, Device};
 use reqwest::blocking::Client;
 use serde_json::json;
 use std::path::PathBuf;
@@ -183,7 +183,92 @@ fn handle_packet(wled: &std::sync::mpsc::Sender<[u8; 32]>, name: &String, data: 
         }
         8 => start_screensaver(name),
         PALETTE_TYPE => save_keyboard_palette(&keyboard_palette_path(), name, data),
+        crate::firmware::FIRMWARE_TYPE if data[3] == FLASH_OTHER => flash_other_progress(&flash_other_status_path(), name, data),
         _ => {}
+    }
+}
+
+// the keyboard flashing its other half over the split link (_FIRMWARE FW_FLASH_OTHER, firmware 5.14.0, rom_link.c),
+// asked for by the firmware repo's claude-tools/flash-other.swift. its main loop is blocked for the ~55 s, so a write
+// to it times out, and three in a row used to drop and reconnect it, again and again (issue 32). so while its progress
+// packets come (data[6] 0xff, at least every few seconds; an erase can take FLASH_HOLD less a bit), this device's write
+// thread drops what it would send, and the read thread keeps flash-other-status.json up to date for the app's band
+const FLASH_OTHER: u8 = 0x08;
+const FLASH_HOLD: Duration = Duration::from_secs(20);
+// firmware steps (data[7]), rom_link.c's run_flash
+const FLASH_STEPS: [&str; 10] =
+    ["", "starting", "checking the image", "reaching the other half", "identifying it", "erasing", "writing", "writing", "restarting it", "done"];
+// its failure statuses (data[6]), rom_link.c's
+fn flash_failure(status: u8) -> &'static str {
+    match status {
+        3 => "this half isn't the one with usb",
+        5 => "the other half's rom bootloader didn't answer",
+        6 | 7 => "the other half's rom bootloader didn't identify itself",
+        8 => "a write failed",
+        9 => "a read back failed",
+        10 => "a chunk read back different",
+        11 => "the restart failed",
+        12 => "a request was already running",
+        13 => "no staged image",
+        14 => "the staged image's header is wrong",
+        15 => "the staged image doesn't match its checksum",
+        16 => "wrong chip, or its bootloader can't erase or write",
+        17 => "an erase failed",
+        18 => "reading the staged image failed",
+        _ => "failed",
+    }
+}
+
+static FLASH_HOLD_UNTIL: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+// true while `name` is flashing its other half
+fn flash_hold_active(name: &str) -> bool {
+    let hold = FLASH_HOLD_UNTIL.lock().unwrap();
+    hold.as_ref().is_some_and(|(held, until)| held == name && std::time::Instant::now() < *until)
+}
+
+fn be32(d: &[u8], i: usize) -> u32 {
+    u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]])
+}
+
+fn flash_other_json(data: &[u8; 32]) -> serde_json::Value {
+    let running = data[6] == 0xFF;
+    let step = data[7];
+    let state = if running { "running" } else if data[6] == 0 { "done" } else { "failed" };
+    let updated = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    json!({
+        "state": state,
+        "status": data[6],
+        "step": step,
+        "step_name": FLASH_STEPS.get(step as usize).copied().unwrap_or("unknown"),
+        "error": if running || data[6] == 0 { serde_json::Value::Null } else { json!(flash_failure(data[6])) },
+        "done": be32(data, 8),
+        "total": be32(data, 12),
+        "ms": be32(data, 20),
+        "updated": updated,
+    })
+}
+
+fn flash_other_progress(path: &std::path::Path, name: &String, data: &[u8; 32]) {
+    let status = flash_other_json(data);
+    let running = data[6] == 0xFF;
+    {
+        let mut hold = FLASH_HOLD_UNTIL.lock().unwrap();
+        let was = hold.as_ref().is_some_and(|(held, _)| held == name);
+        if running {
+            if !was {
+                tracing::info!("{}: flashing its other half: holding writes until it's done", name);
+            }
+            *hold = Some((name.clone(), std::time::Instant::now() + FLASH_HOLD));
+        } else {
+            *hold = None;
+            tracing::info!("{}: flashing its other half: {} ({} of {} bytes, {} ms)", name, status["error"].as_str().unwrap_or("done"), status["done"], status["total"], status["ms"]);
+        }
+    }
+    let text = serde_json::to_string_pretty(&status).unwrap_or_default() + "\n";
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, path)) {
+        tracing::error!("{}: couldn't save the flash's progress to {}: {}", name, path.display(), e);
     }
 }
 
@@ -714,6 +799,10 @@ fn start_write(
             // Use try_recv() to prevent blocking indefinitely
             if let Ok(mut received) = host_to_device_receiver.try_recv() {
                 last_packet = Some(std::time::Instant::now());
+                // the keyboard is flashing its other half and can't take it (issue 32): dropped, not sent
+                if flash_hold_active(&name) {
+                    continue;
+                }
                 // one failed write isn't taken for a disconnect (issue 33): reconnecting takes ~6s, long enough for the
                 // keyboard to miss its heartbeat. the packet is sent again, and only WRITE_TRIES failures in a row drop
                 // the device; a real unplug fails every try (and the read thread notices too)

@@ -70,6 +70,10 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
     private let band = NSStackView()
     private let bandText = NSTextField(labelWithString: "")
     private let bandButton = ThemedButton(title: "Build & Flash…", target: nil, action: nil)
+    /// The flash of the other half over the split link, in the same band, ahead of the mismatch (which it causes).
+    private let bandProgress = PixelProgressBar()
+    private var bandBlink: Timer?
+    private var bandBlinkOn = true
     private var bandHeight: NSLayoutConstraint?
     private var toolbar: NSToolbar?
     private var containerUnderBar: NSLayoutConstraint?
@@ -180,7 +184,10 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         bandButton.target = self
         bandButton.action = #selector(openFlash)
         band.addView(bandText, in: .leading)
+        band.addView(bandProgress, in: .trailing)
         band.addView(bandButton, in: .trailing)
+        bandProgress.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        bandProgress.isHidden = true
         band.isHidden = true
         bandHeight = band.heightAnchor.constraint(equalToConstant: 0)
         bandHeight?.isActive = true
@@ -208,7 +215,7 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
             return self.handleShortcut(event) ? nil : event
         }
         applyTheme()
-        setFirmwareMismatch(pendingMismatch)
+        setFirmwareMismatch(pendingMismatch, flashing: pendingFlash)
     }
 
     private func applyTheme() {
@@ -235,16 +242,34 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         bandText.textColor = .white
     }
 
-    /// Shows the FIRMWARE MISMATCH band with `text` (which half to flash), or hides it for nil.
-    func setFirmwareMismatch(_ text: String?) {
-        if window == nil { pendingMismatch = text; return }
-        bandText.stringValue = text.map { "FIRMWARE MISMATCH: \($0)" } ?? ""
+    /// Shows the band: the flash of the other half while it runs (or has just failed), with its progress, blinking
+    /// like the keyboard's; else FIRMWARE MISMATCH with `text` (which half to flash); hidden with neither.
+    func setFirmwareMismatch(_ text: String?, flashing: FlashOtherStatus? = nil) {
+        if window == nil { pendingMismatch = text; pendingFlash = flashing; return }
+        let message = flashing?.text ?? text.map { "FIRMWARE MISMATCH: \($0)" }
+        bandText.stringValue = message ?? ""
         bandText.toolTip = bandText.stringValue
-        band.isHidden = text == nil
-        bandHeight?.constant = text == nil ? 0 : 36
+        band.isHidden = message == nil
+        bandHeight?.constant = message == nil ? 0 : 36
+        bandButton.isHidden = flashing != nil
+        bandProgress.isHidden = flashing?.state != .running
+        if flashing?.state == .running { bandProgress.fraction = flashing?.fraction }
+        if flashing == nil {
+            bandBlink?.invalidate()
+            bandBlink = nil
+            bandBlinkOn = true
+            bandText.textColor = .white
+        } else if bandBlink == nil {
+            bandBlink = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.bandBlinkOn.toggle()
+                self.bandText.textColor = self.bandBlinkOn ? .white : .black
+            }
+        }
     }
 
     private var pendingMismatch: String?
+    private var pendingFlash: FlashOtherStatus?
 
     @objc private func openFlash() { show(.flash) }
 

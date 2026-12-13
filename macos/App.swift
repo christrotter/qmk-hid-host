@@ -142,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.image = StatusIcon.logo(for: badge)
         badgeView.image = StatusIcon.image(for: badge)
         button.appearsDisabled = dimmed
-        mainWindow.setFirmwareMismatch(firmwareMismatch)
+        mainWindow.setFirmwareMismatch(firmwareMismatch, flashing: firmware.flashOther)
         button.toolTip = "QMK HID Host: \(statusText)" + (firmwareMismatch.map { "\nFirmware mismatch: \($0)" } ?? "")
             + (sync.hasConflict ? "\nKeyboard backup needs a decision" : "")
             + (supervisor.connectedDevices.isEmpty ? "\nNo devices connected" : "")
