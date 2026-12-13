@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
-use crate::keyboard::requests::REPLIES;
+use crate::keyboard::requests::{Source, REPLIES};
 
 pub const FILES_TYPE: u8 = 0x0C;
 const SOURCE_ID: [u8; 2] = [0xBA, 0xCE];
@@ -135,7 +135,7 @@ impl Client {
         let (kind, id) = (sub as u8, self.id);
         let give_up = Instant::now() + REQUEST_DEADLINE;
         while Instant::now() < give_up {
-            let expected = REPLIES.expect(Box::new(move |d| d.len() >= 32 && d[2] == FILES_TYPE && d[3] == kind && d[4] == id));
+            let expected = REPLIES.expect(Source::Feature(crate::ident::FILES), Box::new(move |d| d.len() >= 32 && d[2] == FILES_TYPE && d[3] == kind && d[4] == id));
             if self.host_to_device.send(p.clone()).is_err() {
                 return Err(Error::NoReply); // no device connected
             }

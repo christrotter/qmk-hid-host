@@ -56,6 +56,11 @@ impl Provider for RelayProvider {
                     if data.get(2) == Some(&crate::firmware::FIRMWARE_TYPE) {
                         continue;
                     }
+                    // nor are _IDENT replies, which are for the host (ident.rs); a device would ignore one anyway, since it
+                    // answers only the host's source id, but it has no use for them
+                    if data.get(2) == Some(&crate::ident::IDENT_TYPE) {
+                        continue;
+                    }
                     // nor is the keyboard's palette, which is for the menu-bar app (keyboard::save_keyboard_palette)
                     if data.get(2) == Some(&crate::keyboard::PALETTE_TYPE) {
                         continue;

@@ -132,6 +132,8 @@ impl Keyboard {
                         std::thread::sleep(std::time::Duration::from_millis(reconnect_timeout));
                     }
                     tracing::info!("{}: connected", name);
+                    // who it is and what it can do (ident.rs), before the providers start, so their first requests know
+                    crate::ident::ask(&host_to_device_sender, &name);
                     is_connected.store(true, Relaxed);
                     // a blocking send, so the event waits while main's start is busy instead of being dropped; a dropped
                     // event left connected_count wrong until the host restarted (issue 1)
@@ -140,6 +142,7 @@ impl Keyboard {
                     loop {
                         if !is_connected.load(Relaxed) {
                             tracing::warn!("{}: disconnected", name);
+                            crate::ident::IDENTS.forget(&name);
                             let _ = is_connected_sender.blocking_send(false);
                             terminate_flag.store(true, Relaxed); // Set immediately
                             break;

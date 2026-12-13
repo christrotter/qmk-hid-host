@@ -331,6 +331,14 @@ impl Worker {
         if !self.connected || self.retry_at.is_some_and(|t| now < t) {
             return;
         }
+        // every connected device answered _IDENT and none keeps files (the pedals alone): nothing to sync with (ident.rs)
+        if let crate::ident::Support::Missing(why) = crate::ident::IDENTS.support(crate::ident::FILES) {
+            if *self.last_status.borrow() != ("no-storage".to_string(), why.clone()) {
+                tracing::info!("sync: {why}");
+                self.status("no-storage", why);
+            }
+            return;
+        }
         let result = self.work(now);
         match result {
             Ok(()) => {
@@ -612,6 +620,14 @@ impl Worker {
         }
         if !self.layers.asked {
             self.layers.asked = true;
+            // every connected device answered _IDENT and none has the overlay: don't ask (ident.rs)
+            if let crate::ident::Support::Missing(why) = crate::ident::IDENTS.support(crate::ident::LAYERS) {
+                tracing::info!("layers: {why}; no layers overlay");
+                self.layers.keyboard = None;
+                self.layers.built = None;
+                self.write_layers_status(None);
+                return;
+            }
             let l = &mut self.layers;
             let info = l.client.info();
             let names = info.as_ref().and_then(|i| l.client.layers(i));

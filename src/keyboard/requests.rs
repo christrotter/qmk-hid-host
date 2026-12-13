@@ -4,8 +4,9 @@
 // nobody is waiting for go on the device_to_host broadcast. So a reply isn't lost to a lagged broadcast receiver, and
 // the waiter blocks on its channel instead of polling.
 //
-// Requests still go on the host_to_device broadcast, to every connected device (the pedals too, which never answer):
-// nothing yet says which device answers which request. The firmware's version + capabilities packet would (improvements.md).
+// Requests still go on the host_to_device broadcast, to every connected device. A waiter says whose reply it takes
+// (`Source`): any device, one by name (ident.rs's own request), or a device that may have the request's feature, by
+// what it reported to _IDENT (ident.rs), so a reply from the pedals is never taken for the keyboard's.
 //
 // Its users: the layers client (layers.rs), the firmware client (firmware.rs), the custom keycode request and profile
 // acks (profiles/pusher.rs) through `request`; the file client (sync/client.rs) through `expect`, keeping its own
@@ -19,6 +20,27 @@ use tokio::sync::broadcast;
 
 pub type Matcher = Box<dyn Fn(&[u8]) -> bool + Send>;
 
+/// Whose reply a waiter takes
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// any device's
+    Any,
+    /// this device's only
+    Device(String),
+    /// a device that may have this feature (ident.rs's feature bytes): it reported it, or it didn't answer _IDENT
+    Feature(usize),
+}
+
+impl Source {
+    fn accepts(&self, device: &str) -> bool {
+        match self {
+            Source::Any => true,
+            Source::Device(d) => d == device,
+            Source::Feature(f) => crate::ident::IDENTS.may_have(device, *f),
+        }
+    }
+}
+
 /// A reply, and the device it came from.
 #[derive(Debug)]
 pub struct Reply {
@@ -28,6 +50,7 @@ pub struct Reply {
 
 struct Waiter {
     key: u64,
+    source: Source,
     matches: Matcher,
     tx: mpsc::Sender<Reply>,
 }
@@ -49,7 +72,7 @@ impl Replies {
     /// only for the scan, and the send never blocks (an unbounded channel), so the read thread can't stall here.
     pub fn deliver(&self, device: &str, data: &[u8]) -> bool {
         let mut waiters = self.waiters.lock().unwrap();
-        let Some(i) = waiters.iter().position(|w| (w.matches)(data)) else { return false };
+        let Some(i) = waiters.iter().position(|w| w.source.accepts(device) && (w.matches)(data)) else { return false };
         let w = waiters.swap_remove(i); // one reply per waiter: a repeat of it goes on the broadcast
         let _ = w.tx.send(Reply { device: device.to_string(), data: data.to_vec() });
         true
@@ -57,10 +80,10 @@ impl Replies {
 
     /// Registers a waiter for a reply that `matches`. Register before sending, so a fast reply isn't missed. The
     /// waiter is removed when the returned `Expected` is dropped, reply or not.
-    pub fn expect(&self, matches: Matcher) -> Expected<'_> {
+    pub fn expect(&self, source: Source, matches: Matcher) -> Expected<'_> {
         let key = self.next.fetch_add(1, Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.waiters.lock().unwrap().push(Waiter { key, matches, tx });
+        self.waiters.lock().unwrap().push(Waiter { key, source, matches, tx });
         Expected { replies: self, key, rx }
     }
 
@@ -115,17 +138,18 @@ impl std::fmt::Display for RequestError {
     }
 }
 
-/// Sends a request and waits for its reply, up to `policy.attempts` times. `build` is called once per attempt and
-/// gives the packets to send and what their reply looks like, so each attempt can carry a new id.
+/// Sends a request and waits for its reply from `source`, up to `policy.attempts` times. `build` is called once per
+/// attempt and gives the packets to send and what their reply looks like, so each attempt can carry a new id.
 pub fn request(
     host_to_device: &broadcast::Sender<Vec<u8>>,
     replies: &Replies,
     policy: Policy,
+    source: Source,
     mut build: impl FnMut() -> (Vec<Vec<u8>>, Matcher),
 ) -> Result<Reply, RequestError> {
     for _ in 0..policy.attempts {
         let (packets, matches) = build();
-        let expected = replies.expect(matches);
+        let expected = replies.expect(source.clone(), matches);
         for p in packets {
             if host_to_device.send(p).is_err() {
                 return Err(RequestError::NoDevice);
@@ -158,7 +182,7 @@ mod tests {
     #[test]
     fn a_waiter_takes_its_reply_and_only_its_reply() {
         let replies = Replies::new();
-        let expected = replies.expect(matching(0x10, 7));
+        let expected = replies.expect(Source::Any, matching(0x10, 7));
         assert!(!replies.deliver("kb", &packet(0x05, 7)), "a _WLED packet isn't a reply");
         assert!(!replies.deliver("kb", &packet(0x10, 8)), "another id isn't this reply");
         assert!(replies.deliver("kb", &packet(0x10, 7)));
@@ -168,10 +192,19 @@ mod tests {
     }
 
     #[test]
+    fn a_waiter_takes_only_its_devices_reply() {
+        let replies = Replies::new();
+        let expected = replies.expect(Source::Device("kb".to_string()), matching(0x10, 3));
+        assert!(!replies.deliver("pedals", &packet(0x10, 3)), "the pedals' reply isn't the keyboard's");
+        assert!(replies.deliver("kb", &packet(0x10, 3)));
+        assert_eq!(expected.wait(Duration::from_millis(10)).unwrap().device, "kb");
+    }
+
+    #[test]
     fn a_waiter_is_removed_when_dropped() {
         let replies = Replies::new();
         {
-            let expected = replies.expect(matching(0x10, 1));
+            let expected = replies.expect(Source::Any, matching(0x10, 1));
             assert_eq!(replies.waiting(), 1);
             assert!(expected.wait(Duration::from_millis(5)).is_none());
         }
@@ -182,8 +215,8 @@ mod tests {
     #[test]
     fn two_requests_in_flight() {
         let replies = Replies::new();
-        let a = replies.expect(matching(0x10, 1));
-        let b = replies.expect(matching(0x11, 1));
+        let a = replies.expect(Source::Any, matching(0x10, 1));
+        let b = replies.expect(Source::Any, matching(0x11, 1));
         assert!(replies.deliver("kb", &packet(0x11, 1)));
         assert!(replies.deliver("kb", &packet(0x10, 1)));
         assert_eq!(a.wait(Duration::from_millis(10)).unwrap().data[2], 0x10);
@@ -207,7 +240,7 @@ mod tests {
         });
         let mut id = 0u8;
         let policy = Policy { wait: Duration::from_millis(50), attempts: 3 };
-        let reply = request(&host_to_device, replies, policy, || {
+        let reply = request(&host_to_device, replies, policy, Source::Any, || {
             id += 1;
             (vec![packet(0x10, id)], matching(0x10, id))
         })
@@ -222,10 +255,10 @@ mod tests {
         let replies = Replies::new();
         let policy = Policy { wait: Duration::from_millis(5), attempts: 2 };
         let (host_to_device, receiver) = broadcast::channel::<Vec<u8>>(8);
-        let none = request(&host_to_device, &replies, policy, || (vec![packet(0x10, 1)], matching(0x10, 1)));
+        let none = request(&host_to_device, &replies, policy, Source::Any, || (vec![packet(0x10, 1)], matching(0x10, 1)));
         assert_eq!(none.unwrap_err(), RequestError::NoReply { attempts: 2, wait: Duration::from_millis(5) });
         drop(receiver);
-        let gone = request(&host_to_device, &replies, policy, || (vec![packet(0x10, 1)], matching(0x10, 1)));
+        let gone = request(&host_to_device, &replies, policy, Source::Any, || (vec![packet(0x10, 1)], matching(0x10, 1)));
         assert_eq!(gone.unwrap_err(), RequestError::NoDevice);
         assert_eq!(replies.waiting(), 0);
     }

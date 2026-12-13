@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-use crate::keyboard::requests::{self, Matcher, Policy, RequestError, REPLIES};
+use crate::keyboard::requests::{self, Matcher, Policy, RequestError, Source, REPLIES};
 
 pub const FIRMWARE_TYPE: u8 = 0x11;
 pub const STATUS_FILE: &str = "firmware-status.json";
@@ -195,7 +195,9 @@ impl FirmwareClient {
     fn request(&mut self, sub: u8, args: &[u8]) -> Result<Vec<u8>, RequestError> {
         let policy = Policy { wait: REPLY_WAIT, attempts: ATTEMPTS };
         let id = &mut self.id;
-        requests::request(&self.host_to_device, &REPLIES, policy, || {
+        // the device Build & Flash looks after is the one with settings: the keyboard. the pedals report firmware info
+        // too, and their info isn't the keyboard's
+        requests::request(&self.host_to_device, &REPLIES, policy, Source::Feature(crate::ident::FW_SETTINGS), || {
             *id = id.wrapping_add(1);
             let mut p = vec![0u8; 32];
             p[0..2].copy_from_slice(&SOURCE_ID);
@@ -283,7 +285,8 @@ pub struct FirmwareSync {
     client: FirmwareClient,
     dir: PathBuf,
     asked: bool,       // asked since the keyboard connected
-    unsupported: bool, // it didn't answer: firmware older than 5.12.0
+    unsupported: bool, // it didn't answer (firmware older than 5.12.0), or no connected device has settings (ident.rs)
+    unsupported_why: Option<String>,
     this: Option<Identity>,
     other: Option<Identity>,
     schema: Vec<Field>,
@@ -302,6 +305,7 @@ impl FirmwareSync {
             dir,
             asked: false,
             unsupported: false,
+            unsupported_why: None,
             this: None,
             other: None,
             schema: vec![],
@@ -318,6 +322,7 @@ impl FirmwareSync {
     pub fn reset(&mut self) {
         self.asked = false;
         self.unsupported = false;
+        self.unsupported_why = None;
         self.this = None;
         self.other = None;
         self.schema.clear();
@@ -348,6 +353,13 @@ impl FirmwareSync {
 
     fn read_all(&mut self, now: Instant) {
         self.info_at = Some(now);
+        // every connected device answered _IDENT and none has settings (the pedals alone): nothing to ask
+        if let crate::ident::Support::Missing(why) = crate::ident::IDENTS.support(crate::ident::FW_SETTINGS) {
+            tracing::info!("firmware: {why}");
+            self.unsupported = true;
+            self.unsupported_why = Some(why);
+            return;
+        }
         let Some(this) = self.client.info(0) else {
             self.unsupported = true;
             tracing::info!("firmware: the keyboard didn't describe its firmware (older than 5.12.0?)");
@@ -515,6 +527,9 @@ impl FirmwareSync {
             })),
             "settings_error": self.settings_error,
             "request": self.request,
+            "unsupported_why": self.unsupported_why,
+            // what each connected device said to _IDENT (ident.rs), null for one that didn't answer
+            "devices": crate::ident::IDENTS.to_json(),
         });
         if self.status.as_ref() == Some(&status) {
             return;

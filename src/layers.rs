@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-use crate::keyboard::requests::{self, Matcher, Policy, REPLIES};
+use crate::keyboard::requests::{self, Matcher, Policy, Source, REPLIES};
 use crate::profiles::{keycode, CustomKeycodes};
 
 pub const LAYERS_TYPE: u8 = 0x10;
@@ -212,7 +212,7 @@ impl LayersClient {
     fn request(&mut self, sub: u8, arg: u8) -> Option<Vec<u8>> {
         let policy = Policy { wait: REPLY_WAIT, attempts: ATTEMPTS };
         let id = &mut self.id;
-        let result = requests::request(&self.host_to_device, &REPLIES, policy, || {
+        let result = requests::request(&self.host_to_device, &REPLIES, policy, Source::Feature(crate::ident::LAYERS), || {
             *id = id.wrapping_add(1);
             let mut p = vec![0u8; 32];
             p[0..2].copy_from_slice(&SOURCE_ID);

@@ -1,15 +1,18 @@
 // Pushes the focused app's profile to the keyboard: on every app or tab change, and again when a keyboard connects
-// (a keyboard that reset has lost its profile). Each push waits for the keyboard's ack and is resent, with a new
-// generation, up to MAX_ATTEMPTS times. Runs on its own thread, so AppSense's notification and tab polling never wait
+// (a keyboard that reset has lost its profile). Each push waits for an ack from every device that reported profiles to
+// _IDENT (the keyboard and, from 1.2.0, the pedals; one ack from any device when none answered _IDENT) and is resent,
+// with a new generation, up to MAX_ATTEMPTS times, until all of them have it. Runs on its own thread, so AppSense's notification and tab polling never wait
 // on the keyboard. profiles.json is reloaded whenever its modification time changes.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::broadcast;
 
-use crate::keyboard::requests::{self, Matcher, Policy, RequestError, REPLIES};
+use crate::keyboard::requests::{self, Matcher, Policy, RequestError, Source, REPLIES};
+
+use crate::ident::{self, Support, IDENTS};
 
 use super::{packets, CustomKeycodes, Focus, Profiles, PROFILE_TYPE, SUBTYPE_ACK, SUBTYPE_KEYCODE};
 
@@ -159,34 +162,35 @@ impl Worker {
         self.delivered = None;
         let shown = profile.map(|p| format!("{} ({})", p.name, p.label)).unwrap_or_else(|| "no profile".to_string());
 
-        // one try per attempt through the request layer (keyboard/requests.rs), so a newer focus is looked for between them
-        let policy = Policy { wait: ACK_TIMEOUT, attempts: 1 };
+        // a new generation per attempt, so each device's ack says which push it got; a newer focus is looked for between them
         for attempt in 1..=MAX_ATTEMPTS {
-            let generation = &mut self.generation;
-            let result = requests::request(&self.host_to_device, &REPLIES, policy, || {
-                *generation = generation.wrapping_add(1);
-                let want = *generation;
-                let matches: Matcher =
-                    Box::new(move |d| d.len() >= 32 && d[2] == PROFILE_TYPE && d[3] == SUBTYPE_ACK && u16::from_be_bytes([d[4], d[5]]) == want);
-                (packets(profile, want), matches)
-            });
-            if matches!(result, Err(RequestError::NoDevice)) {
-                tracing::debug!("profiles: no keyboard connected; {shown} waits for one");
+            self.generation = self.generation.wrapping_add(1);
+            let acks = match push_once(&self.host_to_device, packets(profile, self.generation), self.generation) {
+                Ok(acks) => acks,
+                Err(_) => {
+                    tracing::debug!("profiles: no keyboard connected; {shown} waits for one");
+                    return None;
+                }
+            };
+            if acks.iter().all(|(_, status)| matches!(status, Some(ACK_APPLIED) | Some(ACK_STAGED))) {
+                tracing::info!("profiles: {:?} -> {shown}", self.focus);
+                if acks.len() > 1 {
+                    tracing::debug!("profiles: acked by {}", acks.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(", "));
+                }
+                self.delivered = Some(key);
                 return None;
             }
-            match result.ok().map(|r| r.data[6]) {
-                Some(ACK_APPLIED) | Some(ACK_STAGED) => {
-                    tracing::info!("profiles: {:?} -> {shown}", self.focus);
-                    self.delivered = Some(key);
-                    return None;
+            if let Some((device, _)) = acks.iter().find(|(_, status)| *status == Some(ACK_UNSUPPORTED)) {
+                tracing::error!("profiles: {device} doesn't support this profile protocol; is its firmware older than 2.8.0?");
+                return None;
+            }
+            for (device, status) in &acks {
+                match status {
+                    Some(ACK_APPLIED) | Some(ACK_STAGED) => {}
+                    Some(ACK_INCOMPLETE) => tracing::warn!("profiles: {shown}: {device} missed a packet (attempt {attempt})"),
+                    Some(other) => tracing::warn!("profiles: {shown}: {device}: unknown ack status {other} (attempt {attempt})"),
+                    None => tracing::warn!("profiles: {shown}: no ack from {device} within {:?} (attempt {attempt})", ACK_TIMEOUT),
                 }
-                Some(ACK_UNSUPPORTED) => {
-                    tracing::error!("profiles: the keyboard doesn't support this profile protocol; is its firmware older than 2.8.0?");
-                    return None;
-                }
-                Some(ACK_INCOMPLETE) => tracing::warn!("profiles: {shown}: keyboard missed a packet (attempt {attempt})"),
-                Some(other) => tracing::warn!("profiles: {shown}: unknown ack status {other} (attempt {attempt})"),
-                None => tracing::warn!("profiles: {shown}: no ack within {:?} (attempt {attempt})", ACK_TIMEOUT),
             }
             if let Ok(next) = rx.try_recv() {
                 return Some(next);
@@ -198,15 +202,62 @@ impl Worker {
 
 }
 
+/// The devices a push waits for an ack from: each one that reported profiles to _IDENT. A device that didn't answer
+/// _IDENT isn't waited for (the pedals before 1.2.0 never ack); with none that answered, one ack from any device, as
+/// before _IDENT (an older keyboard)
+fn ack_sources() -> Vec<Source> {
+    let devices = IDENTS.devices_with(ident::PROFILES);
+    if devices.is_empty() {
+        return vec![Source::Any];
+    }
+    devices.into_iter().map(Source::Device).collect()
+}
+
+/// Sends one push and waits up to ACK_TIMEOUT for each device's ack (ack_sources). Each device and its ack's status,
+/// None for no ack; Err when no device is connected
+fn push_once(host_to_device: &broadcast::Sender<Vec<u8>>, packets: Vec<Vec<u8>>, want: u16) -> Result<Vec<(String, Option<u8>)>, RequestError> {
+    let waiters: Vec<(Source, _)> = ack_sources()
+        .into_iter()
+        .map(|source| {
+            let matches: Matcher =
+                Box::new(move |d| d.len() >= 32 && d[2] == PROFILE_TYPE && d[3] == SUBTYPE_ACK && u16::from_be_bytes([d[4], d[5]]) == want);
+            let expected = REPLIES.expect(source.clone(), matches);
+            (source, expected)
+        })
+        .collect();
+    for p in packets {
+        if host_to_device.send(p).is_err() {
+            return Err(RequestError::NoDevice);
+        }
+    }
+    let deadline = Instant::now() + ACK_TIMEOUT;
+    Ok(waiters
+        .iter()
+        .map(|(source, expected)| {
+            let reply = expected.wait(deadline.saturating_duration_since(Instant::now()));
+            let device = match (&reply, source) {
+                (Some(r), _) => r.device.clone(),
+                (None, Source::Device(d)) => d.clone(),
+                (None, _) => "the keyboard".to_string(),
+            };
+            (device, reply.map(|r| r.data[6]))
+        })
+        .collect())
+}
+
 /// Asks the keyboard for its custom keycodes, one per request (firmware 3.0.0 and later), each sent once and waited
 /// for ACK_TIMEOUT through the request layer (keyboard/requests.rs). None if it doesn't answer them all. The profile
 /// pusher asks on every connect, and so does the sync worker for the layers overlay
 pub fn request_custom_keycodes(host_to_device: &broadcast::Sender<Vec<u8>>, generation: &mut u16) -> Option<CustomKeycodes> {
+    if let Support::Missing(why) = IDENTS.support(ident::KEYCODES) {
+        tracing::info!("profiles: no custom keycodes to ask for: {why}");
+        return None;
+    }
     let mut custom = CustomKeycodes::new();
     let mut index: u8 = 0;
     let policy = Policy { wait: ACK_TIMEOUT, attempts: 1 };
     loop {
-        let result = requests::request(host_to_device, &REPLIES, policy, || {
+        let result = requests::request(host_to_device, &REPLIES, policy, Source::Feature(ident::KEYCODES), || {
             *generation = generation.wrapping_add(1);
             let mut request = vec![0u8; 32];
             request[0..2].copy_from_slice(&super::SOURCE_ID);
@@ -243,4 +294,61 @@ pub fn request_custom_keycodes(host_to_device: &broadcast::Sender<Vec<u8>>, gene
         }
     }
     Some(custom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ident::Ident;
+
+    fn ident_reply(profiles: u8) -> Vec<u8> {
+        let mut d = vec![0u8; 32];
+        d[2] = crate::ident::IDENT_TYPE;
+        d[3] = 0x01;
+        d[6] = 1;
+        d[11] = 1;
+        d[12] = profiles;
+        d
+    }
+
+    fn ack(generation: u16, status: u8) -> Vec<u8> {
+        let mut d = vec![0u8; 32];
+        d[2] = PROFILE_TYPE;
+        d[3] = SUBTYPE_ACK;
+        d[4..6].copy_from_slice(&generation.to_be_bytes());
+        d[6] = status;
+        d
+    }
+
+    // the keyboard and the pedals both reported profiles: a push waits for both, and says which didn't ack
+    #[test]
+    fn a_push_waits_for_every_device_with_profiles() {
+        IDENTS.set("pusher-test-kb", Ident::parse(&ident_reply(3)));
+        IDENTS.set("pusher-test-pedals", Ident::parse(&ident_reply(3)));
+        let (host_to_device, mut device) = broadcast::channel::<Vec<u8>>(8);
+        // fake devices: the keyboard acks every commit, the pedals only the second push's
+        let devices = std::thread::spawn(move || {
+            let mut commits = 0;
+            while let Ok(p) = device.blocking_recv() {
+                if p[2] != PROFILE_TYPE || p[3] != super::super::SUBTYPE_COMMIT {
+                    continue;
+                }
+                commits += 1;
+                let generation = u16::from_be_bytes([p[4], p[5]]);
+                REPLIES.deliver("pusher-test-kb", &ack(generation, ACK_APPLIED));
+                if commits == 2 {
+                    REPLIES.deliver("pusher-test-pedals", &ack(generation, ACK_STAGED));
+                    return;
+                }
+            }
+        });
+        let first = push_once(&host_to_device, packets(None, 0x100), 0x100).unwrap();
+        assert!(first.contains(&("pusher-test-kb".to_string(), Some(ACK_APPLIED))));
+        assert!(first.contains(&("pusher-test-pedals".to_string(), None)), "{first:?}");
+        let second = push_once(&host_to_device, packets(None, 0x101), 0x101).unwrap();
+        assert!(second.contains(&("pusher-test-pedals".to_string(), Some(ACK_STAGED))), "{second:?}");
+        devices.join().unwrap();
+        IDENTS.forget("pusher-test-kb");
+        IDENTS.forget("pusher-test-pedals");
+    }
 }

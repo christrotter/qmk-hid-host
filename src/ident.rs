@@ -1,0 +1,305 @@
+// _IDENT (0x12): asked of each device as it connects, before the providers start. The reply says the device's firmware
+// version, which half has USB, and one byte per host feature giving that feature's version (0: the device doesn't
+// have it). The design, the feature table and its rules are the firmware's ident.md; the table here, the keyboard's
+// ident.c and the pedals' ident.c must stay in step with it.
+//
+// The clients read what each device reported instead of finding out by asking and timing out: a request for a
+// feature takes replies only from a device that may have it (requests::Source::Feature), a client whose feature no
+// connected device has says so at once (support), and the pusher waits for an ack from each device with profiles.
+//
+// A device that doesn't answer (keyboard older than 5.15.0, pedals older than 1.2.0) is treated as before _IDENT: it
+// may have anything, and each client checks for itself (the fallback, kept until every device answers).
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+use crate::keyboard::requests::{self, Matcher, Policy, Source, REPLIES};
+
+pub const IDENT_TYPE: u8 = 0x12;
+const SUB_REQUEST: u8 = 0x01;
+const FORMAT: u8 = 1;
+const FEATURES_AT: usize = 12;
+const SOURCE_ID: [u8; 2] = [0xBA, 0xCE];
+const REPLY_WAIT: Duration = Duration::from_millis(300);
+const ATTEMPTS: usize = 3;
+
+// the feature bytes, in ident.md's order: the whole table, though not every byte is read yet
+pub const PROFILES: usize = 0;
+pub const KEYCODES: usize = 1;
+pub const FILES: usize = 2;
+pub const LAYERS: usize = 3;
+#[allow(dead_code)]
+pub const FW_INFO: usize = 4;
+pub const FW_SETTINGS: usize = 5;
+#[allow(dead_code)]
+pub const FW_BOOT: usize = 6;
+#[allow(dead_code)]
+pub const FLASH_OTHER: usize = 7;
+#[allow(dead_code)]
+pub const MEETING: usize = 8;
+#[allow(dead_code)]
+pub const PALETTE: usize = 9;
+#[allow(dead_code)]
+pub const CLOCK: usize = 10;
+#[allow(dead_code)]
+pub const WLED: usize = 11;
+#[allow(dead_code)]
+pub const WLED_SLEEP: usize = 12;
+
+// each feature's name in the log and firmware-status.json, and the keyboard firmware it first came in
+const FEATURES: [(&str, &str); 13] = [
+    ("profiles", "3.0.0"),
+    ("keycodes", "3.0.0"),
+    ("files", "3.4.0"),
+    ("layers", "5.11.0"),
+    ("fw-info", "5.12.0"),
+    ("fw-settings", "5.12.0"),
+    ("fw-boot", "5.12.0"),
+    ("flash-other", "5.14.0"),
+    ("meeting", "5.4.0"),
+    ("palette", "5.6.0"),
+    ("clock", "2.4.0"),
+    ("wled", "5.1.0"),
+    ("wled-sleep", "3.1.0"),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ident {
+    pub version: [u8; 3],
+    pub master: bool,
+    pub left: bool,
+    pub features: Vec<u8>,
+}
+
+impl Ident {
+    /// None for a packet that isn't an _IDENT reply this host can read (another format is taken as no reply)
+    pub fn parse(d: &[u8]) -> Option<Ident> {
+        if d.len() < 32 || d[2] != IDENT_TYPE || d[3] != SUB_REQUEST || d[6] != FORMAT {
+            return None;
+        }
+        let n = (d[11] as usize).min(32 - FEATURES_AT);
+        Some(Ident {
+            version: [d[7], d[8], d[9]],
+            master: d[10] & 0x01 != 0,
+            left: d[10] & 0x02 != 0,
+            features: d[FEATURES_AT..FEATURES_AT + n].to_vec(),
+        })
+    }
+
+    /// a feature's version; 0 when the device doesn't have it, or its reply stops short of it
+    pub fn feature(&self, f: usize) -> u8 {
+        self.features.get(f).copied().unwrap_or(0)
+    }
+
+    pub fn version_string(&self) -> String {
+        format!("{}.{}.{}", self.version[0], self.version[1], self.version[2])
+    }
+
+    /// for the log: `5.15.0 master right profiles 3 keycodes 1 ...`, the features it has
+    pub fn summary(&self) -> String {
+        let mut s = format!("{} {} {}", self.version_string(), if self.master { "master" } else { "slave" }, if self.left { "left" } else { "right" });
+        for (i, v) in self.features.iter().enumerate() {
+            if *v > 0 {
+                let name = FEATURES.get(i).map_or_else(|| format!("feature-{i}"), |f| f.0.to_string());
+                s.push_str(&format!(" {name} {v}"));
+            }
+        }
+        s
+    }
+
+    pub fn to_json(&self) -> Value {
+        let features: serde_json::Map<String, Value> = self
+            .features
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (FEATURES.get(i).map_or_else(|| format!("feature-{i}"), |f| f.0.to_string()), json!(v)))
+            .collect();
+        json!({"format": FORMAT, "version": self.version_string(), "master": self.master, "left": self.left, "features": features})
+    }
+}
+
+/// What each connected device said: Some(ident), or None when it didn't answer. A device not in the map hasn't been
+/// asked yet (or isn't connected).
+pub struct Idents {
+    devices: Mutex<BTreeMap<String, Option<Ident>>>,
+}
+
+pub static IDENTS: Idents = Idents::new();
+
+/// Whether any connected device has a feature
+#[derive(Debug, PartialEq)]
+pub enum Support {
+    /// a device reported it, at this version (the highest if several did)
+    Has(u8),
+    /// every connected device answered _IDENT and none has it: why, for the log and the app
+    Missing(String),
+    /// a device didn't answer, so it might: check by asking, as before _IDENT
+    Unknown,
+}
+
+impl Idents {
+    pub const fn new() -> Self {
+        Idents { devices: Mutex::new(BTreeMap::new()) }
+    }
+
+    pub fn set(&self, device: &str, ident: Option<Ident>) {
+        self.devices.lock().unwrap().insert(device.to_string(), ident);
+    }
+
+    /// the device disconnected
+    pub fn forget(&self, device: &str) {
+        self.devices.lock().unwrap().remove(device);
+    }
+
+    /// Whether a reply to a request for this feature may come from this device: it reported the feature, or it hasn't
+    /// said (no reply, or not asked yet)
+    pub fn may_have(&self, device: &str, f: usize) -> bool {
+        match self.devices.lock().unwrap().get(device) {
+            Some(Some(ident)) => ident.feature(f) > 0,
+            _ => true,
+        }
+    }
+
+    /// The device answered _IDENT
+    #[allow(dead_code)]
+    pub fn answered(&self, device: &str) -> bool {
+        matches!(self.devices.lock().unwrap().get(device), Some(Some(_)))
+    }
+
+    /// The connected devices that reported this feature
+    pub fn devices_with(&self, f: usize) -> Vec<String> {
+        self.devices.lock().unwrap().iter().filter(|(_, i)| i.as_ref().is_some_and(|i| i.feature(f) > 0)).map(|(d, _)| d.clone()).collect()
+    }
+
+    pub fn support(&self, f: usize) -> Support {
+        let devices = self.devices.lock().unwrap();
+        if let Some(v) = devices.values().flatten().map(|i| i.feature(f)).filter(|v| *v > 0).max() {
+            return Support::Has(v);
+        }
+        if devices.is_empty() || devices.values().any(|i| i.is_none()) {
+            return Support::Unknown;
+        }
+        let (name, first_in) = FEATURES.get(f).copied().unwrap_or(("this feature", "a newer version"));
+        let have: Vec<String> = devices.iter().map(|(d, i)| format!("{d} {}", i.as_ref().map_or("?".to_string(), Ident::version_string))).collect();
+        Support::Missing(format!("{name} needs keyboard firmware {first_in} or later; connected: {}", have.join(", ")))
+    }
+
+    /// every connected device and what it said, for firmware-status.json
+    pub fn to_json(&self) -> Value {
+        let devices = self.devices.lock().unwrap();
+        Value::Array(devices.iter().map(|(d, i)| json!({"name": d, "ident": i.as_ref().map(Ident::to_json)})).collect())
+    }
+}
+
+/// Asks a device that just connected who it is, and records the answer (or that there wasn't one) for the clients.
+/// Called on its connect thread before the providers start, so every client's first request already knows.
+pub fn ask(host_to_device: &broadcast::Sender<Vec<u8>>, device: &str) {
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let mut id = seed as u16;
+    let policy = Policy { wait: REPLY_WAIT, attempts: ATTEMPTS };
+    let result = requests::request(host_to_device, &REPLIES, policy, Source::Device(device.to_string()), || {
+        id = id.wrapping_add(1);
+        let mut p = vec![0u8; 32];
+        p[0..2].copy_from_slice(&SOURCE_ID);
+        p[2] = IDENT_TYPE;
+        p[3] = SUB_REQUEST;
+        p[4..6].copy_from_slice(&id.to_be_bytes());
+        let want = id;
+        let matches: Matcher = Box::new(move |d| d.len() >= 32 && d[2] == IDENT_TYPE && d[3] == SUB_REQUEST && u16::from_be_bytes([d[4], d[5]]) == want);
+        (vec![p], matches)
+    });
+    let ident = match result {
+        Ok(reply) => match Ident::parse(&reply.data) {
+            Some(ident) => {
+                tracing::info!("{device}: ident {}", ident.summary());
+                Some(ident)
+            }
+            None => {
+                tracing::warn!("{device}: ident reply in format {}, this host reads {FORMAT}; treated as no reply", reply.data[6]);
+                None
+            }
+        },
+        Err(e) => {
+            tracing::info!("{device}: no ident reply (older firmware): {e}");
+            None
+        }
+    };
+    IDENTS.set(device, ident);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub fn reply(version: [u8; 3], flags: u8, features: &[u8]) -> Vec<u8> {
+        let mut d = vec![0u8; 32];
+        d[0..2].copy_from_slice(&[0xF0, 0x22]);
+        d[2] = IDENT_TYPE;
+        d[3] = SUB_REQUEST;
+        d[6] = FORMAT;
+        d[7..10].copy_from_slice(&version);
+        d[10] = flags;
+        d[11] = features.len() as u8;
+        d[12..12 + features.len()].copy_from_slice(features);
+        d
+    }
+
+    const KEYBOARD: [u8; 13] = [3, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    const PEDALS: [u8; 13] = [3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn parses_a_reply() {
+        let ident = Ident::parse(&reply([5, 15, 0], 0x01, &KEYBOARD)).unwrap();
+        assert_eq!(ident.version_string(), "5.15.0");
+        assert!(ident.master && !ident.left);
+        assert_eq!((ident.feature(PROFILES), ident.feature(FILES), ident.feature(WLED_SLEEP)), (3, 2, 1));
+        assert_eq!(
+            ident.summary(),
+            "5.15.0 master right profiles 3 keycodes 1 files 2 layers 1 fw-info 1 fw-settings 1 fw-boot 1 flash-other 1 meeting 1 palette 1 clock 1 wled 1 wled-sleep 1"
+        );
+    }
+
+    #[test]
+    fn a_feature_past_the_reply_is_absent() {
+        let ident = Ident::parse(&reply([5, 15, 0], 0x03, &KEYBOARD[..4])).unwrap();
+        assert!(ident.left);
+        assert_eq!((ident.feature(LAYERS), ident.feature(FW_INFO), ident.feature(40)), (1, 0, 0));
+    }
+
+    #[test]
+    fn another_format_is_no_reply() {
+        let mut d = reply([5, 15, 0], 0, &KEYBOARD);
+        d[6] = 2;
+        assert_eq!(Ident::parse(&d), None);
+        assert_eq!(Ident::parse(&d[..20]), None);
+    }
+
+    #[test]
+    fn support_and_may_have() {
+        let idents = Idents::new();
+        assert_eq!(idents.support(LAYERS), Support::Unknown, "nothing connected: unknown");
+        idents.set("pedals", Ident::parse(&reply([1, 2, 0], 0x01, &PEDALS)));
+        assert!(matches!(idents.support(LAYERS), Support::Missing(ref why) if why.contains("5.11.0") && why.contains("pedals 1.2.0")));
+        assert_eq!(idents.support(PROFILES), Support::Has(3));
+        assert!(!idents.may_have("pedals", LAYERS));
+        assert!(idents.may_have("pedals", FW_INFO));
+        assert!(idents.may_have("keyboard", LAYERS), "not asked yet: may have it");
+
+        idents.set("keyboard", None); // an older keyboard: the fallback
+        assert_eq!(idents.support(LAYERS), Support::Unknown);
+        assert!(idents.may_have("keyboard", LAYERS));
+        assert!(!idents.answered("keyboard"));
+
+        idents.set("keyboard", Ident::parse(&reply([5, 15, 0], 0x01, &KEYBOARD)));
+        assert_eq!(idents.support(LAYERS), Support::Has(1));
+        assert_eq!(idents.devices_with(PROFILES), vec!["keyboard".to_string(), "pedals".to_string()]);
+        assert_eq!(idents.devices_with(FW_SETTINGS), vec!["keyboard".to_string()]);
+
+        idents.forget("keyboard");
+        assert!(matches!(idents.support(LAYERS), Support::Missing(_)));
+    }
+}

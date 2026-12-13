@@ -6,6 +6,7 @@
 mod config;
 mod data_type;
 mod firmware;
+mod ident;
 mod keyboard;
 mod layers;
 mod profiles;
