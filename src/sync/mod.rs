@@ -78,7 +78,7 @@ impl SyncProvider {
     pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, device_to_host: broadcast::Sender<Vec<u8>>, config_dir: PathBuf) -> Box<dyn Provider> {
         let (events, rx) = mpsc::channel();
         let replies = device_to_host.subscribe();
-        let layers = LayersSync::new(host_to_device.clone(), device_to_host.subscribe());
+        let layers = LayersSync::new(host_to_device.clone());
         let firmware = FirmwareSync::new(host_to_device.clone(), config_dir.clone());
         std::thread::spawn(move || Worker::new(Client::new(host_to_device, replies), Store::open(config_dir), layers, firmware).run(rx));
         Box::new(SyncProvider { events })
@@ -118,7 +118,6 @@ struct Pending {
 struct LayersSync {
     client: LayersClient,
     host_to_device: broadcast::Sender<Vec<u8>>,
-    acks: broadcast::Receiver<Vec<u8>>, // custom keycode replies
     generation: u16,
     asked: bool,                        // the keyboard was asked about its layers since it connected
     keyboard: Option<(KeyboardLayers, CustomKeycodes)>, // None: it didn't answer (firmware older than 5.11.0)
@@ -133,12 +132,11 @@ struct LayersSync {
 }
 
 impl LayersSync {
-    fn new(host_to_device: broadcast::Sender<Vec<u8>>, acks: broadcast::Receiver<Vec<u8>>) -> Self {
+    fn new(host_to_device: broadcast::Sender<Vec<u8>>) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         LayersSync {
             client: LayersClient::new(host_to_device.clone()),
             host_to_device,
-            acks,
             generation: (seed >> 8) as u16,
             asked: false,
             keyboard: None,
@@ -618,7 +616,7 @@ impl Worker {
             let l = &mut self.layers;
             let info = l.client.info();
             let names = info.as_ref().and_then(|i| l.client.layers(i));
-            let custom = names.as_ref().and_then(|_| crate::profiles::pusher::request_custom_keycodes(&l.host_to_device, &mut l.acks, &mut l.generation));
+            let custom = names.as_ref().and_then(|_| crate::profiles::pusher::request_custom_keycodes(&l.host_to_device, &mut l.generation));
             match (names, custom) {
                 (Some(names), Some(custom)) => {
                     tracing::info!("layers: the keyboard has layers {} (layout {:08x})", names.names.join(", "), names.layout_id);

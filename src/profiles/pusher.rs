@@ -9,6 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::broadcast;
 
+use crate::keyboard::requests::{self, Matcher, Policy, RequestError, REPLIES};
+
 use super::{packets, CustomKeycodes, Focus, Profiles, PROFILE_TYPE, SUBTYPE_ACK, SUBTYPE_KEYCODE};
 
 const ACK_TIMEOUT: Duration = Duration::from_millis(250);
@@ -135,7 +137,7 @@ impl Worker {
     // asks the keyboard for its custom keycodes, one per request (firmware 3.0.0 and later). A changed list reloads the
     // profiles, since their keycodes were resolved with the old one. A keyboard that doesn't answer keeps the old list
     fn fetch_custom_keycodes(&mut self) {
-        let Some(custom) = request_custom_keycodes(&self.host_to_device, &mut self.acks, &mut self.generation) else {
+        let Some(custom) = request_custom_keycodes(&self.host_to_device, &mut self.generation) else {
             return;
         };
         if custom != self.custom {
@@ -194,28 +196,38 @@ impl Worker {
 
 }
 
-/// Asks the keyboard for its custom keycodes, one per request (firmware 3.0.0 and later). None if it doesn't answer
-/// them all. The profile pusher asks on every connect, and so does the sync worker for the layers overlay
-pub fn request_custom_keycodes(host_to_device: &broadcast::Sender<Vec<u8>>, acks: &mut broadcast::Receiver<Vec<u8>>, generation: &mut u16) -> Option<CustomKeycodes> {
+/// Asks the keyboard for its custom keycodes, one per request (firmware 3.0.0 and later), each sent once and waited
+/// for ACK_TIMEOUT through the request layer (keyboard/requests.rs). None if it doesn't answer them all. The profile
+/// pusher asks on every connect, and so does the sync worker for the layers overlay
+pub fn request_custom_keycodes(host_to_device: &broadcast::Sender<Vec<u8>>, generation: &mut u16) -> Option<CustomKeycodes> {
     let mut custom = CustomKeycodes::new();
     let mut index: u8 = 0;
+    let policy = Policy { wait: ACK_TIMEOUT, attempts: 1 };
     loop {
-        *generation = generation.wrapping_add(1);
-        while acks.try_recv().map(|_| true).unwrap_or_else(|e| matches!(e, broadcast::error::TryRecvError::Lagged(_))) {}
-        let mut request = vec![0u8; 32];
-        request[0..2].copy_from_slice(&super::SOURCE_ID);
-        request[2] = PROFILE_TYPE;
-        request[3] = SUBTYPE_KEYCODE;
-        request[4..6].copy_from_slice(&generation.to_be_bytes());
-        request[6] = index;
-        host_to_device.send(request).ok()?;
-        let Some(reply) = wait_reply(acks, SUBTYPE_KEYCODE, *generation) else {
-            if index == 0 {
-                tracing::info!("profiles: the keyboard didn't list its custom keycodes (firmware older than 3.0.0?)");
-            } else {
-                tracing::warn!("profiles: no reply for custom keycode {index}; keeping the list from before");
+        let result = requests::request(host_to_device, &REPLIES, policy, || {
+            *generation = generation.wrapping_add(1);
+            let mut request = vec![0u8; 32];
+            request[0..2].copy_from_slice(&super::SOURCE_ID);
+            request[2] = PROFILE_TYPE;
+            request[3] = SUBTYPE_KEYCODE;
+            request[4..6].copy_from_slice(&generation.to_be_bytes());
+            request[6] = index;
+            let want = *generation;
+            let matches: Matcher =
+                Box::new(move |d| d.len() >= 32 && d[2] == PROFILE_TYPE && d[3] == SUBTYPE_KEYCODE && u16::from_be_bytes([d[4], d[5]]) == want);
+            (vec![request], matches)
+        });
+        let reply = match result {
+            Ok(reply) => reply.data,
+            Err(RequestError::NoDevice) => return None,
+            Err(e) if index == 0 => {
+                tracing::info!("profiles: asked for the keyboard's custom keycodes: {e} (no keyboard yet, or firmware older than 3.0.0)");
+                return None;
             }
-            return None;
+            Err(e) => {
+                tracing::warn!("profiles: asked for custom keycode {index}: {e}; keeping the list from before");
+                return None;
+            }
         };
         let count = reply[7];
         if reply[6] != index || index >= count {
@@ -231,7 +243,7 @@ pub fn request_custom_keycodes(host_to_device: &broadcast::Sender<Vec<u8>>, acks
     Some(custom)
 }
 
-// the keyboard's reply of this subtype (an ack, or a custom keycode) for this generation, or None after ACK_TIMEOUT
+// the keyboard's reply of this subtype (an ack) for this generation, or None after ACK_TIMEOUT
 fn wait_reply(acks: &mut broadcast::Receiver<Vec<u8>>, subtype: u8, generation: u16) -> Option<Vec<u8>> {
     let deadline = Instant::now() + ACK_TIMEOUT;
     while Instant::now() < deadline {
