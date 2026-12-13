@@ -78,7 +78,7 @@ impl SyncProvider {
     pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, device_to_host: broadcast::Sender<Vec<u8>>, config_dir: PathBuf) -> Box<dyn Provider> {
         let (events, rx) = mpsc::channel();
         let replies = device_to_host.subscribe();
-        let layers = LayersSync::new(host_to_device.clone(), device_to_host.subscribe(), device_to_host.subscribe());
+        let layers = LayersSync::new(host_to_device.clone(), device_to_host.subscribe());
         let firmware = FirmwareSync::new(host_to_device.clone(), device_to_host.subscribe(), config_dir.clone());
         std::thread::spawn(move || Worker::new(Client::new(host_to_device, replies), Store::open(config_dir), layers, firmware).run(rx));
         Box::new(SyncProvider { events })
@@ -133,10 +133,10 @@ struct LayersSync {
 }
 
 impl LayersSync {
-    fn new(host_to_device: broadcast::Sender<Vec<u8>>, replies: broadcast::Receiver<Vec<u8>>, acks: broadcast::Receiver<Vec<u8>>) -> Self {
+    fn new(host_to_device: broadcast::Sender<Vec<u8>>, acks: broadcast::Receiver<Vec<u8>>) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         LayersSync {
-            client: LayersClient::new(host_to_device.clone(), replies),
+            client: LayersClient::new(host_to_device.clone()),
             host_to_device,
             acks,
             generation: (seed >> 8) as u16,

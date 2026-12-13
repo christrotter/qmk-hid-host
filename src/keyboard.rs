@@ -860,7 +860,10 @@ fn start_read(
             match device.read_timeout(data.as_mut(), 100) {
                 Ok(result) if result > 0 => {
                     handle_packet(&wled, &name, &data);
-                    let _ = device_to_host_sender.send(data.to_vec());
+                    // a reply to a request goes to the request's waiter (requests.rs), everything else on the broadcast
+                    if !requests::REPLIES.deliver(&name, &data) {
+                        let _ = device_to_host_sender.send(data.to_vec());
+                    }
                 }
                 Err(err) => {
                     tracing::error!("{:?}: failed to read from device: {}", name, err);
@@ -874,6 +877,8 @@ fn start_read(
         tracing::debug!("{:?}: read thread terminated", name);
     })
 }
+
+pub mod requests;
 
 #[cfg(test)]
 mod tests;

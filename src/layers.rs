@@ -5,11 +5,12 @@
 // formats are in the firmware's layers-overlay.md; the keyboard's side is keymaps/christrotter/layers_overlay.c.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::keyboard::requests::{self, Matcher, Policy, REPLIES};
 use crate::profiles::{keycode, CustomKeycodes};
 
 pub const LAYERS_TYPE: u8 = 0x10;
@@ -22,7 +23,6 @@ const SUB_INFO: u8 = 0x01;
 const SUB_NAME: u8 = 0x02;
 const REPLY_WAIT: Duration = Duration::from_millis(300);
 const ATTEMPTS: usize = 3;
-const POLL: Duration = Duration::from_millis(2);
 
 const MAGIC: &[u8; 4] = b"ALAY";
 const FORMAT_VERSION: u8 = 1;
@@ -195,44 +195,43 @@ pub fn compile(overlay: &Overlay, kb: &KeyboardLayers, custom: &CustomKeycodes) 
     Compiled { data, entries: entries.len(), errors }
 }
 
-/// Asks the keyboard about its layers (`_LAYERS`, 0x10, firmware 5.11.0). One request at a time; each is sent up to
-/// ATTEMPTS times. None when the keyboard doesn't answer: older firmware, or none connected.
+/// Asks the keyboard about its layers (`_LAYERS`, 0x10, firmware 5.11.0). One request at a time, through the request
+/// layer (keyboard/requests.rs); each is sent up to ATTEMPTS times, with a new id. None when the keyboard doesn't
+/// answer: older firmware, or none connected; why is logged.
 pub struct LayersClient {
     host_to_device: broadcast::Sender<Vec<u8>>,
-    replies: broadcast::Receiver<Vec<u8>>,
     id: u16,
 }
 
 impl LayersClient {
-    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, replies: broadcast::Receiver<Vec<u8>>) -> Self {
+    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        LayersClient { host_to_device, replies, id: seed as u16 }
+        LayersClient { host_to_device, id: seed as u16 }
     }
 
     fn request(&mut self, sub: u8, arg: u8) -> Option<Vec<u8>> {
-        for _ in 0..ATTEMPTS {
-            self.id = self.id.wrapping_add(1);
-            while !matches!(self.replies.try_recv(), Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)) {}
+        let policy = Policy { wait: REPLY_WAIT, attempts: ATTEMPTS };
+        let id = &mut self.id;
+        let result = requests::request(&self.host_to_device, &REPLIES, policy, || {
+            *id = id.wrapping_add(1);
             let mut p = vec![0u8; 32];
             p[0..2].copy_from_slice(&SOURCE_ID);
             p[2] = LAYERS_TYPE;
             p[3] = sub;
-            p[4..6].copy_from_slice(&self.id.to_be_bytes());
+            p[4..6].copy_from_slice(&id.to_be_bytes());
             p[6] = arg;
-            if self.host_to_device.send(p).is_err() {
-                return None;
-            }
-            let deadline = Instant::now() + REPLY_WAIT;
-            while Instant::now() < deadline {
-                match self.replies.try_recv() {
-                    Ok(d) if d.len() >= 32 && d[2] == LAYERS_TYPE && d[3] == sub && u16::from_be_bytes([d[4], d[5]]) == self.id => return Some(d),
-                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-                    Err(broadcast::error::TryRecvError::Empty) => std::thread::sleep(POLL),
-                    Err(broadcast::error::TryRecvError::Closed) => return None,
-                }
+            let want = *id;
+            let matches: Matcher = Box::new(move |d| d.len() >= 32 && d[2] == LAYERS_TYPE && d[3] == sub && u16::from_be_bytes([d[4], d[5]]) == want);
+            (vec![p], matches)
+        });
+        match result {
+            Ok(reply) => Some(reply.data),
+            Err(e) => {
+                let what = if sub == SUB_INFO { "info".to_string() } else { format!("layer {arg}'s name") };
+                tracing::info!("layers: asked for {what}: {e}");
+                None
             }
         }
-        None
     }
 
     pub fn info(&mut self) -> Option<Info> {
