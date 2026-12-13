@@ -6,7 +6,7 @@ import AppKit
 /// badge shows, the logo has a ring cut out under it. A missing device is a slash through the logo, in the logo's colour.
 enum StatusIcon {
     enum Badge {
-        case none, conflict, hostDown, deviceMissing
+        case none, conflict, hostDown, deviceMissing, firmwareMismatch // the halves run different builds
     }
 
     static let size: CGFloat = 18
@@ -17,12 +17,12 @@ enum StatusIcon {
     private static let badgeCentre = CGPoint(x: 410, y: 410), badgeRadius: CGFloat = 102, badgeGap: CGFloat = 26
 
     static let logo = makeLogo(.none), logoWithCut = makeLogo(.conflict), logoSlashed = makeLogo(.deviceMissing)
-    private static let conflictBadge = makeBadge(.conflict), hostDownBadge = makeBadge(.hostDown)
+    private static let conflictBadge = makeBadge(.conflict), hostDownBadge = makeBadge(.hostDown), firmwareBadge = makeBadge(.firmwareMismatch)
 
     static func logo(for badge: Badge) -> NSImage {
         switch badge {
         case .none: return logo
-        case .conflict, .hostDown: return logoWithCut
+        case .conflict, .hostDown, .firmwareMismatch: return logoWithCut
         case .deviceMissing: return logoSlashed
         }
     }
@@ -33,6 +33,7 @@ enum StatusIcon {
         case .none, .deviceMissing: return nil
         case .conflict: return conflictBadge
         case .hostDown: return hostDownBadge
+        case .firmwareMismatch: return firmwareBadge
         }
     }
 
@@ -77,11 +78,12 @@ enum StatusIcon {
             let (x, y) = (badgeCentre.x, badgeCentre.y)
             let tint = badge == .conflict ? NSColor(srgbRed: 0.961, green: 0.651, blue: 0.137, alpha: 1) // #f5a623
                                           : NSColor(srgbRed: 0.898, green: 0.282, blue: 0.302, alpha: 1) // #e5484d
+            let bang = badge == .conflict || badge == .firmwareMismatch // !, amber for a conflict, red for firmware
             ctx.setFillColor(tint.cgColor)
             ctx.addPath(circle(badgeCentre, badgeRadius))
             ctx.fillPath()
             ctx.setBlendMode(.clear)
-            if badge == .conflict { // !
+            if bang {
                 ctx.addPath(CGPath(roundedRect: CGRect(x: x - 18, y: y - 70, width: 36, height: 90),
                                    cornerWidth: 18, cornerHeight: 18, transform: nil))
                 ctx.addPath(circle(CGPoint(x: x, y: y + 48), 20))

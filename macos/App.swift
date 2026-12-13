@@ -8,6 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settingsWindow = SettingsWindow()
     private let mainWindow: MainWindow
     private let hostPage: HostPage
+    private let flashPage: FlashPage
+    private let firmware: FirmwareMonitor
     private var statusItem: NSStatusItem!
     private let badgeView = NSImageView() // over the button, so the logo can stay a template image
     private var signals: [DispatchSourceSignal] = []
@@ -26,7 +28,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sync = SyncMonitor(configPath: config)
         backupWindow = BackupHistoryWindow(configPath: config) { supervisor.restart() }
         hostPage = HostPage(supervisor: supervisor, log: log, sync: sync, hostPath: host, configPath: config)
-        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .backup: backupWindow, .host: hostPage, .logs: logWindow,
+        flashPage = FlashPage(configPath: config)
+        firmware = FirmwareMonitor(configPath: config)
+        flashPage.hostRunning = { if case .running = supervisor.state { return true } else { return false } }
+        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .flash: flashPage, .backup: backupWindow, .host: hostPage, .logs: logWindow,
                                         .config: configWindow, .settings: settingsWindow])
         super.init()
         let main = mainWindow
@@ -62,11 +67,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.hostPage.refresh()
         }
         sync.onChange = { [weak self] in self?.updateIcon() }
+        firmware.onChange = { [weak self] in self?.updateIcon() }
         sync.onNewConflict = { [weak self] status in
             // not from inside the timer: the alerts run modally
             DispatchQueue.main.async { if let self { resolveSyncConflicts(status, monitor: self.sync) } }
         }
         sync.start()
+        firmware.start()
         updateIcon()
 
         for number in [SIGTERM, SIGINT] {
@@ -89,7 +96,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        quitWithoutAsking || (configWindow.confirmDiscard() && profilesWindow.confirmDiscard()) ? .terminateNow : .terminateCancel
+        quitWithoutAsking || (confirmQuitDuringFlash() && configWindow.confirmDiscard() && profilesWindow.confirmDiscard()) ? .terminateNow : .terminateCancel
+    }
+
+    /// Quitting stops the host, which the flash walkthrough needs for every step after the copy.
+    private func confirmQuitDuringFlash() -> Bool {
+        guard flashPage.isFlashing else { return true }
+        mainWindow.show(.flash)
+        let alert = NSAlert()
+        alert.messageText = "A flash is in progress"
+        alert.informativeText = "Quitting stops the host, and the walkthrough with it. A half in its bootloader stays there until a build is copied to it."
+        alert.addButton(withTitle: "Keep Flashing")
+        alert.addButton(withTitle: "Quit")
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     func applicationWillTerminate(_ notification: Notification) { supervisor.stopAndWait() }
@@ -103,6 +122,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Only while the host runs: a stopped host leaves its last firmware-status.json behind.
+    private var firmwareMismatch: String? {
+        if case .running = supervisor.state { return firmware.mismatch }
+        return nil
+    }
+
     private func updateIcon() {
         guard let button = statusItem?.button else { return }
         var badge = StatusIcon.Badge.none
@@ -110,14 +135,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch supervisor.state {
         case .running:
             let missing = supervisor.connectedDevices.isEmpty || !supervisor.missingDevices.isEmpty
-            badge = sync.hasConflict ? .conflict : missing ? .deviceMissing : .none
+            badge = firmwareMismatch != nil ? .firmwareMismatch : sync.hasConflict ? .conflict : missing ? .deviceMissing : .none
         case .stopped, .stopping: dimmed = true
         case .waiting: badge = .hostDown
         }
         button.image = StatusIcon.logo(for: badge)
         badgeView.image = StatusIcon.image(for: badge)
         button.appearsDisabled = dimmed
-        button.toolTip = "QMK HID Host: \(statusText)" + (sync.hasConflict ? "\nKeyboard backup needs a decision" : "")
+        mainWindow.setFirmwareMismatch(firmwareMismatch)
+        button.toolTip = "QMK HID Host: \(statusText)" + (firmwareMismatch.map { "\nFirmware mismatch: \($0)" } ?? "")
+            + (sync.hasConflict ? "\nKeyboard backup needs a decision" : "")
             + (supervisor.connectedDevices.isEmpty ? "\nNo devices connected" : "")
             + (supervisor.missingDevices.isEmpty ? "" : "\nDisconnected: " + supervisor.missingDevices.joined(separator: ", "))
     }

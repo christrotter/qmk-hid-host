@@ -1,0 +1,844 @@
+import Foundation
+
+// Build & Flash's logic (the firmware's build-and-flash.md, step 3), apart from its page (FlashPage.swift) so it can be
+// tried without a window: the firmware history build.sh keeps, a .uf2's checks, the host's firmware-status.json, the
+// settings plan (keep, carry over, or blocked), the preflight checks, and the walkthrough that flashes both halves.
+
+// MARK: settings
+
+struct SettingsField: Equatable {
+    let name: String
+    let offset: Int, size: Int, block: Int
+    let format: UInt32
+
+    init(name: String, offset: Int, size: Int, block: Int, format: UInt32) {
+        self.name = name; self.offset = offset; self.size = size; self.block = block; self.format = format
+    }
+
+    init?(_ d: [String: Any]) {
+        guard let name = d["name"] as? String, let offset = d["offset"] as? Int, let size = d["size"] as? Int,
+              let block = d["block"] as? Int, let format = (d["format"] as? NSNumber)?.uint32Value else { return nil }
+        self.init(name: name, offset: offset, size: size, block: block, format: format)
+    }
+
+    /// The versions the firmware writes itself, and bytes nobody uses: never copied.
+    var isBookkeeping: Bool { name == "magic" || name == "user_version" || format == 0 }
+}
+
+func hexData(_ text: String?) -> Data? {
+    guard let text, text.count % 2 == 0 else { return nil }
+    var out = Data(capacity: text.count / 2)
+    var i = text.startIndex
+    while i < text.endIndex {
+        let j = text.index(i, offsetBy: 2)
+        guard let b = UInt8(text[i..<j], radix: 16) else { return nil }
+        out.append(b)
+        i = j
+    }
+    return out
+}
+
+func hexString(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+
+func hex32(_ value: Any?) -> UInt32? {
+    guard let text = value as? String else { return nil }
+    return UInt32(text.hasPrefix("0x") ? String(text.dropFirst(2)) : text, radix: 16)
+}
+
+/// What a flash from one firmware to another does to a half's settings, field by field (build-and-flash.md,
+/// "Settings"). QMK resets everything at boot when its magic number changes, and the user datablock when its version
+/// does; then the fields are copied back by name. Without a reset the new firmware reads the bytes where they are,
+/// which only works if nothing moved.
+struct SettingsPlan {
+    enum Verdict { case kept, carried, blocked, unknown }
+    let verdict: Verdict
+    let summary: String
+    /// Fields whose bytes the half keeps or gets back: (where they were, where they go)
+    let carried: [(from: SettingsField, to: SettingsField)]
+    let resets: [String]
+    let blockers: [String]
+
+    static func make(old: [SettingsField]?, new: [SettingsField]?) -> SettingsPlan {
+        guard let old, !old.isEmpty else {
+            return SettingsPlan(verdict: .unknown, summary: "the keyboard hasn't described its settings (firmware older than 5.12.0, or the host couldn't read them), so they can't be checked or backed up; the build's own check compares with the last build", carried: [], resets: [], blockers: [])
+        }
+        guard let new, !new.isEmpty else {
+            return SettingsPlan(verdict: .unknown, summary: "this build has no settings schema (built before 5.12.0)", carried: [], resets: [], blockers: [])
+        }
+        let oldBy = Dictionary(old.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        let newBy = Dictionary(new.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        let qmkReset = oldBy["magic"]?.format != newBy["magic"]?.format
+        let userReset = qmkReset || oldBy["user_version"]?.format != newBy["user_version"]?.format
+        var carried: [(SettingsField, SettingsField)] = [], resets: [String] = [], blockers: [String] = []
+        for f in new where !f.isBookkeeping {
+            guard let o = oldBy[f.name] else { continue } // new: starts at its default
+            let reset = f.block == 2 ? userReset : qmkReset // the kb word goes with QMK's reset
+            let same = o.offset == f.offset && o.size == f.size && o.format == f.format
+            if !reset {
+                if same { carried.append((o, f)) } else { blockers.append(f.name) }
+            } else if o.size == f.size && o.format == f.format {
+                carried.append((o, f))
+            } else {
+                resets.append(f.name)
+            }
+        }
+        if !blockers.isEmpty {
+            return SettingsPlan(verdict: .blocked, summary: "the new firmware would read \(blockers.joined(separator: ", ")) wrong: it moved or changed without a reset, and there's no rule to convert it", carried: carried, resets: resets, blockers: blockers)
+        }
+        if qmkReset || userReset {
+            var text = (qmkReset ? "QMK's settings format changed, so QMK resets every setting at boot" : "the user settings' version changed, so QMK resets them at boot")
+                + "; the flash copies \(carried.count) back by name"
+            if !resets.isEmpty { text += ", and \(resets.joined(separator: ", ")) go\(resets.count == 1 ? "es" : "") back to \(resets.count == 1 ? "its default" : "their defaults")" }
+            return SettingsPlan(verdict: .carried, summary: text + ". No EE_CLR needed", carried: carried, resets: resets, blockers: [])
+        }
+        return SettingsPlan(verdict: .kept, summary: "kept: the new firmware stores them the same way. No EE_CLR needed", carried: carried, resets: [], blockers: [])
+    }
+
+    /// The bytes each carried field should hold after the flash, from the backup taken before it.
+    func expected(from backup: Data) -> [(field: SettingsField, bytes: Data)] {
+        carried.compactMap { from, to in
+            guard from.offset + from.size <= backup.count else { return nil }
+            return (to, backup.subdata(in: from.offset..<from.offset + from.size))
+        }
+    }
+
+    /// firmware-request.json's writes for those bytes.
+    func writes(from backup: Data) -> [[String: Any]] {
+        expected(from: backup).map { ["offset": $0.field.offset, "hex": hexString($0.bytes)] }
+    }
+
+    /// The fields whose bytes in `now` aren't what `backup` says they should be.
+    func mismatches(backup: Data, now: Data) -> [String] {
+        expected(from: backup).compactMap { field, bytes in
+            field.offset + field.size <= now.count && now.subdata(in: field.offset..<field.offset + field.size) == bytes ? nil : field.name
+        }
+    }
+}
+
+// MARK: the firmware history
+
+struct BuildCheck {
+    let check: String, result: String, message: String
+}
+
+/// One build in build.sh's history, with its sidecar (build-checks.py) when it has one.
+struct ArchivedBuild {
+    let uf2: URL
+    let knownGood: Bool
+    let version: String?
+    let git: String?
+    let dirty: Bool
+    let built: Date?
+    let imageLength: Int?
+    let imageCrc: UInt32?
+    let split: UInt32?
+    let settings: [SettingsField]?
+    let checks: [BuildCheck]
+    let hasSidecar: Bool
+
+    var name: String { uf2.deletingPathExtension().lastPathComponent }
+    var warnings: [BuildCheck] { checks.filter { $0.result == "WARN" } }
+    var failures: [BuildCheck] { checks.filter { $0.result == "FAIL" } }
+    func sibling(_ ext: String) -> URL { uf2.deletingPathExtension().appendingPathExtension(ext) }
+
+    init(uf2: URL, knownGood: Bool) {
+        self.uf2 = uf2
+        self.knownGood = knownGood
+        let name = uf2.deletingPathExtension().lastPathComponent // 20261212-174044_v5.12.0_be58813101+dirty[_label]
+        let parts = name.split(separator: "_")
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyyMMdd-HHmmss"
+        built = parts.first.flatMap { stamp.date(from: String($0)) }
+        let side = (try? Data(contentsOf: uf2.deletingPathExtension().appendingPathExtension("json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        hasSidecar = side != nil
+        version = side?["version"] as? String ?? parts.first(where: { $0.hasPrefix("v") }).map { String($0.dropFirst()) }
+        git = side?["git"] as? String ?? (parts.count > 2 ? String(parts[2]).replacingOccurrences(of: "+dirty", with: "") : nil)
+        dirty = side?["dirty"] as? Bool ?? name.contains("+dirty")
+        let image = side?["image"] as? [String: Any]
+        imageLength = image?["length"] as? Int
+        imageCrc = hex32(image?["crc"])
+        split = hex32(side?["split_fingerprint"])
+        settings = ((side?["settings"] as? [String: Any])?["fields"] as? [[String: Any]])?.compactMap(SettingsField.init)
+        checks = ((side?["checks"] as? [[String: Any]]) ?? []).map {
+            BuildCheck(check: $0["check"] as? String ?? "?", result: $0["result"] as? String ?? "?", message: $0["message"] as? String ?? "")
+        }
+    }
+}
+
+enum FirmwareHistory {
+    /// build.sh's history folder: $USERSPACE_DIR/firmware-history, as the script sets it.
+    static func directory(repo: URL) -> URL? {
+        let script = repo.appendingPathComponent(FirmwareRepo.keyboardPath + "/build.sh")
+        guard let text = try? String(contentsOf: script, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n") where line.hasPrefix("USERSPACE_DIR=") {
+            return URL(fileURLWithPath: String(line.dropFirst("USERSPACE_DIR=".count))).appendingPathComponent("firmware-history")
+        }
+        return nil
+    }
+
+    /// Every archived build, newest first, known-good ones too.
+    static func load(_ dir: URL) -> [ArchivedBuild] {
+        func list(_ folder: URL, _ good: Bool) -> [ArchivedBuild] {
+            ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.pathExtension == "uf2" }.map { ArchivedBuild(uf2: $0, knownGood: good) }
+        }
+        let all = list(dir, false) + list(dir.appendingPathComponent("known-good"), true)
+        return all.sorted { ($0.built ?? .distantPast, $0.name) > ($1.built ?? .distantPast, $1.name) }
+    }
+
+    /// The build whose image a half reports, if any.
+    static func matching(_ crc: UInt32?, length: Int?, in builds: [ArchivedBuild]) -> ArchivedBuild? {
+        guard let crc else { return nil }
+        return builds.first { $0.imageCrc == crc && (length == nil || $0.imageLength == length) }
+    }
+
+    /// Copies a build into known-good, as `build.sh keep` does: its name plus a label, with its sidecar and .elf.
+    static func keep(_ build: ArchivedBuild, label: String, in dir: URL) throws -> URL {
+        let safe = String(label.map { $0.isLetter || $0.isNumber || "._-".contains($0) ? $0 : "-" })
+        let base = build.name + (safe.isEmpty ? "" : "_" + safe)
+        let target = dir.appendingPathComponent("known-good")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        for ext in ["uf2", "json", "elf"] {
+            let from = build.sibling(ext)
+            guard FileManager.default.fileExists(atPath: from.path) else { continue }
+            try FileManager.default.copyItem(at: from, to: target.appendingPathComponent(base + "." + ext))
+        }
+        return target.appendingPathComponent(base + ".uf2")
+    }
+}
+
+// MARK: .uf2
+
+struct UF2 {
+    static let stm32f4Family: UInt32 = 0x57755A57
+    static let appStart: UInt32 = 0x0801_0000
+    let base: UInt32
+    let data: Data
+    let families: Set<UInt32>
+
+    enum Problem: Error, CustomStringConvertible {
+        case notUF2(Int), gap(UInt32)
+        var description: String {
+            switch self {
+            case .notUF2(let at): return "the block at byte \(at) isn't a UF2 block"
+            case .gap(let at): return String(format: "it has a gap before 0x%08x", at)
+            }
+        }
+    }
+
+    static func read(_ url: URL) throws -> UF2 {
+        let raw = try Data(contentsOf: url)
+        func u32(_ at: Int) -> UInt32 { raw.subdata(in: at..<at + 4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) } }
+        var blocks: [UInt32: Data] = [:], families = Set<UInt32>()
+        var at = 0
+        while at + 512 <= raw.count {
+            guard u32(at) == 0x0A32_4655, u32(at + 4) == 0x9E5D_5157 else { throw Problem.notUF2(at) }
+            if u32(at + 8) & 0x2000 != 0 { families.insert(u32(at + 28)) }
+            let size = Int(u32(at + 16))
+            blocks[u32(at + 12)] = raw.subdata(in: at + 32..<at + 32 + min(size, 476))
+            at += 512
+        }
+        guard let base = blocks.keys.min() else { throw Problem.notUF2(0) }
+        var image = Data()
+        for addr in blocks.keys.sorted() {
+            guard addr == base + UInt32(image.count) else { throw Problem.gap(addr) }
+            image.append(blocks[addr]!)
+        }
+        return UF2(base: base, data: image, families: families)
+    }
+}
+
+/// zlib's crc-32, as build-checks.py and the firmware take it.
+func crc32(_ data: Data) -> UInt32 {
+    var table = [UInt32](repeating: 0, count: 256)
+    for i in 0..<256 {
+        var c = UInt32(i)
+        for _ in 0..<8 { c = c & 1 != 0 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 }
+        table[i] = c
+    }
+    var crc: UInt32 = 0xFFFF_FFFF
+    for b in data { crc = table[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8) }
+    return crc ^ 0xFFFF_FFFF
+}
+
+// MARK: the host's side
+
+/// One half, as firmware-status.json has it.
+struct HalfStatus {
+    let known: Bool
+    let side: String?
+    let master: Bool
+    let version: String?
+    let imageLength: Int?
+    let imageCrc: UInt32?
+    let split: UInt32?
+
+    init?(_ d: Any?) {
+        guard let d = d as? [String: Any] else { return nil }
+        known = d["known"] as? Bool ?? false
+        side = d["side"] as? String
+        master = d["master"] as? Bool ?? false
+        version = d["version"] as? String
+        let image = d["image"] as? [String: Any]
+        imageLength = image?["length"] as? Int
+        imageCrc = hex32(image?["crc"])
+        split = hex32(d["split_fingerprint"])
+    }
+
+    var otherSide: String? { side.map { $0 == "left" ? "right" : "left" } }
+}
+
+/// firmware-status.json, written by the host's firmware.rs.
+struct FirmwareStatus {
+    let keyboard: String // ok, asking, unsupported, offline; "no host" when there's no file
+    let this: HalfStatus?
+    let other: HalfStatus?
+    let match: String
+    let settings: Data?
+    let fields: [SettingsField]
+    let backup: String?
+    let settingsError: String?
+    let request: [String: Any]?
+
+    static let file = "firmware-status.json"
+
+    static func read(dir: URL) -> FirmwareStatus {
+        let d = (try? Data(contentsOf: dir.appendingPathComponent(file))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        return FirmwareStatus(d)
+    }
+
+    init(_ d: [String: Any]?) {
+        keyboard = d?["keyboard"] as? String ?? "no host"
+        this = HalfStatus(d?["this"]).flatMap { $0.known ? $0 : nil }
+        other = HalfStatus(d?["other"]).flatMap { $0.known ? $0 : nil }
+        match = d?["match"] as? String ?? "unknown"
+        let s = d?["settings"] as? [String: Any]
+        settings = hexData(s?["hex"] as? String)
+        fields = (s?["fields"] as? [[String: Any]] ?? []).compactMap(SettingsField.init)
+        backup = s?["backup"] as? String
+        settingsError = d?["settings_error"] as? String
+        request = d?["request"] as? [String: Any]
+    }
+
+    var connected: Bool { keyboard == "ok" || keyboard == "unsupported" || keyboard == "asking" }
+}
+
+enum FirmwareRequest {
+    static let file = "firmware-request.json"
+
+    /// Asks the host for something (firmware.rs's actions); the answer turns up in firmware-status.json's request,
+    /// under the id returned.
+    @discardableResult
+    static func send(dir: URL, action: String, side: String? = nil, extra: [String: Any] = [:]) -> String {
+        let id = UUID().uuidString
+        var body: [String: Any] = ["id": id, "action": action]
+        if let side { body["side"] = side }
+        for (k, v) in extra { body[k] = v }
+        if let data = try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted]) {
+            try? data.write(to: dir.appendingPathComponent(file), options: .atomic)
+        }
+        return id
+    }
+}
+
+/// A half in its bootloader: a mounted volume with tinyuf2's INFO_UF2.TXT.
+extension FirmwareStatus {
+    /// What the keyboard's own FIRMWARE MISMATCH band says, for the app's (the firmware's `firmware_match`: the older
+    /// version is the half to flash; the same version on different images, both): nil while they match or either is unknown.
+    var mismatch: String? {
+        guard keyboard == "ok", let a = this, let b = other, let av = a.version, let bv = b.version else { return nil }
+        let an = "\(a.side ?? "connected") half", bn = "\(b.side ?? "other") half"
+        switch av.compare(bv, options: .numeric) {
+        case .orderedAscending: return "the \(an) runs \(av), the \(bn) \(bv): flash the \(an)"
+        case .orderedDescending: return "the \(bn) runs \(bv), the \(an) \(av): flash the \(bn)"
+        case .orderedSame:
+            guard let ac = a.imageCrc, let bc = b.imageCrc, ac != bc || a.imageLength != b.imageLength else { return nil }
+            return "both halves say \(av) but run different builds: flash both halves"
+        }
+    }
+}
+
+/// Reads firmware-status.json every 2 s for the window's FIRMWARE MISMATCH band and the menu-bar icon's badge.
+final class FirmwareMonitor {
+    private let dir: URL
+    private var timer: Timer?
+    private(set) var mismatch: String?
+    var onChange: (() -> Void)?
+
+    init(configPath: String) { dir = URL(fileURLWithPath: configPath).deletingLastPathComponent() }
+
+    func start() {
+        poll()
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.poll() }
+    }
+
+    private func poll() {
+        let now = FirmwareStatus.read(dir: dir).mismatch
+        guard now != mismatch else { return }
+        mismatch = now
+        onChange?()
+    }
+}
+
+enum BootloaderDrive {
+    static func find() -> (url: URL, info: String)? {
+        for volume in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? [] {
+            let info = volume.appendingPathComponent("INFO_UF2.TXT")
+            if let text = try? String(contentsOf: info, encoding: .utf8) { return (volume, text) }
+        }
+        return nil
+    }
+}
+
+/// layers-status.json's keyboard line (the overlay's state on the keyboard).
+func layersKeyboardState(dir: URL) -> String? {
+    (try? Data(contentsOf: dir.appendingPathComponent("layers-status.json")))
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["keyboard"] as? String
+}
+
+/// The newest settings backup for a half (firmware.rs's settings-backups/<side>-<time>.json): its fields and bytes.
+func latestSettingsBackup(dir: URL, side: String) -> (name: String, fields: [SettingsField], bytes: Data)? {
+    let folder = dir.appendingPathComponent("settings-backups")
+    let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix(side + "-") && $0.hasSuffix(".json") }.sorted()
+    guard let name = names.last,
+          let d = (try? Data(contentsOf: folder.appendingPathComponent(name))).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }),
+          let bytes = hexData(d["hex"] as? String) else { return nil }
+    return (name, (d["fields"] as? [[String: Any]] ?? []).compactMap(SettingsField.init), bytes)
+}
+
+// MARK: preflight
+
+struct PreflightItem {
+    enum Result { case pass, warn, fail }
+    let name: String
+    let result: Result
+    let message: String
+}
+
+/// The checks before a flash, like a pre-commit run: a fail blocks it, a warning has to be acknowledged.
+func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedBuild], layers: String?, hostRunning: Bool) -> (items: [PreflightItem], plan: SettingsPlan) {
+    var items: [PreflightItem] = []
+    func add(_ name: String, _ result: PreflightItem.Result, _ message: String) { items.append(PreflightItem(name: name, result: result, message: message)) }
+
+    if !build.hasSidecar {
+        add("Build checks", .warn, "built before the checks (5.12.0's build.sh): nothing was recorded")
+    } else if !build.failures.isEmpty {
+        add("Build checks", .fail, build.failures.map { "\($0.check): \($0.message)" }.joined(separator: "; "))
+    } else {
+        add("Build checks", .pass, "\(build.checks.count) passed or warned at build time")
+        for w in build.warnings { add("Build: \(w.check)", .warn, w.message) }
+    }
+
+    do {
+        let image = try UF2.read(build.uf2)
+        if image.base != UF2.appStart {
+            add("Image", .fail, String(format: "the .uf2 starts at 0x%08x, not 0x%08x, past tinyuf2", image.base, UF2.appStart))
+        } else if image.families != [UF2.stm32f4Family] {
+            add("Image", .fail, "the .uf2 isn't for the STM32F4 (family \(image.families.map { String(format: "0x%08x", $0) }.joined(separator: ", ")))")
+        } else if let length = build.imageLength, let crc = build.imageCrc {
+            if length > image.data.count || crc32(image.data.prefix(length)) != crc {
+                add("Image", .fail, "the .uf2 isn't the one this build's checks were made on: it changed since")
+            } else {
+                add("Image", .pass, "STM32F4, \(length / 1024) KB from 0x08010000, as built")
+            }
+        } else {
+            add("Image", .pass, "STM32F4, from 0x08010000 (no recorded checksum to compare)")
+        }
+    } catch {
+        add("Image", .fail, "can't read the .uf2: \(error)")
+    }
+
+    if !hostRunning {
+        add("Host", .fail, "the host isn't running: start it on the Host tab, so it can talk to the keyboard")
+    } else {
+        add("Host", .pass, "running")
+    }
+
+    switch status.keyboard {
+    case "ok":
+        let this = status.this
+        add("Keyboard", .pass, "the \(this?.side ?? "?") half is connected, running \(this?.version ?? "?")"
+            + (status.other.map { "; the other half runs \($0.version ?? "?")" } ?? "; the other half isn't answering"))
+    case "unsupported":
+        add("Keyboard", .warn, "the connected half runs firmware older than 5.12.0: you'll put each half into its bootloader by hand, and its settings can't be backed up")
+    default:
+        add("Keyboard", .warn, "no keyboard is talking to the host: you'll put a half into its bootloader by hand")
+    }
+
+    for half in [status.this, status.other].compactMap({ $0 }) {
+        if half.imageCrc == nil { continue }
+        if let running = FirmwareHistory.matching(half.imageCrc, length: half.imageLength, in: history) {
+            add("Running: \(half.side ?? "?")", .pass, "runs \(running.name), so there's a way back to it")
+        } else {
+            add("Running: \(half.side ?? "?")", .warn, "runs firmware that isn't in the archive: once it's replaced there's no going back to it")
+        }
+    }
+    if let crc = build.imageCrc, status.this?.imageCrc == crc, status.other?.imageCrc == crc {
+        add("Same firmware", .warn, "both halves already run this build")
+    }
+
+    let plan = SettingsPlan.make(old: status.keyboard == "ok" ? status.fields : nil, new: build.settings)
+    switch plan.verdict {
+    case .kept: add("Settings (EE_CLR?)", .pass, plan.summary)
+    case .carried: add("Settings (EE_CLR?)", .warn, plan.summary)
+    case .blocked: add("Settings (EE_CLR?)", .fail, plan.summary)
+    case .unknown: add("Settings (EE_CLR?)", .warn, plan.summary)
+    }
+    if status.keyboard == "ok" {
+        if let backup = status.backup, status.settings != nil {
+            add("Settings backup", .pass, "\(backup); taken again just before each half is flashed")
+        } else {
+            add("Settings backup", .fail, "the host couldn't read the settings: \(status.settingsError ?? "no settings yet")")
+        }
+    }
+
+    if let split = build.split, let running = status.this?.split {
+        if split == running {
+            add("Split link", .pass, "unchanged: the halves keep talking between the two flashes")
+        } else {
+            add("Split link", .warn, "changed: between the two flashes the halves can't talk, so the other half's keys don't work until it's flashed too")
+        }
+    }
+
+    switch layers {
+    case "applied", "none", "pending", nil:
+        add("Layers overlay", .pass, "\(layers ?? "none"); if the new firmware numbers its layers differently the host rebuilds it by itself")
+    default:
+        add("Layers overlay", .warn, "the keyboard says \(layers!); the host rebuilds it after the flash")
+    }
+    add("Lockout", .pass, "the build checked its factory layers have a way out, and the keyboard refuses an overlay without one")
+    return (items, plan)
+}
+
+// MARK: the walkthrough
+
+/// Flashing both halves, one after the other, as build-and-flash.md walks it: back up, bootloader (over HID, or by
+/// hand), copy, wait for the half to come back with this image, its settings, the overlay, then "move the cable" and
+/// the other half; at the end both halves have to report the same image. Driven by `tick()`, from a timer.
+final class FlashRun {
+    enum Phase: Equatable {
+        case backup, enter, waitDrive, copy, waitBack, writeSettings, waitReboot, verifySettings, overlay
+        case moveCable, waitUnplug, waitOtherHalf, finalCheck
+        case done(String), failed(String), skipped
+    }
+
+    struct Step {
+        let text: String
+        var state: State
+        enum State { case waiting, active, done, warning, failed }
+    }
+
+    let build: ArchivedBuild
+    let dir: URL
+    let repo: URL
+    private(set) var phase: Phase
+    private(set) var half = 0 // 0 the first half flashed, 1 the second
+    private(set) var steps: [Step] = []
+    private(set) var instructions = "" // what the person has to do now, if anything
+    private(set) var settingsProblem: [String] = [] // fields that didn't come back as they should
+    var onChange: () -> Void = {}
+
+    private var expectedSide: String?
+    private var firstSide: String?
+    private var plan: SettingsPlan?
+    private var backup: Data?
+    private var waitingFor: String? // a request id
+    private var asked = false // this phase's request went
+    private var since = Date()
+    private var copying: Process?
+    private var log: (String) -> Void
+
+    init(build: ArchivedBuild, dir: URL, repo: URL, startAtDrive: Bool, log: @escaping (String) -> Void) {
+        self.build = build
+        self.dir = dir
+        self.repo = repo
+        self.log = log
+        phase = startAtDrive ? .copy : .backup
+        begin(startAtDrive ? .copy : .backup)
+    }
+
+    var finished: Bool {
+        switch phase {
+        case .done, .failed, .skipped: return true
+        default: return false
+        }
+    }
+
+    private var sideName: String { expectedSide.map { "the \($0) half" } ?? "this half" }
+
+    private func begin(_ next: Phase) {
+        phase = next
+        since = Date()
+        asked = false
+        instructions = ""
+        switch next {
+        case .backup: push("Back up \(sideName)'s settings")
+        case .enter: push("Put \(sideName) in its bootloader")
+        case .waitDrive:
+            instructions = "Put \(sideName) in its bootloader: double-tap its reset button, or hold its first thumb key while plugging it in (keeps the settings from 5.12.0 on), or press QK_BOOT on _MGMT."
+        case .copy: push("Copy \(build.name) to it")
+        case .waitBack: push("Wait for it to come back running this build")
+        case .writeSettings: push("Put its settings back (\(plan?.carried.count ?? 0) fields)")
+        case .waitReboot: break
+        case .verifySettings: push("Check its settings")
+        case .overlay: push("Check the layers overlay")
+        case .moveCable, .waitUnplug:
+            let other = firstSide.map { $0 == "left" ? "right" : "left" }
+            push("Move the cable to the \(other ?? "other") half")
+            instructions = "Unplug the cable and plug it into the \(other ?? "other") half."
+            phase = .waitUnplug
+        case .waitOtherHalf: break
+        case .finalCheck: push("Both halves report this build")
+        case .done(let text): log(text)
+        case .failed(let text):
+            if !steps.isEmpty { steps[steps.count - 1].state = .failed }
+            log("Flash stopped: " + text)
+            instructions = text
+        case .skipped: break
+        }
+        onChange()
+    }
+
+    private func push(_ text: String) {
+        if let last = steps.indices.last, steps[last].state == .active { steps[last].state = .done }
+        steps.append(Step(text: text, state: .active))
+    }
+
+    private func finishStep(_ state: Step.State = .done) {
+        if let last = steps.indices.last { steps[last].state = state }
+    }
+
+    /// The person chose not to flash the other half now.
+    func skipOtherHalf() {
+        finishStep(.warning)
+        steps.append(Step(text: "Other half skipped: it shows FIRMWARE MISMATCH until it's flashed", state: .warning))
+        phase = .skipped
+        instructions = ""
+        onChange()
+    }
+
+    /// Writes the backup's bytes back to the fields that didn't match, then reboots the half.
+    func restoreSettings() {
+        guard let plan, let backup else { return }
+        let writes = plan.expected(from: backup).filter { settingsProblem.contains($0.field.name) }.map { ["offset": $0.field.offset, "hex": hexString($0.bytes)] as [String: Any] }
+        waitingFor = FirmwareRequest.send(dir: dir, action: "write-settings", side: expectedSide, extra: ["writes": writes, "then_reboot": true])
+        settingsProblem = []
+        begin(.writeSettings)
+    }
+
+    private func answer(_ status: FirmwareStatus) -> (ok: Bool, error: String?)? {
+        guard let id = waitingFor, let r = status.request, r["id"] as? String == id else { return nil }
+        waitingFor = nil
+        return (r["ok"] as? Bool ?? false, r["error"] as? String)
+    }
+
+    func tick() {
+        let status = FirmwareStatus.read(dir: dir)
+        let elapsed = Date().timeIntervalSince(since)
+        switch phase {
+        case .backup:
+            guard status.keyboard == "ok", let this = status.this else {
+                // nothing to ask: by hand, settings unchecked
+                plan = SettingsPlan.make(old: nil, new: build.settings)
+                finishStep(.warning)
+                steps[steps.count - 1] = Step(text: "No settings backup: the keyboard can't describe itself (firmware older than 5.12.0, or not connected)", state: .warning)
+                begin(.waitDrive)
+                return
+            }
+            if expectedSide == nil {
+                expectedSide = this.side
+                steps[steps.count - 1] = Step(text: "Back up \(sideName)'s settings", state: .active)
+            }
+            if !asked {
+                asked = true
+                waitingFor = FirmwareRequest.send(dir: dir, action: "refresh", side: expectedSide)
+                return
+            }
+            guard let r = answer(status) else {
+                if elapsed > 15 { begin(.failed("the host didn't answer the settings backup request")) }
+                return
+            }
+            guard r.ok, let settings = status.settings else {
+                begin(.failed("couldn't back up the settings: \(r.error ?? status.settingsError ?? "no settings")"))
+                return
+            }
+            backup = settings
+            plan = SettingsPlan.make(old: status.fields, new: build.settings)
+            if plan?.verdict == .blocked {
+                begin(.failed(plan!.summary))
+                return
+            }
+            log("Backed up \(sideName)'s settings (\(status.backup ?? "?")); plan: \(plan!.summary)")
+            begin(.enter)
+            waitingFor = FirmwareRequest.send(dir: dir, action: "bootloader", side: expectedSide)
+        case .enter:
+            if BootloaderDrive.find() != nil { finishStep(); begin(.copy); return }
+            if let r = answer(status) {
+                if r.ok { log("\(sideName.capitalized) is entering its bootloader") }
+                else {
+                    log("The bootloader request failed: \(r.error ?? "?")")
+                    begin(.waitDrive)
+                }
+            } else if elapsed > 10 {
+                begin(.waitDrive)
+            }
+        case .waitDrive:
+            if BootloaderDrive.find() != nil { finishStep(); begin(.copy) }
+        case .copy:
+            if copying == nil { startCopy() }
+        case .waitBack:
+            if status.keyboard == "ok", let this = status.this {
+                if let side = expectedSide, this.side != side {
+                    instructions = "That's the \(this.side ?? "other") half: plug the cable back into the \(side) half."
+                    onChange()
+                    return
+                }
+                guard let crc = this.imageCrc else { return } // still checksumming itself
+                if let want = build.imageCrc, crc != want {
+                    begin(.failed(String(format: "%@ came back running another build (image %08x, not %08x)", sideName, crc, want)))
+                    return
+                }
+                if expectedSide == nil { expectedSide = this.side }
+                if firstSide == nil { firstSide = this.side }
+                log("\(sideName.capitalized) runs \(build.name)")
+                if let plan, plan.verdict == .carried, let backup {
+                    begin(.writeSettings)
+                    waitingFor = FirmwareRequest.send(dir: dir, action: "write-settings", side: expectedSide, extra: ["writes": plan.writes(from: backup), "then_reboot": true])
+                } else if plan?.verdict == .kept, backup != nil {
+                    begin(.verifySettings)
+                } else if differsFromBackup(status) {
+                    begin(.verifySettings)
+                } else {
+                    begin(.overlay)
+                }
+            } else if elapsed > 90 {
+                begin(.failed("\(sideName) didn't come back within 90 s. If its screen is dark, double-tap its reset button and flash again: the bootloader is never overwritten"))
+            }
+        case .writeSettings:
+            if let r = answer(status) {
+                if r.ok { phase = .waitReboot; since = Date() }
+                else { begin(.failed("writing the settings back failed: \(r.error ?? "?"); the backup is \(status.backup ?? "in settings-backups")")) }
+            } else if elapsed > 20 {
+                begin(.failed("the host didn't answer the settings write"))
+            }
+        case .waitReboot:
+            // the half reboots to read its settings again: wait for it to go and come back
+            if elapsed > 1.5, status.keyboard == "ok", status.this?.imageCrc != nil, status.settings != nil {
+                begin(.verifySettings)
+            } else if elapsed > 60 {
+                begin(.failed("\(sideName) didn't come back after its reboot"))
+            }
+        case .verifySettings:
+            guard let plan, let backup, let now = status.settings else {
+                if elapsed > 15 { begin(.failed("couldn't read the settings back")) }
+                return
+            }
+            let problem = plan.mismatches(backup: backup, now: now)
+            let changed = problem != settingsProblem
+            settingsProblem = problem
+            if settingsProblem.isEmpty {
+                log("\(sideName.capitalized)'s settings are as they were (\(plan.carried.count) fields)")
+                begin(.overlay)
+            } else {
+                guard changed else { return }
+                finishStep(.failed)
+                instructions = "These settings aren't as they were: \(settingsProblem.joined(separator: ", ")). Restore Settings writes the backup's values and reboots the half; Continue goes on without."
+                onChange()
+            }
+        case .overlay:
+            let layers = layersKeyboardState(dir: dir)
+            if ["applied", "none"].contains(layers ?? "") || layers == nil {
+                finishStep()
+                afterHalf()
+            } else if elapsed > 15 {
+                finishStep(.warning)
+                log("The layers overlay is \(layers ?? "?") on \(sideName); the host keeps trying")
+                afterHalf()
+            }
+        case .waitUnplug:
+            if !status.connected || status.this?.side == firstSide.map({ $0 == "left" ? "right" : "left" }) { phase = .waitOtherHalf; since = Date() }
+        case .waitOtherHalf:
+            guard status.connected else { return }
+            let other = firstSide.map { $0 == "left" ? "right" : "left" }
+            if status.keyboard == "asking" { return }
+            if let side = status.this?.side, side == firstSide {
+                instructions = "That's the \(side) half again: plug the cable into the \(other ?? "other") half."
+                onChange()
+                return
+            }
+            finishStep()
+            half = 1
+            expectedSide = status.this?.side ?? other
+            plan = nil
+            backup = nil
+            begin(.backup)
+        case .finalCheck:
+            if status.match == "same", status.this?.imageCrc == build.imageCrc {
+                finishStep()
+                begin(.done("Both halves run \(build.name)"))
+            } else if elapsed > 20 {
+                finishStep(.warning)
+                begin(.done("The halves don't report the same firmware yet (\(status.match)); check the keyboard's screens"))
+            }
+        case .done, .failed, .skipped, .moveCable:
+            break
+        }
+    }
+
+    private func afterHalf() {
+        if half == 0 { begin(.moveCable) } else { begin(.finalCheck) }
+    }
+
+    /// A half flashed without a backup first (by hand, or from an old firmware): true if its settings differ from its
+    /// newest backup, which then becomes what it's checked against, so Restore Settings can put them back.
+    private func differsFromBackup(_ status: FirmwareStatus) -> Bool {
+        guard let side = status.this?.side, let now = status.settings, let saved = latestSettingsBackup(dir: dir, side: side) else { return false }
+        let restore = SettingsPlan.make(old: saved.fields, new: status.fields)
+        let differ = restore.mismatches(backup: saved.bytes, now: now)
+        guard !differ.isEmpty else { return false }
+        plan = SettingsPlan(verdict: .carried, summary: "from \(saved.name)", carried: restore.carried, resets: [], blockers: [])
+        backup = saved.bytes
+        log("\(sideName.capitalized)'s settings differ from its last backup, \(saved.name): \(differ.joined(separator: ", "))")
+        return true
+    }
+
+    /// Goes on without putting the settings back.
+    func continueWithoutSettings() {
+        guard phase == .verifySettings else { return }
+        settingsProblem = []
+        finishStep(.warning)
+        log("Went on without restoring \(sideName)'s settings")
+        begin(.overlay)
+    }
+
+    private func startCopy() {
+        let script = repo.appendingPathComponent("util/uf2conv.py")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = [script.path, "--deploy", build.uf2.path]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        p.terminationHandler = { [weak self] proc in
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.copying = nil
+                for line in out.split(separator: "\n") { self.log("uf2conv: \(line)") }
+                if proc.terminationStatus == 0 {
+                    self.begin(.waitBack)
+                } else {
+                    self.begin(.failed("copying to the bootloader drive failed (uf2conv exit \(proc.terminationStatus)); double-tap reset and try again"))
+                }
+            }
+        }
+        do {
+            try p.run()
+            copying = p
+            log("Copying \(build.uf2.lastPathComponent) to the bootloader drive")
+        } catch {
+            begin(.failed("couldn't run uf2conv.py: \(error)"))
+        }
+    }
+}

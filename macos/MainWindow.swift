@@ -34,16 +34,17 @@ extension TabPage {
     func handleShortcut(_ event: NSEvent) -> Bool { false }
 }
 
-/// The app's one window: tabs across the top (⌘1 to ⌘6), the chosen tab's page below. In the System look the tabs are a
+/// The app's one window: tabs across the top (⌘1 to ⌘7), the chosen tab's page below. In the System look the tabs are a
 /// segmented control in a native toolbar; in an 8-bit look the window has no toolbar (macOS 26 puts toolbar items on
 /// glass that can't be turned off) and the content, a bar of its own first, runs up under the transparent title bar.
 final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
     enum Tab: Int, CaseIterable {
-        case profiles, backup, host, logs, config, settings
+        case profiles, flash, backup, host, logs, config, settings
 
         var title: String {
             switch self {
             case .profiles: return "Keyboard"
+            case .flash: return "Build & Flash"
             case .backup: return "Backup History"
             case .host: return "Host"
             case .logs: return "Logs"
@@ -64,6 +65,12 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
     private let bar = NSStackView()
     private let barTitle = NSTextField(labelWithString: "QMK HID Host")
     private let container = NSView()
+    /// FIRMWARE MISMATCH across the top of every tab while the halves run different builds (build-and-flash.md): annoying on
+    /// purpose, like the keyboard's own band.
+    private let band = NSStackView()
+    private let bandText = NSTextField(labelWithString: "")
+    private let bandButton = ThemedButton(title: "Build & Flash…", target: nil, action: nil)
+    private var bandHeight: NSLayoutConstraint?
     private var toolbar: NSToolbar?
     private var containerUnderBar: NSLayoutConstraint?
     private var containerAtTop: NSLayoutConstraint?
@@ -164,8 +171,22 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         bar.addView(barTabs, in: .center)
         bar.heightAnchor.constraint(equalToConstant: 36).isActive = true
 
+        band.orientation = .horizontal
+        band.spacing = 12
+        band.edgeInsets = NSEdgeInsets(top: 4, left: Theme.windowInset, bottom: 4, right: Theme.windowInset)
+        band.wantsLayer = true
+        bandText.lineBreakMode = .byTruncatingTail
+        bandText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        bandButton.target = self
+        bandButton.action = #selector(openFlash)
+        band.addView(bandText, in: .leading)
+        band.addView(bandButton, in: .trailing)
+        band.isHidden = true
+        bandHeight = band.heightAnchor.constraint(equalToConstant: 0)
+        bandHeight?.isActive = true
+
         let root = NSView()
-        for v in [bar, container] as [NSView] {
+        for v in [bar, band, container] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
             v.leadingAnchor.constraint(equalTo: root.leadingAnchor).isActive = true
@@ -173,9 +194,10 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         }
         bar.topAnchor.constraint(equalTo: root.topAnchor).isActive = true
         container.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
-        // the page starts under the bar in an 8-bit look, at the top otherwise; applyTheme picks
-        containerUnderBar = container.topAnchor.constraint(equalTo: bar.bottomAnchor)
-        containerAtTop = container.topAnchor.constraint(equalTo: root.topAnchor)
+        // the band, then the page, start under the bar in an 8-bit look, at the top otherwise; applyTheme picks
+        containerUnderBar = band.topAnchor.constraint(equalTo: bar.bottomAnchor)
+        containerAtTop = band.topAnchor.constraint(equalTo: root.topAnchor)
+        container.topAnchor.constraint(equalTo: band.bottomAnchor).isActive = true
         window.contentView = root
         window.center()
         window.setFrameAutosaveName("main")
@@ -186,6 +208,7 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
             return self.handleShortcut(event) ? nil : event
         }
         applyTheme()
+        setFirmwareMismatch(pendingMismatch)
     }
 
     private func applyTheme() {
@@ -207,7 +230,23 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         (pixel ? containerUnderBar : containerAtTop)?.isActive = true
         barTitle.font = Theme.heading
         barTitle.textColor = Theme.text
+        band.layer?.backgroundColor = Theme.cgColor(.systemRed, in: band)
+        bandText.font = Theme.heading
+        bandText.textColor = .white
     }
+
+    /// Shows the FIRMWARE MISMATCH band with `text` (which half to flash), or hides it for nil.
+    func setFirmwareMismatch(_ text: String?) {
+        if window == nil { pendingMismatch = text; return }
+        bandText.stringValue = text.map { "FIRMWARE MISMATCH: \($0)" } ?? ""
+        bandText.toolTip = bandText.stringValue
+        band.isHidden = text == nil
+        bandHeight?.constant = text == nil ? 0 : 36
+    }
+
+    private var pendingMismatch: String?
+
+    @objc private func openFlash() { show(.flash) }
 
     /// The window, or one of its popovers (a popover is a child window, and one over another a child of that), so ⌘S
     /// and the rest work while a control's popover has the focus.
@@ -220,7 +259,7 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         return false
     }
 
-    /// ⌘1 to ⌘6 pick a tab; anything else goes to the page showing.
+    /// ⌘1 to ⌘7 pick a tab; anything else goes to the page showing.
     private func handleShortcut(_ event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .option, .shift, .control])
         if mods == .command, let digit = Int(event.charactersIgnoringModifiers ?? ""), let tab = Tab(rawValue: digit - 1) {

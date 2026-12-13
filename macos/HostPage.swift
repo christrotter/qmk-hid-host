@@ -63,7 +63,7 @@ final class HostPage: NSObject, TabPage {
         stopButton.action = #selector(stop)
         logsButton.target = self
         logsButton.action = #selector(openLogs)
-        logsButton.toolTip = "⌘4"
+        logsButton.toolTip = "⌘5"
 
         func label(_ text: String) -> NSTextField {
             let field = NSTextField(labelWithString: text)
