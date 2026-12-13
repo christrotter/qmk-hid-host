@@ -2,7 +2,7 @@ import AppKit
 
 /// The Build & Flash tab (the firmware's build-and-flash.md, step 3): build.sh's firmware history on the left, newest
 /// first, with which half runs which; on the right the selected build's preflight checks (a fail blocks the flash, a
-/// warning has to be acknowledged), then the walkthrough's steps while it flashes both halves, and the log. Build runs
+/// warning has to be acknowledged), then the walkthrough's steps while it flashes the keyboard, and the log. Build runs
 /// `build.sh build` through a login shell, for Homebrew's PATH. While the tab is open, a half that turns up in its
 /// bootloader for any reason is offered the selected build. The logic is in Flash.swift.
 final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDelegate {
@@ -37,13 +37,14 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private var blinkTimer: Timer?
     private let acknowledge = NSButton(checkboxWithTitle: "Go ahead despite the warnings", target: nil, action: nil)
     private let buildButton = ThemedButton(title: "Build", target: nil, action: nil)
-    private let flashButton = ThemedButton(title: "Flash Both Halves", target: nil, action: nil)
+    private let flashButton = ThemedButton(title: "Flash Keyboard", target: nil, action: nil)
     private let keepButton = ThemedButton(title: "Keep…", target: nil, action: nil)
     private let trashButton = ThemedButton(title: "Move to Trash", target: nil, action: nil)
     private let driveButton = ThemedButton(title: "Flash It", target: nil, action: nil)
     private let restoreButton = ThemedButton(title: "Restore Settings", target: nil, action: nil)
     private let continueButton = ThemedButton(title: "Continue", target: nil, action: nil)
     private let skipButton = ThemedButton(title: "Skip Other Half", target: nil, action: nil)
+    private let retryButton = ThemedButton(title: "Try Again", target: nil, action: nil)
     private let doneButton = ThemedButton(title: "Done", target: nil, action: nil)
 
     init(configPath: String) {
@@ -95,17 +96,18 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
 
         for (button, action) in [(buildButton, #selector(buildFirmware)), (flashButton, #selector(flash)), (keepButton, #selector(keep)),
                                  (trashButton, #selector(trash)), (driveButton, #selector(flashDrive)), (restoreButton, #selector(restoreSettings)),
-                                 (continueButton, #selector(continueRun)), (skipButton, #selector(skipOther)), (doneButton, #selector(finishRun))] {
+                                 (continueButton, #selector(continueRun)), (skipButton, #selector(skipOther)), (retryButton, #selector(retryLink)),
+                                 (doneButton, #selector(finishRun))] {
             button.target = self
             button.action = action
         }
         acknowledge.target = self
         acknowledge.action = #selector(acknowledged)
-        flashButton.toolTip = "Backs up each half's settings, puts it in its bootloader, copies the build, checks it came back with it and its settings, then the other half"
+        flashButton.toolTip = "Flashes the connected half by its bootloader (settings backed up and checked), then the other half over the split link; a half already on the build is skipped"
         buildButton.toolTip = "./build.sh build: the checks, lint, compile, archive"
         for field in [note, instructions] { field.maximumNumberOfLines = 4; field.preferredMaxLayoutWidth = 560 }
 
-        let actions = NSStackView(views: [driveButton, restoreButton, continueButton, skipButton, doneButton])
+        let actions = NSStackView(views: [driveButton, restoreButton, continueButton, skipButton, retryButton, doneButton])
         actions.spacing = 8
         danger.orientation = .vertical
         danger.alignment = .centerX
@@ -246,6 +248,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         restoreButton.isHidden = !(phase == .verifySettings && !(run?.settingsProblem.isEmpty ?? true))
         continueButton.isHidden = restoreButton.isHidden
         skipButton.isHidden = !(phase == .waitUnplug || phase == .waitOtherHalf)
+        retryButton.isHidden = !(run?.linkFailed ?? false)
         doneButton.isHidden = !(run?.finished ?? false)
         if let run, !run.finished || !run.instructions.isEmpty {
             instructions.stringValue = run.instructions
@@ -409,6 +412,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     @objc private func restoreSettings() { run?.restoreSettings() }
     @objc private func continueRun() { run?.continueWithoutSettings() }
     @objc private func skipOther() { run?.skipOtherHalf() }
+    @objc private func retryLink() { run?.retryLink() }
 
     @objc private func finishRun() {
         run = nil

@@ -2,7 +2,7 @@ import Foundation
 
 // Build & Flash's logic (the firmware's build-and-flash.md, step 3), apart from its page (FlashPage.swift) so it can be
 // tried without a window: the firmware history build.sh keeps, a .uf2's checks, the host's firmware-status.json, the
-// settings plan (keep, carry over, or blocked), the preflight checks, and the walkthrough that flashes both halves.
+// settings plan (keep, carry over, or blocked), the preflight checks, and the walkthrough that flashes the keyboard.
 
 // MARK: settings
 
@@ -607,13 +607,15 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
 
 // MARK: the walkthrough
 
-/// Flashing both halves, one after the other, as build-and-flash.md walks it: back up, bootloader (over HID, or by
-/// hand), copy, wait for the half to come back with this image, its settings, the overlay, then "move the cable" and
-/// the other half; at the end both halves have to report the same image. Driven by `tick()`, from a timer.
+/// Flashing the keyboard, as build-and-flash.md walks it: the connected half by its bootloader (back up, bootloader over
+/// HID or by hand, copy, wait for it to come back with this image, its settings, the overlay), then the other half over
+/// the split link (`claude-tools/flash-other.swift`, firmware 5.14.0), with no cable move. A half that already runs the
+/// build is skipped. Moving the cable is the fallback, when the link can't be used (`linkProblem`). At the end both
+/// halves have to report the same image. Driven by `tick()`, from a timer.
 final class FlashRun {
     enum Phase: Equatable {
         case backup, enter, waitDrive, copy, waitBack, writeSettings, waitReboot, verifySettings, overlay
-        case moveCable, waitUnplug, waitOtherHalf, finalCheck
+        case linkFlash, moveCable, waitUnplug, waitOtherHalf, finalCheck
         case done(String), failed(String), skipped
     }
 
@@ -641,6 +643,11 @@ final class FlashRun {
     private var asked = false // this phase's request went
     private var since = Date()
     private var copying: Process?
+    private var linking: Process?
+    private var linkOutput = "" // flash-other.swift's last line, for a failure
+    private(set) var linkFailed = false // the link flash failed: Try Again runs it again
+    private var oldCrc: UInt32? // the half's image before the copy, so a status from before it isn't taken as the result
+    private var otherAtStart: HalfStatus? // the other half as the connected one reported it before anything was flashed
     private var log: (String) -> Void
 
     init(build: ArchivedBuild, dir: URL, repo: URL, startAtDrive: Bool, log: @escaping (String) -> Void) {
@@ -659,6 +666,7 @@ final class FlashRun {
         switch phase {
         case .copy, .waitBack: return "writing the firmware to \(sideName)"
         case .writeSettings, .waitReboot: return "writing \(sideName)'s settings"
+        case .linkFlash: return "writing \(otherName) over the split link"
         default: return nil
         }
     }
@@ -671,6 +679,8 @@ final class FlashRun {
     }
 
     private var sideName: String { expectedSide.map { "the \($0) half" } ?? "this half" }
+    private var otherName: String { (firstSide ?? expectedSide).map { $0 == "left" ? "the right half" : "the left half" } ?? "the other half" }
+    private var linkTool: URL { repo.appendingPathComponent(FirmwareRepo.keyboardPath + "/claude-tools/flash-other.swift") }
 
     private func begin(_ next: Phase) {
         phase = next
@@ -688,6 +698,10 @@ final class FlashRun {
         case .waitReboot: break
         case .verifySettings: push("Check its settings")
         case .overlay: push("Check the layers overlay")
+        case .linkFlash:
+            push("Flash \(otherName) over the split link (no cable move, about a minute; its progress is in the band)")
+            linkFailed = false
+            startLink()
         case .moveCable, .waitUnplug:
             let other = firstSide.map { $0 == "left" ? "right" : "left" }
             push("Move the cable to the \(other ?? "other") half")
@@ -755,6 +769,16 @@ final class FlashRun {
                 expectedSide = this.side
                 steps[steps.count - 1] = Step(text: "Back up \(sideName)'s settings", state: .active)
             }
+            if half == 0, otherAtStart == nil { otherAtStart = status.other }
+            if half == 0, let want = build.imageCrc, this.imageCrc == want {
+                // nothing to do on this half: straight to the other one
+                plan = SettingsPlan.make(old: status.fields, new: build.settings)
+                firstSide = this.side
+                steps[steps.count - 1] = Step(text: "\(sideName.capitalized) already runs this build", state: .done)
+                log("\(sideName.capitalized) already runs \(build.name)")
+                afterHalf()
+                return
+            }
             if !asked {
                 asked = true
                 waitingFor = FirmwareRequest.send(dir: dir, action: "refresh", side: expectedSide)
@@ -769,6 +793,7 @@ final class FlashRun {
                 return
             }
             backup = settings
+            oldCrc = this.imageCrc
             plan = SettingsPlan.make(old: status.fields, new: build.settings)
             if plan?.verdict == .blocked {
                 begin(.failed(plan!.summary))
@@ -801,6 +826,11 @@ final class FlashRun {
                     return
                 }
                 guard let crc = this.imageCrc else { return } // still checksumming itself
+                if let old = oldCrc, crc == old, crc != build.imageCrc {
+                    // the host hasn't seen the half go yet (firmware-status.json from before the copy), or it hasn't rebooted
+                    if elapsed > 90 { begin(.failed("\(sideName) still runs its old build after 90 s: the copy didn't take. Double-tap its reset button and flash again")) }
+                    return
+                }
                 if let want = build.imageCrc, crc != want {
                     begin(.failed(String(format: "%@ came back running another build (image %08x, not %08x)", sideName, crc, want)))
                     return
@@ -887,13 +917,91 @@ final class FlashRun {
                 finishStep(.warning)
                 begin(.done("The halves don't report the same firmware yet (\(status.match)); check the keyboard's screens"))
             }
-        case .done, .failed, .skipped, .moveCable:
+        case .done, .failed, .skipped, .moveCable, .linkFlash:
             break
         }
     }
 
     private func afterHalf() {
-        if half == 0 { begin(.moveCable) } else { begin(.finalCheck) }
+        guard half == 0 else { begin(.finalCheck); return }
+        let status = FirmwareStatus.read(dir: dir)
+        if let want = build.imageCrc, status.other?.imageCrc == want {
+            log("\(otherName.capitalized) already runs \(build.name)")
+            begin(.finalCheck)
+        } else if let problem = linkProblem(status) {
+            log("Moving the cable for \(otherName): \(problem)")
+            begin(.moveCable)
+        } else {
+            begin(.linkFlash)
+        }
+    }
+
+    /// Why the other half can't be flashed over the split link, or nil when it can: the connected half (now on this
+    /// build) has to be 5.14.0 or later, the other half 5.13.0 or later, and the settings have to be stored as before,
+    /// as the host can only write settings back to the connected half. The other half's own settings layout comes from
+    /// its newest backup, else the connected half's.
+    private func linkProblem(_ status: FirmwareStatus) -> String? {
+        func atLeast(_ v: String?, _ min: String) -> Bool { v.map { $0.compare(min, options: .numeric) != .orderedAscending } ?? false }
+        guard FileManager.default.fileExists(atPath: linkTool.path) else { return "no \(linkTool.path)" }
+        guard atLeast(build.version, "5.14.0") else { return "\(build.version ?? "this build") is older than 5.14.0, which flashes over the link" }
+        let other = otherAtStart ?? status.other
+        guard atLeast(other?.version, "5.13.0") else {
+            return other?.version.map { "it runs \($0), older than 5.13.0, which the link needs" } ?? "the connected half hasn't heard from it, so its firmware is unknown"
+        }
+        let side = other?.side ?? firstSide.map { $0 == "left" ? "right" : "left" }
+        let verdict = side.flatMap { latestSettingsBackup(dir: dir, side: $0) }.map { SettingsPlan.make(old: $0.fields, new: build.settings).verdict } ?? plan?.verdict
+        guard verdict == .kept else { return "this build stores the settings differently, and only the connected half's can be written back" }
+        return nil
+    }
+
+    /// The link flash failed: runs it again (the other half may be waiting in its rom bootloader; don't unplug it).
+    func retryLink() {
+        guard linkFailed else { return }
+        begin(.linkFlash)
+    }
+
+    private func startLink() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+        p.arguments = [linkTool.path, build.uf2.path]
+        p.currentDirectoryURL = linkTool.deletingLastPathComponent()
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            DispatchQueue.main.async {
+                for line in text.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    self?.linkOutput = String(line)
+                    self?.log("flash-other: \(line)")
+                }
+            }
+        }
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                pipe.fileHandleForReading.readabilityHandler = nil
+                guard let self else { return }
+                self.linking = nil
+                if proc.terminationStatus == 0 {
+                    self.finishStep()
+                    self.begin(.finalCheck)
+                } else {
+                    let why = self.linkOutput.isEmpty ? "exit \(proc.terminationStatus)" : self.linkOutput
+                    self.begin(.failed("flashing \(self.otherName) over the split link failed (\(why)). Don't unplug the keyboard: Try Again runs it again"))
+                    self.linkFailed = true
+                    self.onChange()
+                }
+            }
+        }
+        do {
+            try p.run()
+            linking = p
+            linkOutput = ""
+            log("Running flash-other.swift \(build.uf2.lastPathComponent)")
+        } catch {
+            begin(.failed("couldn't run flash-other.swift: \(error)"))
+        }
     }
 
     /// A half flashed without a backup first (by hand, or from an old firmware): true if its settings differ from its
