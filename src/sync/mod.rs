@@ -24,11 +24,18 @@ use tokio::sync::broadcast;
 use crate::providers::_base::Provider;
 use client::{Client, Error, Meta};
 use crate::layers::{self, KeyboardLayers, LayersClient, KEYBOARD_FILE, OVERLAY_FILE, STATUS_FILE};
+use crate::firmware::FirmwareSync;
 use crate::profiles::CustomKeycodes;
 use merge::{decide, merge_history, merge_overlay, merge_profiles, resolve_overlay, resolve_profiles, Action, Conflict};
 use store::{ConflictView, Decision, Progress, PullInfo, Status, Store};
 
 pub use client::{crc32, FILES_TYPE};
+// for firmware.rs, which writes its status and backups the same way
+pub(crate) use store::write_atomic as write_file;
+
+pub(crate) fn now() -> String {
+    Store::now()
+}
 
 // the host files that travel with the keyboard. Not the ones rebuilt from the keyboard or the apps
 // (keyboard-keycodes.json, shortcuts-cache.json, layers-status.json), wled-sleep.json (state of this Mac's WLED), or
@@ -72,7 +79,8 @@ impl SyncProvider {
         let (events, rx) = mpsc::channel();
         let replies = device_to_host.subscribe();
         let layers = LayersSync::new(host_to_device.clone(), device_to_host.subscribe(), device_to_host.subscribe());
-        std::thread::spawn(move || Worker::new(Client::new(host_to_device, replies), Store::open(config_dir), layers).run(rx));
+        let firmware = FirmwareSync::new(host_to_device.clone(), device_to_host.subscribe(), config_dir.clone());
+        std::thread::spawn(move || Worker::new(Client::new(host_to_device, replies), Store::open(config_dir), layers, firmware).run(rx));
         Box::new(SyncProvider { events })
     }
 }
@@ -158,6 +166,7 @@ impl LayersSync {
 struct Worker {
     client: Client,
     layers: LayersSync,
+    firmware: FirmwareSync,
     store: Store,
     connected: bool,
     check_all: bool,             // compare every file at the next chance (after a connect)
@@ -209,10 +218,11 @@ fn pretty(value: &serde_json::Value) -> Vec<u8> {
 }
 
 impl Worker {
-    fn new(client: Client, store: Store, layers: LayersSync) -> Self {
+    fn new(client: Client, store: Store, layers: LayersSync, firmware: FirmwareSync) -> Self {
         Worker {
             client,
             layers,
+            firmware,
             store,
             connected: false,
             check_all: false,
@@ -286,6 +296,7 @@ impl Worker {
                 Ok(Event::Disconnected) => {
                     self.connected = false;
                     self.layers.reset();
+                    self.firmware.reset();
                     self.write_layers_status(None);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -317,6 +328,9 @@ impl Worker {
                 self.status("offline", "no keyboard connected".to_string());
             }
         }
+        // Build & Flash (firmware.rs): between passes, so its requests never land mid-sync, and before the wait after a
+        // failed one, so a flash isn't held up by a sync that keeps failing
+        self.firmware.task(self.connected, now);
         if !self.connected || self.retry_at.is_some_and(|t| now < t) {
             return;
         }
