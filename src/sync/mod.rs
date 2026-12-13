@@ -79,7 +79,7 @@ impl SyncProvider {
         let (events, rx) = mpsc::channel();
         let replies = device_to_host.subscribe();
         let layers = LayersSync::new(host_to_device.clone(), device_to_host.subscribe());
-        let firmware = FirmwareSync::new(host_to_device.clone(), device_to_host.subscribe(), config_dir.clone());
+        let firmware = FirmwareSync::new(host_to_device.clone(), config_dir.clone());
         std::thread::spawn(move || Worker::new(Client::new(host_to_device, replies), Store::open(config_dir), layers, firmware).run(rx));
         Box::new(SyncProvider { events })
     }

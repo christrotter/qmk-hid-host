@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
+use crate::keyboard::requests::{self, Matcher, Policy, RequestError, REPLIES};
+
 pub const FIRMWARE_TYPE: u8 = 0x11;
 pub const STATUS_FILE: &str = "firmware-status.json";
 pub const REQUEST_FILE: &str = "firmware-request.json";
@@ -36,7 +38,6 @@ const STATUS_OK: u8 = 0;
 
 const REPLY_WAIT: Duration = Duration::from_millis(300);
 const ATTEMPTS: usize = 3;
-const POLL: Duration = Duration::from_millis(2);
 const INFO_EVERY: Duration = Duration::from_secs(5);
 const BACKUPS_KEPT: usize = 10; // per half
 
@@ -180,50 +181,57 @@ pub(crate) fn backup_json(this: &Identity, schema: &[Field], settings: &[u8], ta
 
 pub struct FirmwareClient {
     host_to_device: broadcast::Sender<Vec<u8>>,
-    replies: broadcast::Receiver<Vec<u8>>,
     id: u16,
 }
 
 impl FirmwareClient {
-    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, replies: broadcast::Receiver<Vec<u8>>) -> Self {
+    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        FirmwareClient { host_to_device, replies, id: (seed >> 4) as u16 }
+        FirmwareClient { host_to_device, id: (seed >> 4) as u16 }
     }
 
-    // one request, resent with a new id until its reply comes or ATTEMPTS run out. every request is safe to resend
-    fn request(&mut self, sub: u8, args: &[u8]) -> Option<Vec<u8>> {
-        for _ in 0..ATTEMPTS {
-            self.id = self.id.wrapping_add(1);
-            while !matches!(self.replies.try_recv(), Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)) {}
+    // one request, through the request layer (keyboard/requests.rs): resent with a new id until its reply comes or
+    // ATTEMPTS run out. every request is safe to resend
+    fn request(&mut self, sub: u8, args: &[u8]) -> Result<Vec<u8>, RequestError> {
+        let policy = Policy { wait: REPLY_WAIT, attempts: ATTEMPTS };
+        let id = &mut self.id;
+        requests::request(&self.host_to_device, &REPLIES, policy, || {
+            *id = id.wrapping_add(1);
             let mut p = vec![0u8; 32];
             p[0..2].copy_from_slice(&SOURCE_ID);
             p[2] = FIRMWARE_TYPE;
             p[3] = sub;
-            p[4..6].copy_from_slice(&self.id.to_be_bytes());
+            p[4..6].copy_from_slice(&id.to_be_bytes());
             p[6..6 + args.len()].copy_from_slice(args);
-            if self.host_to_device.send(p).is_err() {
-                return None;
-            }
-            let deadline = Instant::now() + REPLY_WAIT;
-            while Instant::now() < deadline {
-                match self.replies.try_recv() {
-                    Ok(d) if d.len() >= 32 && d[2] == FIRMWARE_TYPE && d[3] == sub && u16::from_be_bytes([d[4], d[5]]) == self.id => return Some(d),
-                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-                    Err(broadcast::error::TryRecvError::Empty) => std::thread::sleep(POLL),
-                    Err(broadcast::error::TryRecvError::Closed) => return None,
-                }
-            }
-        }
-        None
+            let want = *id;
+            let matches: Matcher = Box::new(move |d| d.len() >= 32 && d[2] == FIRMWARE_TYPE && d[3] == sub && u16::from_be_bytes([d[4], d[5]]) == want);
+            (vec![p], matches)
+        })
+        .map(|reply| reply.data)
     }
 
     // 0: the connected half, 1: the other, as it last told the connected one
+    // asked every INFO_EVERY, so a failure is logged at debug: FirmwareSync says what it means (unsupported, offline)
     pub fn info(&mut self, which: u8) -> Option<Identity> {
-        self.request(SUB_INFO, &[which]).map(|r| parse_info(&r))
+        match self.request(SUB_INFO, &[which]) {
+            Ok(r) => Some(parse_info(&r)),
+            Err(e) => {
+                tracing::debug!("firmware: asked for {} half's info: {e}", if which == 0 { "the connected" } else { "the other" });
+                None
+            }
+        }
     }
 
     pub fn schema(&mut self, count: u8) -> Option<Vec<Field>> {
-        (0..count).map(|i| self.request(SUB_SCHEMA, &[i]).filter(|r| r[6] == i && i < r[7]).map(|r| parse_field(&r))).collect()
+        (0..count)
+            .map(|i| match self.request(SUB_SCHEMA, &[i]) {
+                Ok(r) => Some(r).filter(|r| r[6] == i && i < r[7]).map(|r| parse_field(&r)),
+                Err(e) => {
+                    tracing::info!("firmware: asked for settings field {i}: {e}");
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn read_settings(&mut self, size: u16) -> Result<Vec<u8>, String> {
@@ -231,7 +239,7 @@ impl FirmwareClient {
         while out.len() < size as usize {
             let offset = out.len() as u16;
             let len = READ_MAX.min(size as usize - out.len()) as u8;
-            let r = self.request(SUB_READ, &[(offset >> 8) as u8, offset as u8, len]).ok_or("no reply reading the settings")?;
+            let r = self.request(SUB_READ, &[(offset >> 8) as u8, offset as u8, len]).map_err(|e| format!("reading the settings: {e}"))?;
             if r[9] != STATUS_OK {
                 return Err(format!("the keyboard refused to read {len} bytes at {offset} ({})", r[9]));
             }
@@ -246,7 +254,7 @@ impl FirmwareClient {
             let mut args = vec![(at >> 8) as u8, at as u8, chunk.len() as u8];
             args.extend_from_slice(KEY_WRITE);
             args.extend_from_slice(chunk);
-            let r = self.request(SUB_WRITE, &args).ok_or("no reply writing the settings")?;
+            let r = self.request(SUB_WRITE, &args).map_err(|e| format!("writing the settings: {e}"))?;
             if r[9] != STATUS_OK {
                 return Err(format!("the keyboard refused to write {} bytes at {at} ({})", chunk.len(), r[9]));
             }
@@ -255,7 +263,7 @@ impl FirmwareClient {
     }
 
     fn keyed(&mut self, sub: u8, key: &[u8; 4], what: &str) -> Result<(), String> {
-        let r = self.request(sub, key).ok_or(format!("no reply to the {what} request"))?;
+        let r = self.request(sub, key).map_err(|e| format!("the {what} request: {e}"))?;
         if r[6] != STATUS_OK {
             return Err(format!("the keyboard refused the {what} request ({})", r[6]));
         }
@@ -288,9 +296,9 @@ pub struct FirmwareSync {
 }
 
 impl FirmwareSync {
-    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, replies: broadcast::Receiver<Vec<u8>>, dir: PathBuf) -> Self {
+    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, dir: PathBuf) -> Self {
         FirmwareSync {
-            client: FirmwareClient::new(host_to_device, replies),
+            client: FirmwareClient::new(host_to_device),
             dir,
             asked: false,
             unsupported: false,
