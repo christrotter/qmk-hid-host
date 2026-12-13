@@ -97,6 +97,8 @@ impl Keyboard {
                 // Continue with device connection logic...
                 let hid_api = HidApi::new().unwrap();
                 if let Some(device_info) = Self::get_device_info(&hid_api, &pid, &usage, &usage_page) {
+                    // from here until it answers _IDENT, the other devices' answers alone decide nothing (ident.rs)
+                    crate::ident::IDENTS.asking(&name);
                     let reconnect_timeout = 1000;
                     loop {
                         match device_info.open_device(&hid_api) {

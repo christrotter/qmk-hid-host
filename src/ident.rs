@@ -147,10 +147,27 @@ pub fn feature_of(data: &[u8]) -> Option<usize> {
     }
 }
 
-/// What each connected device said: Some(ident), or None when it didn't answer. A device not in the map hasn't been
-/// asked yet (or isn't connected).
+/// What a found device has said
+#[derive(Clone, Debug, PartialEq)]
+enum Entry {
+    /// found, and being opened and asked
+    Asking,
+    Answered(Ident),
+    NoReply,
+}
+
+impl Entry {
+    fn ident(&self) -> Option<&Ident> {
+        match self {
+            Entry::Answered(i) => Some(i),
+            _ => None,
+        }
+    }
+}
+
+/// What each found device said. A device not in the map isn't connected.
 pub struct Idents {
-    devices: Mutex<BTreeMap<String, Option<Ident>>>,
+    devices: Mutex<BTreeMap<String, Entry>>,
 }
 
 pub static IDENTS: Idents = Idents::new();
@@ -171,8 +188,15 @@ impl Idents {
         Idents { devices: Mutex::new(BTreeMap::new()) }
     }
 
+    /// The device was found and is being opened and asked. Until it answers, nothing is concluded from the other
+    /// devices alone: with the keyboard and the pedals found together, the one that answers first mustn't have the
+    /// clients decide that the other's features are missing
+    pub fn asking(&self, device: &str) {
+        self.devices.lock().unwrap().insert(device.to_string(), Entry::Asking);
+    }
+
     pub fn set(&self, device: &str, ident: Option<Ident>) {
-        self.devices.lock().unwrap().insert(device.to_string(), ident);
+        self.devices.lock().unwrap().insert(device.to_string(), ident.map_or(Entry::NoReply, Entry::Answered));
     }
 
     /// the device disconnected
@@ -184,7 +208,7 @@ impl Idents {
     /// said (no reply, or not asked yet)
     pub fn may_have(&self, device: &str, f: usize) -> bool {
         match self.devices.lock().unwrap().get(device) {
-            Some(Some(ident)) => ident.feature(f) > 0,
+            Some(Entry::Answered(ident)) => ident.feature(f) > 0,
             _ => true,
         }
     }
@@ -198,31 +222,31 @@ impl Idents {
     /// The device answered _IDENT
     #[allow(dead_code)]
     pub fn answered(&self, device: &str) -> bool {
-        matches!(self.devices.lock().unwrap().get(device), Some(Some(_)))
+        matches!(self.devices.lock().unwrap().get(device), Some(Entry::Answered(_)))
     }
 
     /// The connected devices that reported this feature
     pub fn devices_with(&self, f: usize) -> Vec<String> {
-        self.devices.lock().unwrap().iter().filter(|(_, i)| i.as_ref().is_some_and(|i| i.feature(f) > 0)).map(|(d, _)| d.clone()).collect()
+        self.devices.lock().unwrap().iter().filter(|(_, e)| e.ident().is_some_and(|i| i.feature(f) > 0)).map(|(d, _)| d.clone()).collect()
     }
 
     pub fn support(&self, f: usize) -> Support {
         let devices = self.devices.lock().unwrap();
-        if let Some(v) = devices.values().flatten().map(|i| i.feature(f)).filter(|v| *v > 0).max() {
+        if let Some(v) = devices.values().filter_map(Entry::ident).map(|i| i.feature(f)).filter(|v| *v > 0).max() {
             return Support::Has(v);
         }
-        if devices.is_empty() || devices.values().any(|i| i.is_none()) {
+        if devices.is_empty() || devices.values().any(|e| e.ident().is_none()) {
             return Support::Unknown;
         }
         let (name, first_in) = FEATURES.get(f).copied().unwrap_or(("this feature", "a newer version"));
-        let have: Vec<String> = devices.iter().map(|(d, i)| format!("{d} {}", i.as_ref().map_or("?".to_string(), Ident::version_string))).collect();
+        let have: Vec<String> = devices.iter().map(|(d, e)| format!("{d} {}", e.ident().map_or("?".to_string(), Ident::version_string))).collect();
         Support::Missing(format!("{name} needs keyboard firmware {first_in} or later; connected: {}", have.join(", ")))
     }
 
     /// every connected device and what it said, for firmware-status.json
     pub fn to_json(&self) -> Value {
         let devices = self.devices.lock().unwrap();
-        Value::Array(devices.iter().map(|(d, i)| json!({"name": d, "ident": i.as_ref().map(Ident::to_json)})).collect())
+        Value::Array(devices.iter().map(|(d, e)| json!({"name": d, "asking": *e == Entry::Asking, "ident": e.ident().map(Ident::to_json)})).collect())
     }
 }
 
@@ -314,6 +338,9 @@ mod tests {
         let idents = Idents::new();
         assert_eq!(idents.support(LAYERS), Support::Unknown, "nothing connected: unknown");
         idents.set("pedals", Ident::parse(&reply([1, 2, 0], 0x01, &PEDALS)));
+        idents.asking("keyboard");
+        assert_eq!(idents.support(LAYERS), Support::Unknown, "the keyboard is still being asked");
+        idents.forget("keyboard");
         assert!(matches!(idents.support(LAYERS), Support::Missing(ref why) if why.contains("5.11.0") && why.contains("pedals 1.2.0")));
         assert_eq!(idents.support(PROFILES), Support::Has(3));
         assert!(!idents.may_have("pedals", LAYERS));
