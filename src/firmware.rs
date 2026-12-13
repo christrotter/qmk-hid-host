@@ -333,6 +333,17 @@ impl FirmwareSync {
     }
 
     pub fn task(&mut self, connected: bool, now: Instant) {
+        // with the pedals plugged in, the keyboard going away (its bootloader, a reboot, the cable moved) doesn't restart
+        // the providers, so `connected` stays true (issue 34): every device left answered _IDENT and none has INFO
+        let gone = matches!(crate::ident::IDENTS.support(crate::ident::FW_INFO), crate::ident::Support::Missing(_));
+        self.task_present(connected && !gone, now);
+    }
+
+    fn task_present(&mut self, connected: bool, now: Instant) {
+        if !connected && self.asked {
+            tracing::info!("firmware: the keyboard is gone");
+            self.reset();
+        }
         if connected && !self.asked {
             self.asked = true;
             self.read_all(now);
@@ -620,6 +631,25 @@ mod tests {
         assert_eq!(b["fields"][0]["hex"], "e3fe");
         assert_eq!(b["fields"][1]["hex"], "0506");
         assert_eq!(b["side"], "left");
+    }
+
+    // issue 34: the keyboard gone while the providers run on (the pedals still in) says offline, not its last identity
+    #[test]
+    fn gone_keyboard_is_offline() {
+        let dir = std::env::temp_dir().join(format!("qmk-firmware-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = broadcast::channel(4);
+        let mut sync = FirmwareSync::new(tx, dir.clone());
+        let now = Instant::now();
+        sync.asked = true;
+        sync.info_at = Some(now);
+        sync.this = Some(parse_info(&info_packet(0x03, [5, 15, 0], 1)));
+        sync.task_present(false, now);
+        let status: Value = serde_json::from_slice(&std::fs::read(status_path(&dir)).unwrap()).unwrap();
+        assert_eq!(status["keyboard"], "offline");
+        assert!(status["this"].is_null());
+        assert!(!sync.asked); // asked again when it's back
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
