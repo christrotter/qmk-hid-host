@@ -75,12 +75,11 @@ pub struct SyncProvider {
 }
 
 impl SyncProvider {
-    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, device_to_host: broadcast::Sender<Vec<u8>>, config_dir: PathBuf) -> Box<dyn Provider> {
+    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, _device_to_host: broadcast::Sender<Vec<u8>>, config_dir: PathBuf) -> Box<dyn Provider> {
         let (events, rx) = mpsc::channel();
-        let replies = device_to_host.subscribe();
         let layers = LayersSync::new(host_to_device.clone());
         let firmware = FirmwareSync::new(host_to_device.clone(), config_dir.clone());
-        std::thread::spawn(move || Worker::new(Client::new(host_to_device, replies), Store::open(config_dir), layers, firmware).run(rx));
+        std::thread::spawn(move || Worker::new(Client::new(host_to_device), Store::open(config_dir), layers, firmware).run(rx));
         Box::new(SyncProvider { events })
     }
 }

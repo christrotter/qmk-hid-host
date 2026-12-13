@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
+use crate::keyboard::requests::REPLIES;
+
 pub const FILES_TYPE: u8 = 0x0C;
 const SOURCE_ID: [u8; 2] = [0xBA, 0xCE];
 const NAME_FIELD: usize = 22;
@@ -17,7 +19,6 @@ const WRITER_LEN: usize = 8;
 const REPLY_WAIT: Duration = Duration::from_millis(300); // then send the request again
 const REQUEST_DEADLINE: Duration = Duration::from_secs(3); // a commit reads the file back, so it can take a while
 const BUSY_WAIT: Duration = Duration::from_millis(20);
-const POLL: Duration = Duration::from_millis(2);
 
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
@@ -80,7 +81,6 @@ pub struct Meta {
 
 pub struct Client {
     host_to_device: broadcast::Sender<Vec<u8>>,
-    replies: broadcast::Receiver<Vec<u8>>,
     id: u8,
 }
 
@@ -115,10 +115,10 @@ fn set_name(p: &mut [u8], name: &str) {
 }
 
 impl Client {
-    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, replies: broadcast::Receiver<Vec<u8>>) -> Self {
+    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>) -> Self {
         // random start, so a restarted host doesn't repeat the id the keyboard last answered
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        Client { host_to_device, replies, id: seed as u8 }
+        Client { host_to_device, id: seed as u8 }
     }
 
     fn request(&mut self, sub: Sub, fill: impl Fn(&mut [u8])) -> Result<Vec<u8>, Error> {
@@ -130,26 +130,19 @@ impl Client {
         p[4] = self.id;
         fill(&mut p);
 
+        // through the request layer's hub (keyboard/requests.rs), but with this protocol's own resending: the same id
+        // until REQUEST_DEADLINE, and a BUSY reply asked again, which requests::request's Policy doesn't cover
+        let (kind, id) = (sub as u8, self.id);
         let give_up = Instant::now() + REQUEST_DEADLINE;
         while Instant::now() < give_up {
-            while !matches!(self.replies.try_recv(), Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)) {}
+            let expected = REPLIES.expect(Box::new(move |d| d.len() >= 32 && d[2] == FILES_TYPE && d[3] == kind && d[4] == id));
             if self.host_to_device.send(p.clone()).is_err() {
                 return Err(Error::NoReply); // no device connected
             }
-            let deadline = Instant::now() + REPLY_WAIT;
-            'wait: while Instant::now() < deadline {
-                match self.replies.try_recv() {
-                    Ok(d) if d.len() >= 32 && d[2] == FILES_TYPE && d[3] == sub as u8 && d[4] == self.id => {
-                        if d[5] == BUSY {
-                            std::thread::sleep(BUSY_WAIT);
-                            break 'wait; // still working on it: ask again
-                        }
-                        return Ok(d);
-                    }
-                    Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-                    Err(broadcast::error::TryRecvError::Empty) => std::thread::sleep(POLL),
-                    Err(broadcast::error::TryRecvError::Closed) => return Err(Error::NoReply),
-                }
+            match expected.wait(REPLY_WAIT) {
+                Some(reply) if reply.data[5] == BUSY => std::thread::sleep(BUSY_WAIT), // still working on it: ask again
+                Some(reply) => return Ok(reply.data),
+                None => {}
             }
         }
         tracing::warn!("sync: no reply to {sub:?} within {}s", REQUEST_DEADLINE.as_secs());
