@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::broadcast;
 
@@ -15,7 +15,6 @@ use super::{packets, CustomKeycodes, Focus, Profiles, PROFILE_TYPE, SUBTYPE_ACK,
 
 const ACK_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_ATTEMPTS: u32 = 3;
-const ACK_POLL: Duration = Duration::from_millis(5);
 
 // ack status bytes (firmware app_profile.c)
 const ACK_APPLIED: u8 = 0;
@@ -33,10 +32,9 @@ pub struct ProfilePusher {
 }
 
 impl ProfilePusher {
-    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, device_to_host: broadcast::Sender<Vec<u8>>, path: PathBuf) -> Self {
+    pub fn new(host_to_device: broadcast::Sender<Vec<u8>>, path: PathBuf) -> Self {
         let (requests, rx) = mpsc::channel();
-        let acks = device_to_host.subscribe();
-        std::thread::spawn(move || Worker::new(host_to_device, acks, path).run(rx));
+        std::thread::spawn(move || Worker::new(host_to_device, path).run(rx));
         ProfilePusher { requests }
     }
 
@@ -53,7 +51,6 @@ impl ProfilePusher {
 
 struct Worker {
     host_to_device: broadcast::Sender<Vec<u8>>,
-    acks: broadcast::Receiver<Vec<u8>>,
     path: PathBuf,
     profiles: Profiles,
     loaded: Option<SystemTime>, // modification time of the loaded file; None when there's no file
@@ -65,12 +62,11 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(host_to_device: broadcast::Sender<Vec<u8>>, acks: broadcast::Receiver<Vec<u8>>, path: PathBuf) -> Self {
+    fn new(host_to_device: broadcast::Sender<Vec<u8>>, path: PathBuf) -> Self {
         // seeded from the clock, so a restarted host doesn't reuse the generations the keyboard just saw
         let seed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         Worker {
             host_to_device,
-            acks,
             path,
             profiles: Profiles::empty(),
             loaded: None,
@@ -163,16 +159,22 @@ impl Worker {
         self.delivered = None;
         let shown = profile.map(|p| format!("{} ({})", p.name, p.label)).unwrap_or_else(|| "no profile".to_string());
 
+        // one try per attempt through the request layer (keyboard/requests.rs), so a newer focus is looked for between them
+        let policy = Policy { wait: ACK_TIMEOUT, attempts: 1 };
         for attempt in 1..=MAX_ATTEMPTS {
-            self.generation = self.generation.wrapping_add(1);
-            while self.acks.try_recv().map(|_| true).unwrap_or_else(|e| matches!(e, broadcast::error::TryRecvError::Lagged(_))) {}
-            for p in packets(profile, self.generation) {
-                if self.host_to_device.send(p).is_err() {
-                    tracing::debug!("profiles: no keyboard connected; {shown} waits for one");
-                    return None;
-                }
+            let generation = &mut self.generation;
+            let result = requests::request(&self.host_to_device, &REPLIES, policy, || {
+                *generation = generation.wrapping_add(1);
+                let want = *generation;
+                let matches: Matcher =
+                    Box::new(move |d| d.len() >= 32 && d[2] == PROFILE_TYPE && d[3] == SUBTYPE_ACK && u16::from_be_bytes([d[4], d[5]]) == want);
+                (packets(profile, want), matches)
+            });
+            if matches!(result, Err(RequestError::NoDevice)) {
+                tracing::debug!("profiles: no keyboard connected; {shown} waits for one");
+                return None;
             }
-            match wait_reply(&mut self.acks, SUBTYPE_ACK, self.generation).map(|d| d[6]) {
+            match result.ok().map(|r| r.data[6]) {
                 Some(ACK_APPLIED) | Some(ACK_STAGED) => {
                     tracing::info!("profiles: {:?} -> {shown}", self.focus);
                     self.delivered = Some(key);
@@ -241,22 +243,4 @@ pub fn request_custom_keycodes(host_to_device: &broadcast::Sender<Vec<u8>>, gene
         }
     }
     Some(custom)
-}
-
-// the keyboard's reply of this subtype (an ack) for this generation, or None after ACK_TIMEOUT
-fn wait_reply(acks: &mut broadcast::Receiver<Vec<u8>>, subtype: u8, generation: u16) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + ACK_TIMEOUT;
-    while Instant::now() < deadline {
-        match acks.try_recv() {
-            Ok(d) => {
-                if d.len() >= 32 && d[2] == PROFILE_TYPE && d[3] == subtype && u16::from_be_bytes([d[4], d[5]]) == generation {
-                    return Some(d);
-                }
-            }
-            Err(broadcast::error::TryRecvError::Empty) => std::thread::sleep(ACK_POLL),
-            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-            Err(broadcast::error::TryRecvError::Closed) => return None,
-        }
-    }
-    None
 }

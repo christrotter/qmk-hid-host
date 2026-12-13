@@ -44,14 +44,14 @@ static mut ACTIVE_APP_PROVIDER_PTR: Option<*const AppSenseProvider> = None;
 impl AppSenseProvider {
     pub fn new(
         host_to_device_sender: broadcast::Sender<Vec<u8>>,
-        device_to_host_sender: broadcast::Sender<Vec<u8>>,
+        _device_to_host_sender: broadcast::Sender<Vec<u8>>, // the pusher's acks come through the request layer
         profiles_path: std::path::PathBuf,
     ) -> Box<dyn Provider> {
         let provider = AppSenseProvider {
             active_app: Arc::new(Mutex::new(String::new())),
             running: Arc::new(Mutex::new(false)),
             thread_handle: Arc::new(Mutex::new(None)),
-            pusher: ProfilePusher::new(host_to_device_sender, device_to_host_sender, profiles_path),
+            pusher: ProfilePusher::new(host_to_device_sender, profiles_path),
             focus: Arc::new(Mutex::new(Focus::default())),
             // ====================================================================
             // CHROME TAB DETECTION - Initialize chrome_focused flag to false

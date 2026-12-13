@@ -7,8 +7,8 @@
 // Requests still go on the host_to_device broadcast, to every connected device (the pedals too, which never answer):
 // nothing yet says which device answers which request. The firmware's version + capabilities packet would (improvements.md).
 //
-// Moved onto it so far: the layers client (layers.rs), the firmware client (firmware.rs) and the custom keycode request
-// (profiles/pusher.rs). The profile pusher's acks and the file client still do their own waiting.
+// Moved onto it so far: the layers client (layers.rs), the firmware client (firmware.rs), and the custom keycode request
+// and profile acks (profiles/pusher.rs). The file client (sync/client.rs) still does its own waiting.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Mutex};
