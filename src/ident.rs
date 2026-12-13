@@ -373,4 +373,24 @@ mod tests {
         idents.forget("keyboard");
         assert!(matches!(idents.support(LAYERS), Support::Missing(_)));
     }
+
+    // issue 34: firmware-status.json says offline once the keyboard is gone, though the pedals answer INFO too
+    #[test]
+    fn keyboard_gone_with_the_pedals_in() {
+        use crate::firmware::keyboard_gone;
+        let idents = Idents::new();
+        idents.set("pedals", Ident::parse(&reply([1, 2, 0], 0x01, &PEDALS)));
+        assert!(keyboard_gone(&idents), "the pedals alone");
+        idents.asking("keyboard");
+        assert!(!keyboard_gone(&idents), "the keyboard being asked");
+        idents.set("keyboard", Ident::parse(&reply([5, 15, 0], 0x01, &KEYBOARD)));
+        assert!(!keyboard_gone(&idents), "both");
+        idents.forget("pedals");
+        assert!(!keyboard_gone(&idents), "the keyboard alone");
+        idents.set("pedals", Ident::parse(&reply([1, 2, 0], 0x01, &PEDALS)));
+        idents.forget("keyboard");
+        assert!(keyboard_gone(&idents), "the keyboard unplugged, the pedals still in");
+        idents.set("keyboard", None);
+        assert!(!keyboard_gone(&idents), "a keyboard that didn't answer _IDENT");
+    }
 }

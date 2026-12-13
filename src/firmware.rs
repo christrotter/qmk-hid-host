@@ -334,9 +334,8 @@ impl FirmwareSync {
 
     pub fn task(&mut self, connected: bool, now: Instant) {
         // with the pedals plugged in, the keyboard going away (its bootloader, a reboot, the cable moved) doesn't restart
-        // the providers, so `connected` stays true (issue 34): every device left answered _IDENT and none has INFO
-        let gone = matches!(crate::ident::IDENTS.support(crate::ident::FW_INFO), crate::ident::Support::Missing(_));
-        self.task_present(connected && !gone, now);
+        // the providers, so `connected` stays true (issue 34)
+        self.task_present(connected && !keyboard_gone(&crate::ident::IDENTS), now);
     }
 
     fn task_present(&mut self, connected: bool, now: Instant) {
@@ -554,6 +553,12 @@ impl FirmwareSync {
             }
         }
     }
+}
+
+/// Every device left answered _IDENT and none has the settings, which only the keyboard has: the pedals report INFO too,
+/// so it can't be that (issue 34)
+pub(crate) fn keyboard_gone(idents: &crate::ident::Idents) -> bool {
+    matches!(idents.support(crate::ident::FW_SETTINGS), crate::ident::Support::Missing(_))
 }
 
 fn status_path(dir: &Path) -> PathBuf {
