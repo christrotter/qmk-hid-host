@@ -9,7 +9,7 @@ use super::_base::Provider;
 // weekday (1 = monday), hour, minute, second], local time, zero-padded to 32 bytes. the keyboard keeps it in its rtc,
 // so this only has to correct it now and then
 const CLOCK_SOURCE_ID: [u8; 2] = [0xC1, 0x0C];
-const CLOCK_TYPE: u8 = 0x09;
+pub const CLOCK_TYPE: u8 = 0x09;
 // the outgoing channel holds one packet (issue 2), and app_sense sends as the providers start, so the first time waits
 const FIRST_SEND_DELAY_MS: u64 = 1500;
 const POLL_MS: u64 = 100;

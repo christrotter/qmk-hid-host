@@ -806,6 +806,10 @@ fn start_write(
                 if flash_hold_active(&name) {
                     continue;
                 }
+                // a request or push for a feature this device told _IDENT it doesn't have (ident.rs): not sent
+                if !crate::ident::IDENTS.wants(&name, &received) {
+                    continue;
+                }
                 // one failed write isn't taken for a disconnect (issue 33): reconnecting takes ~6s, long enough for the
                 // keyboard to miss its heartbeat. the packet is sent again, and only WRITE_TRIES failures in a row drop
                 // the device; a real unplug fails every try (and the read thread notices too)

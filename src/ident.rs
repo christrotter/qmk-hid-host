@@ -7,8 +7,11 @@
 // feature takes replies only from a device that may have it (requests::Source::Feature), a client whose feature no
 // connected device has says so at once (support), and the pusher waits for an ack from each device with profiles.
 //
+// A packet from the host for a feature goes only to the devices that may have it: each device's write thread drops one
+// whose feature it reported as 0 (`Idents::wants`). The broadcast still carries it to every write thread.
+//
 // A device that doesn't answer (keyboard older than 5.15.0, pedals older than 1.2.0) is treated as before _IDENT: it
-// may have anything, and each client checks for itself (the fallback, kept until every device answers).
+// may have anything, gets everything, and each client checks for itself (the fallback, kept until every device answers).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -122,6 +125,28 @@ impl Ident {
     }
 }
 
+/// The feature a packet from the host is for, by its type and subtype; None for anything else (the heartbeat, packets
+/// the relay passes from one device to another), which goes to every device. Only types the relay never forwards are
+/// mapped, so a device's own packet passed on by the relay is never taken for a request.
+pub fn feature_of(data: &[u8]) -> Option<usize> {
+    if data.len() < 4 {
+        return None;
+    }
+    match (data[2], data[3]) {
+        (crate::profiles::PROFILE_TYPE, crate::profiles::SUBTYPE_KEYCODE) => Some(KEYCODES),
+        (crate::profiles::PROFILE_TYPE, _) => Some(PROFILES),
+        (crate::sync::FILES_TYPE, _) => Some(FILES),
+        (crate::layers::LAYERS_TYPE, _) => Some(LAYERS),
+        (crate::firmware::FIRMWARE_TYPE, 0x01) => Some(FW_INFO),
+        (crate::firmware::FIRMWARE_TYPE, 0x02..=0x04) => Some(FW_SETTINGS),
+        (crate::firmware::FIRMWARE_TYPE, 0x05 | 0x06) => Some(FW_BOOT),
+        (crate::firmware::FIRMWARE_TYPE, 0x07 | 0x08) => Some(FLASH_OTHER),
+        (crate::providers::meeting::MEETING_TYPE, _) => Some(MEETING),
+        (crate::providers::time::CLOCK_TYPE, _) => Some(CLOCK),
+        _ => None,
+    }
+}
+
 /// What each connected device said: Some(ident), or None when it didn't answer. A device not in the map hasn't been
 /// asked yet (or isn't connected).
 pub struct Idents {
@@ -162,6 +187,12 @@ impl Idents {
             Some(Some(ident)) => ident.feature(f) > 0,
             _ => true,
         }
+    }
+
+    /// Whether this device's write thread sends this packet: anything that isn't for a feature, and a feature's
+    /// packet to a device that may have it (it reported it, or didn't answer _IDENT)
+    pub fn wants(&self, device: &str, data: &[u8]) -> bool {
+        feature_of(data).map_or(true, |f| self.may_have(device, f))
     }
 
     /// The device answered _IDENT
@@ -298,6 +329,19 @@ mod tests {
         assert_eq!(idents.support(LAYERS), Support::Has(1));
         assert_eq!(idents.devices_with(PROFILES), vec!["keyboard".to_string(), "pedals".to_string()]);
         assert_eq!(idents.devices_with(FW_SETTINGS), vec!["keyboard".to_string()]);
+
+        let mut meeting = vec![0u8; 32];
+        meeting[2] = crate::providers::meeting::MEETING_TYPE;
+        assert!(idents.wants("keyboard", &meeting));
+        assert!(!idents.wants("pedals", &meeting), "the pedals don't have the meeting keys");
+        let mut commit = vec![0u8; 32];
+        commit[2] = crate::profiles::PROFILE_TYPE;
+        commit[3] = crate::profiles::SUBTYPE_COMMIT;
+        assert!(idents.wants("pedals", &commit));
+        commit[3] = crate::profiles::SUBTYPE_KEYCODE;
+        assert!(!idents.wants("pedals", &commit), "the keycode request is the keyboard's");
+        assert!(idents.wants("pedals", &[0x06; 32]), "the heartbeat goes to everyone");
+        assert!(idents.wants("an-old-device", &meeting), "a device that didn't answer gets everything");
 
         idents.forget("keyboard");
         assert!(matches!(idents.support(LAYERS), Support::Missing(_)));

@@ -4,7 +4,8 @@
 // nobody is waiting for go on the device_to_host broadcast. So a reply isn't lost to a lagged broadcast receiver, and
 // the waiter blocks on its channel instead of polling.
 //
-// Requests still go on the host_to_device broadcast, to every connected device. A waiter says whose reply it takes
+// Requests go on the host_to_device broadcast; each device's write thread drops one for a feature it told _IDENT it
+// doesn't have (ident.rs, `Idents::wants`), so it reaches only the devices that may answer. A waiter says whose reply it takes
 // (`Source`): any device, one by name (ident.rs's own request), or a device that may have the request's feature, by
 // what it reported to _IDENT (ident.rs), so a reply from the pedals is never taken for the keyboard's.
 //
