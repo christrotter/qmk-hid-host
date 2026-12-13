@@ -613,6 +613,31 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
 
 // MARK: the walkthrough
 
+/// While a walkthrough runs, `flash-run.json` next to the config tells the host (`src/providers/flash_run.rs`), which puts
+/// construction stripes on the keyboard's middle panel (firmware 5.16.0) and on WLED's bezel sides until it's gone.
+/// Rewritten every `refresh`, since the host takes a file older than 30 s as left behind by an app that died; deleted
+/// as soon as the run is over.
+enum FlashRunFlag {
+    static let file = "flash-run.json"
+    static let refresh: TimeInterval = 5
+    private static var written: Date?
+
+    static func update(dir: URL, build: String?) {
+        let url = dir.appendingPathComponent(file)
+        if let build {
+            if let written, Date().timeIntervalSince(written) < refresh { return }
+            let body: [String: Any] = ["build": build, "updated": Int(Date().timeIntervalSince1970 * 1000)]
+            if let data = try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: url, options: .atomic)
+            }
+            written = Date()
+        } else if written != nil || FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+            written = nil
+        }
+    }
+}
+
 /// Flashing the keyboard, as build-and-flash.md walks it: the connected half by its bootloader (back up, bootloader over
 /// HID or by hand, copy, wait for it to come back with this image, its settings, the overlay), then the other half over
 /// the split link (`claude-tools/flash-other.swift`, firmware 5.14.0), with no cable move. A half that already runs the

@@ -52,9 +52,10 @@ pub const CLOCK: usize = 10;
 pub const WLED: usize = 11;
 #[allow(dead_code)]
 pub const WLED_SLEEP: usize = 12;
+pub const FLASH_RUN: usize = 13;
 
 // each feature's name in the log and firmware-status.json, and the keyboard firmware it first came in
-const FEATURES: [(&str, &str); 13] = [
+const FEATURES: [(&str, &str); 14] = [
     ("profiles", "3.0.0"),
     ("keycodes", "3.0.0"),
     ("files", "3.4.0"),
@@ -68,6 +69,7 @@ const FEATURES: [(&str, &str); 13] = [
     ("clock", "2.4.0"),
     ("wled", "5.1.0"),
     ("wled-sleep", "3.1.0"),
+    ("flash-run", "5.16.0"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +143,7 @@ pub fn feature_of(data: &[u8]) -> Option<usize> {
         (crate::firmware::FIRMWARE_TYPE, 0x02..=0x04) => Some(FW_SETTINGS),
         (crate::firmware::FIRMWARE_TYPE, 0x05 | 0x06) => Some(FW_BOOT),
         (crate::firmware::FIRMWARE_TYPE, 0x07 | 0x08) => Some(FLASH_OTHER),
+        (crate::firmware::FIRMWARE_TYPE, crate::providers::flash_run::SUB_FLASH_RUN) => Some(FLASH_RUN),
         (crate::providers::meeting::MEETING_TYPE, _) => Some(MEETING),
         (crate::providers::time::CLOCK_TYPE, _) => Some(CLOCK),
         _ => None,

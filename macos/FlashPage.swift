@@ -351,6 +351,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         if let run, !run.finished {
             run.tick()
         }
+        FlashRunFlag.update(dir: dir, build: isFlashing ? run?.build.name : nil)
         if key != statusKey || driveChanged {
             statusKey = key
             if showing { refreshChecks(); table.reloadData() }
@@ -449,8 +450,12 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     @objc private func skipOther() { run?.skipOtherHalf() }
     @objc private func retryLink() { run?.retryLink() }
 
+    /// The app is quitting: the stripes come down with it.
+    func endFlashRun() { FlashRunFlag.update(dir: dir, build: nil) }
+
     @objc private func finishRun() {
         run = nil
+        FlashRunFlag.update(dir: dir, build: nil)
         reload()
     }
 

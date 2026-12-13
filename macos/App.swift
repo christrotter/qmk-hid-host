@@ -111,7 +111,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    func applicationWillTerminate(_ notification: Notification) { supervisor.stopAndWait() }
+    func applicationWillTerminate(_ notification: Notification) {
+        flashPage.endFlashRun()
+        supervisor.stopAndWait()
+    }
 
     private var statusText: String {
         switch supervisor.state {

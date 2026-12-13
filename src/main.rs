@@ -113,6 +113,8 @@ fn get_providers(
         sync::SyncProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone(), config::config_dir()),
         // the keyboard's meeting mute and camera keys, through the qmk-meeting helper, see providers/meeting.rs
         providers::meeting::MeetingProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone()),
+        // a Build & Flash run under way: the keyboard's construction stripes, see providers/flash_run.rs
+        providers::flash_run::FlashRunProvider::new(host_to_device_sender.clone()),
     ];
 }
 

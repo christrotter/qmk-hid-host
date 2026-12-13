@@ -597,6 +597,29 @@ pub(crate) fn make_wled_meeting_call(wled: &Wled, client: &Client, state: [u8; 2
     true
 }
 
+// a flash run (providers/flash_run.rs): the meeting segments, the bezel's sides, in yellow and black stripes of
+// WLED_FLASH_STRIPE leds each. wled's Solid Pattern lights sx + 1 leds in the first colour, then ix + 1 in the second;
+// palette 0 keeps it to the segment's own colours
+const WLED_FX_SOLID_PATTERN: u8 = 83;
+const WLED_FLASH_STRIPE: u8 = 4;
+const WLED_FLASH_YELLOW: [u8; 3] = [255, 170, 0];
+const WLED_FLASH_BRI: u8 = 255;
+
+// the flash run's stripes on the meeting segments, over tt (wled's 100 ms steps). called by the meeting provider's wled
+// thread, which owns those segments. false, having posted nothing, while wled is asleep (the sleep sparkle owns them)
+pub(crate) fn make_wled_flash_call(wled: &Wled, client: &Client, tt: u16) -> bool {
+    if wled.asleep() {
+        return false;
+    }
+    let seg = |id: u8| {
+        json!({ "id": id, "on": true, "bri": WLED_FLASH_BRI, "fx": WLED_FX_SOLID_PATTERN, "sx": WLED_FLASH_STRIPE - 1,
+                "ix": WLED_FLASH_STRIPE - 1, "pal": 0, "col": [WLED_FLASH_YELLOW, [0, 0, 0]] })
+    };
+    let segs = [seg(WLED_MEETING_MIC_SEGMENT), seg(WLED_MEETING_CAM_SEGMENT)];
+    post_wled_state_with(client, wled, &String::from("flash run"), &json!({ "tt": tt, "seg": segs }));
+    true
+}
+
 // how long the meeting check waits for wled's state; short, since the meeting's wled thread can't post a new state while
 // it waits, and wled on the lan answers in tens of ms
 const WLED_MEETING_CHECK_TIMEOUT: Duration = Duration::from_millis(400);

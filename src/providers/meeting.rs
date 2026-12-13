@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use super::_base::Provider;
-use crate::keyboard::{make_wled_meeting_call, wled_meeting_segments_match, MeetingLook, Wled};
+use super::flash_run::flash_run_active;
+use crate::keyboard::{make_wled_flash_call, make_wled_meeting_call, wled_meeting_segments_match, MeetingLook, Wled};
 
 pub const MEETING_TYPE: u8 = 0x0E;
 const SOURCE_ID: [u8; 2] = [0xC1, 0x0E];
@@ -41,6 +42,9 @@ const MEETING_SETTLE_MS: u64 = 800;
 const MEETING_END_TWINKLE_IN_MS: u64 = 300;
 const MEETING_END_TWINKLE_MS: u64 = 700;
 const MEETING_FADE_OUT_MS: u64 = 1500;
+// a flash run's stripes (providers/flash_run.rs): a quick fade in, and a slower one back to the meeting state once it's over
+const FLASH_STRIPES_IN_MS: u64 = 500;
+const FLASH_STRIPES_OUT_MS: u64 = 2000;
 
 // one wled call of a change's steps: when, after the change; the look; its fade (wled's 100 ms steps); the state
 type WledStep = (Duration, MeetingLook, u16, [u8; 2]);
@@ -215,6 +219,7 @@ impl Provider for MeetingProvider {
             let check_every = Duration::from_millis(WLED_CHECK_MS);
             let mut next_check = Instant::now() + check_every;
             let mut was_wrong = false; // the last check found the segments wrong, so a run of them logs once
+            let mut striped = false; // the flash run's stripes are up
             while generation.load(Relaxed) == mine {
                 let wait = steps.front().map_or(next_check, |step| step.0).saturating_duration_since(Instant::now());
                 let mut next = slot.lock().unwrap();
@@ -227,6 +232,21 @@ impl Provider for MeetingProvider {
                     shown = new;
                 }
                 drop(next);
+                // a flash run takes the segments over: stripes while it lasts, then a fade back to what they should show.
+                // a meeting change meanwhile only moves `shown`, so the fade goes to the latest
+                let flashing = flash_run_active();
+                if flashing && !striped && make_wled_flash_call(&target, &client, (FLASH_STRIPES_IN_MS / 100) as u16) {
+                    striped = true;
+                }
+                if striped {
+                    if flashing {
+                        steps.clear();
+                        next_check = Instant::now() + check_every;
+                        continue;
+                    }
+                    striped = false;
+                    steps = VecDeque::from([(Instant::now(), MeetingLook::Solid, (FLASH_STRIPES_OUT_MS / 100) as u16, shown)]);
+                }
                 while steps.front().is_some_and(|step| step.0 <= Instant::now()) {
                     let (_, look, tt, state) = steps.pop_front().unwrap();
                     if !make_wled_meeting_call(&target, &client, state, look, tt) {
@@ -254,8 +274,11 @@ impl Provider for MeetingProvider {
                     }
                 }
             }
-            // stopped (the keyboard went, or the providers restarted): no state to show, so don't leave a stale colour up
-            make_wled_meeting_call(&target, &client, [0, 0], MeetingLook::Solid, 0);
+            // stopped (the keyboard went, or the providers restarted): no state to show, so don't leave a stale colour up.
+            // not during a flash run, when the keyboard goes and comes back on purpose: the stripes stay
+            if !flash_run_active() {
+                make_wled_meeting_call(&target, &client, [0, 0], MeetingLook::Solid, 0);
+            }
         });
 
         // the keyboard's toggles, to the helper
