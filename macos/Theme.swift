@@ -275,6 +275,7 @@ enum Theme {
     static var label: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // form labels, messages
     static var field: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // text and search fields
     static var control: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // popups and their menus
+    static var alarm: NSFont { isPixel ? pixel(40) : .systemFont(ofSize: 26, weight: .heavy) } // Build & Flash's DO NOT UNPLUG
     static var pill: NSFont { isPixel ? pixel(14) : .systemFont(ofSize: 9, weight: .heavy) }
     static var boardLabel: NSFont { pixel(18) } // the board view's captions; the board is pixel art in every look
     static let mono = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)

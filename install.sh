@@ -219,6 +219,9 @@ set_key "$info" LSUIElement -bool YES
 set_key "$info" LSMinimumSystemVersion -string "$MACOS_MIN"
 set_key "$info" NSAppleEventsUsageDescription -string "Reads the active Chrome tab to switch keyboard layers, and mutes Google Meet calls from the keyboard."
 set_key "$info" NSDocumentsFolderUsageDescription -string "The host and its configuration are stored in Documents."
+# Build & Flash copies the firmware to the keyboard's bootloader drive. macOS asks once per Mac (the grant follows the signing
+# identity, so a deploy keeps it); only an MDM profile can grant it ahead of time
+set_key "$info" NSRemovableVolumesUsageDescription -string "Build & Flash copies new firmware to the keyboard's bootloader drive."
 set_key "$info" HostPath -string "$INSTALL_DIR/$NAME"
 set_key "$info" ConfigPath -string "$INSTALL_DIR/$NAME.json"
 set_key "$info" LogPath -string "$LOG_FILE"

@@ -29,6 +29,10 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private var logView: NSTextView!
     private let note = NSTextField(wrappingLabelWithString: "")
     private let instructions = NSTextField(wrappingLabelWithString: "")
+    /// DO NOT UNPLUG THE CABLE, big and red, while `FlashRun.danger` says unplugging would leave a half half-written
+    private let danger = NSStackView()
+    private let dangerTitle = NSTextField(labelWithString: "DO NOT UNPLUG THE CABLE")
+    private let dangerDetail = NSTextField(labelWithString: "")
     private let acknowledge = NSButton(checkboxWithTitle: "Go ahead despite the warnings", target: nil, action: nil)
     private let buildButton = ThemedButton(title: "Build", target: nil, action: nil)
     private let flashButton = ThemedButton(title: "Flash Both Halves", target: nil, action: nil)
@@ -101,11 +105,19 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
 
         let actions = NSStackView(views: [driveButton, restoreButton, continueButton, skipButton, doneButton])
         actions.spacing = 8
-        let right = NSStackView(views: [reportScroll, acknowledge, instructions, actions, logScroll])
+        danger.orientation = .vertical
+        danger.alignment = .centerX
+        danger.spacing = 2
+        danger.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        danger.wantsLayer = true
+        danger.addArrangedSubview(dangerTitle)
+        danger.addArrangedSubview(dangerDetail)
+        danger.isHidden = true
+        let right = NSStackView(views: [danger, reportScroll, acknowledge, instructions, actions, logScroll])
         right.orientation = .vertical
         right.alignment = .leading
         right.spacing = 8
-        for v in [reportScroll, logScroll] { v.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true }
+        for v in [danger, reportScroll, logScroll] { v.widthAnchor.constraint(equalTo: right.widthAnchor).isActive = true }
         reportScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
         logScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
         reportScroll.setContentHuggingPriority(.init(200), for: .vertical)
@@ -125,6 +137,10 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     }
 
     private func applyTheme() {
+        danger.layer?.backgroundColor = Theme.cgColor(.systemRed, in: danger)
+        dangerTitle.font = Theme.alarm
+        dangerDetail.font = Theme.heading
+        for field in [dangerTitle, dangerDetail] { field.textColor = .white; field.alignment = .center }
         for field in [note, instructions] {
             field.font = Theme.label
             field.textColor = Theme.text
@@ -237,6 +253,9 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
             instructions.stringValue = ""
         }
         instructions.isHidden = instructions.stringValue.isEmpty
+        let risk = run?.danger
+        danger.isHidden = risk == nil
+        dangerDetail.stringValue = risk.map { "\($0): wait until this goes away" } ?? ""
         instructions.textColor = run?.phase.isFailure == true ? Theme.problem : Theme.text
     }
 

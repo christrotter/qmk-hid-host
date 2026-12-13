@@ -558,6 +558,17 @@ final class FlashRun {
         begin(startAtDrive ? .copy : .backup)
     }
 
+    /// While unplugging the half would leave it half-written: from the copy until it's back on the new image (tinyuf2 writing
+    /// the MCU's flash; the bootloader itself is never touched, so a double tap of reset still gets back to it), and while its
+    /// settings are written and it reboots. nil the rest of the time, including when the cable is meant to move.
+    var danger: String? {
+        switch phase {
+        case .copy, .waitBack: return "writing the firmware to \(sideName)"
+        case .writeSettings, .waitReboot: return "writing \(sideName)'s settings"
+        default: return nil
+        }
+    }
+
     var finished: Bool {
         switch phase {
         case .done, .failed, .skipped: return true
