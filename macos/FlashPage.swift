@@ -23,6 +23,8 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private var timer: Timer?
     private var showing = false
     private var drive: (url: URL, info: String)?
+    /// Flash Keyboard was pressed with a half already on the build: the page asks, in its instructions line, before it starts
+    private var confirming: (build: String, question: String, both: Bool)?
 
     private let table = NSTableView()
     private var report: NSTextView!
@@ -46,6 +48,9 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private let skipButton = ThemedButton(title: "Skip Other Half", target: nil, action: nil)
     private let retryButton = ThemedButton(title: "Try Again", target: nil, action: nil)
     private let doneButton = ThemedButton(title: "Done", target: nil, action: nil)
+    private let anywayButton = ThemedButton(title: "Flash Anyway", target: nil, action: nil)
+    private let skipItButton = ThemedButton(title: "Skip It", target: nil, action: nil)
+    private let cancelButton = ThemedButton(title: "Cancel", target: nil, action: nil)
 
     init(configPath: String) {
         dir = URL(fileURLWithPath: configPath).deletingLastPathComponent()
@@ -97,17 +102,20 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         for (button, action) in [(buildButton, #selector(buildFirmware)), (flashButton, #selector(flash)), (keepButton, #selector(keep)),
                                  (trashButton, #selector(trash)), (driveButton, #selector(flashDrive)), (restoreButton, #selector(restoreSettings)),
                                  (continueButton, #selector(continueRun)), (skipButton, #selector(skipOther)), (retryButton, #selector(retryLink)),
-                                 (doneButton, #selector(finishRun))] {
+                                 (doneButton, #selector(finishRun)), (anywayButton, #selector(flashAnyway)), (skipItButton, #selector(flashSkipping)),
+                                 (cancelButton, #selector(cancelFlash))] {
             button.target = self
             button.action = action
         }
         acknowledge.target = self
         acknowledge.action = #selector(acknowledged)
-        flashButton.toolTip = "Flashes the connected half by its bootloader (settings backed up and checked), then the other half over the split link; a half already on the build is skipped"
+        flashButton.toolTip = "Flashes the connected half by its bootloader (settings backed up and checked), then the other half over the split link; a half already on the build asks whether to flash it anyway"
         buildButton.toolTip = "./build.sh build: the checks, lint, compile, archive"
         for field in [note, instructions] { field.maximumNumberOfLines = 4; field.preferredMaxLayoutWidth = 560 }
 
-        let actions = NSStackView(views: [driveButton, restoreButton, continueButton, skipButton, retryButton, doneButton])
+        anywayButton.toolTip = "Flashes both halves, even the one already on this build"
+        skipItButton.toolTip = "Flashes only the half that isn't on this build"
+        let actions = NSStackView(views: [anywayButton, skipItButton, cancelButton, driveButton, restoreButton, continueButton, skipButton, retryButton, doneButton])
         actions.spacing = 8
         danger.orientation = .vertical
         danger.alignment = .centerX
@@ -236,9 +244,10 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
 
     private func updateControls() {
         let busy = building != nil || (run.map { !$0.finished } ?? false)
+        if let c = confirming, busy || c.build != selected?.name { confirming = nil } // another build picked, or something started
         let warns = checks.contains { $0.result == .warn }, fails = checks.contains { $0.result == .fail }
         acknowledge.isHidden = !warns || busy
-        flashButton.isEnabled = !busy && selected != nil && !fails && (!warns || acknowledge.state == .on)
+        flashButton.isEnabled = !busy && confirming == nil && selected != nil && !fails && (!warns || acknowledge.state == .on)
         flashButton.wantsAttention = flashButton.isEnabled
         buildButton.isEnabled = !busy && FirmwareRepo.problem == nil
         keepButton.isEnabled = !busy && selected != nil && selected?.knownGood == false
@@ -250,7 +259,13 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         skipButton.isHidden = !(phase == .waitUnplug || phase == .waitOtherHalf)
         retryButton.isHidden = !(run?.linkFailed ?? false)
         doneButton.isHidden = !(run?.finished ?? false)
-        if let run, !run.finished || !run.instructions.isEmpty {
+        anywayButton.isHidden = confirming == nil
+        anywayButton.wantsAttention = confirming != nil
+        cancelButton.isHidden = confirming == nil
+        skipItButton.isHidden = confirming.map { $0.both } ?? true
+        if let c = confirming {
+            instructions.stringValue = c.question
+        } else if let run, !run.finished || !run.instructions.isEmpty {
             instructions.stringValue = run.instructions
         } else if let drive, !busy, let b = selected {
             instructions.stringValue = "A half is in its bootloader (\(drive.url.lastPathComponent)). Flash \(b.name) to it?"
@@ -389,8 +404,28 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     }
 
     @objc private func flash() {
-        guard let b = selected, let repo else { return }
-        startRun(FlashRun(build: b, dir: dir, repo: repo, startAtDrive: false) { [weak self] in self?.log($0) })
+        guard let b = selected else { return }
+        let on = [status.this, status.other].compactMap { $0 }.filter { b.imageCrc != nil && $0.imageCrc == b.imageCrc }
+        guard !on.isEmpty else { startFlash(reflash: false); return }
+        let both = on.count == 2
+        let question = both
+            ? "Both halves already run \(b.name). Flash anyway? Flash Anyway writes it to both again, with the settings backed up and checked as usual."
+            : "The \(on[0].side ?? "connected") half already runs \(b.name). Flash anyway? Flash Anyway writes both halves; Skip It flashes only the other one."
+        confirming = (b.name, question, both)
+        updateControls()
+    }
+
+    @objc private func flashAnyway() { startFlash(reflash: true) }
+    @objc private func flashSkipping() { startFlash(reflash: false) }
+    @objc private func cancelFlash() {
+        confirming = nil
+        updateControls()
+    }
+
+    private func startFlash(reflash: Bool) {
+        confirming = nil
+        guard let b = selected, let repo else { updateControls(); return }
+        startRun(FlashRun(build: b, dir: dir, repo: repo, startAtDrive: false, reflash: reflash) { [weak self] in self?.log($0) })
     }
 
     @objc private func flashDrive() {

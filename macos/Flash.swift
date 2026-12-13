@@ -303,6 +303,12 @@ struct FirmwareStatus {
 
     static let file = "firmware-status.json"
 
+    /// Whether the host has written firmware-status.json since `date`.
+    static func written(dir: URL, after date: Date) -> Bool {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(file).path)
+        return (attrs?[.modificationDate] as? Date).map { $0 > date } ?? false
+    }
+
     static func read(dir: URL) -> FirmwareStatus {
         let d = (try? Data(contentsOf: dir.appendingPathComponent(file))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         return FirmwareStatus(d)
@@ -610,7 +616,7 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
 /// Flashing the keyboard, as build-and-flash.md walks it: the connected half by its bootloader (back up, bootloader over
 /// HID or by hand, copy, wait for it to come back with this image, its settings, the overlay), then the other half over
 /// the split link (`claude-tools/flash-other.swift`, firmware 5.14.0), with no cable move. A half that already runs the
-/// build is skipped. Moving the cable is the fallback, when the link can't be used (`linkProblem`). At the end both
+/// build is skipped, unless the person chose to flash it anyway (`reflash`). Moving the cable is the fallback, when the link can't be used (`linkProblem`). At the end both
 /// halves have to report the same image. Driven by `tick()`, from a timer.
 final class FlashRun {
     enum Phase: Equatable {
@@ -628,6 +634,7 @@ final class FlashRun {
     let build: ArchivedBuild
     let dir: URL
     let repo: URL
+    let reflash: Bool // flash a half even when it already runs this build
     private(set) var phase: Phase
     private(set) var half = 0 // 0 the first half flashed, 1 the second
     private(set) var steps: [Step] = []
@@ -650,10 +657,11 @@ final class FlashRun {
     private var otherAtStart: HalfStatus? // the other half as the connected one reported it before anything was flashed
     private var log: (String) -> Void
 
-    init(build: ArchivedBuild, dir: URL, repo: URL, startAtDrive: Bool, log: @escaping (String) -> Void) {
+    init(build: ArchivedBuild, dir: URL, repo: URL, startAtDrive: Bool, reflash: Bool = false, log: @escaping (String) -> Void) {
         self.build = build
         self.dir = dir
         self.repo = repo
+        self.reflash = reflash
         self.log = log
         phase = startAtDrive ? .copy : .backup
         begin(startAtDrive ? .copy : .backup)
@@ -770,7 +778,7 @@ final class FlashRun {
                 steps[steps.count - 1] = Step(text: "Back up \(sideName)'s settings", state: .active)
             }
             if half == 0, otherAtStart == nil { otherAtStart = status.other }
-            if half == 0, let want = build.imageCrc, this.imageCrc == want {
+            if half == 0, !reflash, let want = build.imageCrc, this.imageCrc == want {
                 // nothing to do on this half: straight to the other one
                 plan = SettingsPlan.make(old: status.fields, new: build.settings)
                 firstSide = this.side
@@ -826,7 +834,10 @@ final class FlashRun {
                     return
                 }
                 guard let crc = this.imageCrc else { return } // still checksumming itself
-                if let old = oldCrc, crc == old, crc != build.imageCrc {
+                // on a reflash the image doesn't change, so only a status the host wrote after the copy shows it's back:
+                // the reconnect rewrites it, and nothing does while the half is away (with the pedals plugged in the
+                // host never says offline, issue 34)
+                if let old = oldCrc, crc == old, crc != build.imageCrc || (reflash && !FirmwareStatus.written(dir: dir, after: since)) {
                     // the host hasn't seen the half go yet (firmware-status.json from before the copy), or it hasn't rebooted
                     if elapsed > 90 { begin(.failed("\(sideName) still runs its old build after 90 s: the copy didn't take. Double-tap its reset button and flash again")) }
                     return
@@ -925,7 +936,7 @@ final class FlashRun {
     private func afterHalf() {
         guard half == 0 else { begin(.finalCheck); return }
         let status = FirmwareStatus.read(dir: dir)
-        if let want = build.imageCrc, status.other?.imageCrc == want {
+        if !reflash, let want = build.imageCrc, status.other?.imageCrc == want {
             log("\(otherName.capitalized) already runs \(build.name)")
             begin(.finalCheck)
         } else if let problem = linkProblem(status) {
