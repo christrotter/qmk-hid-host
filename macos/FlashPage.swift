@@ -33,6 +33,8 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private let danger = NSStackView()
     private let dangerTitle = NSTextField(labelWithString: "DO NOT UNPLUG THE CABLE")
     private let dangerDetail = NSTextField(labelWithString: "")
+    private static let blink: TimeInterval = 0.5
+    private var blinkTimer: Timer?
     private let acknowledge = NSButton(checkboxWithTitle: "Go ahead despite the warnings", target: nil, action: nil)
     private let buildButton = ThemedButton(title: "Build", target: nil, action: nil)
     private let flashButton = ThemedButton(title: "Flash Both Halves", target: nil, action: nil)
@@ -249,12 +251,25 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
             instructions.stringValue = run.instructions
         } else if let drive, !busy, let b = selected {
             instructions.stringValue = "A half is in its bootloader (\(drive.url.lastPathComponent)). Flash \(b.name) to it?"
+        } else if BootloaderDrive.denied != nil {
+            instructions.stringValue = BootloaderDrive.deniedHelp
         } else {
             instructions.stringValue = ""
         }
         instructions.isHidden = instructions.stringValue.isEmpty
         let risk = run?.danger
         danger.isHidden = risk == nil
+        // the big words blink white and black while it shows, as the keyboard's own band does
+        if risk == nil {
+            blinkTimer?.invalidate()
+            blinkTimer = nil
+        } else if blinkTimer == nil {
+            dangerTitle.textColor = .white
+            blinkTimer = Timer.scheduledTimer(withTimeInterval: Self.blink, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.dangerTitle.textColor = self.dangerTitle.textColor == .white ? .black : .white
+            }
+        }
         dangerDetail.stringValue = risk.map { "\($0): wait until this goes away" } ?? ""
         instructions.textColor = run?.phase.isFailure == true ? Theme.problem : Theme.text
     }
@@ -335,7 +350,9 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         guard let repo else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = ["-l", "-c", "./build.sh build"]
+        // a login shell for Homebrew's PATH (/etc/paths.d); plus ~/.local/bin, where uv and pipx put qmk, which their
+        // installers add to .zshrc and .profile, and a non-interactive login zsh reads neither
+        p.arguments = ["-l", "-c", "export PATH=\"$HOME/.local/bin:$PATH\"; ./build.sh build"]
         p.currentDirectoryURL = repo.appendingPathComponent(FirmwareRepo.keyboardPath)
         let pipe = Pipe()
         p.standardOutput = pipe

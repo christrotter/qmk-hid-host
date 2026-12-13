@@ -381,14 +381,39 @@ final class FirmwareMonitor {
     }
 }
 
+/// A tinyuf2 drive: a small removable volume with an INFO_UF2.TXT. Reading a file on a removable volume needs macOS's
+/// removable-volumes permission, asked for (once per Mac) the first time, which is while the half is in its bootloader and
+/// the keyboard can't click it (issue 31). So only small removable volumes are looked inside, not a USB stick someone
+/// plugs in, and a refused read is reported rather than looking like no drive.
 enum BootloaderDrive {
+    private static let readOnce = "bootloaderDriveRead" // the app has read one on this Mac, so macOS has said yes
+    private static let keys: [URLResourceKey] = [.volumeIsRemovableKey, .volumeIsEjectableKey, .volumeTotalCapacityKey]
+    /// A drive that looked like a bootloader's but that macOS wouldn't let the app read.
+    private(set) static var denied: URL?
+
+    /// The permission has been seen to work on this Mac.
+    static var accessSeen: Bool { UserDefaults.standard.bool(forKey: readOnce) }
+
     static func find() -> (url: URL, info: String)? {
-        for volume in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? [] {
+        denied = nil
+        for volume in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? [] {
+            guard let v = try? volume.resourceValues(forKeys: Set(keys)), v.volumeIsRemovable == true || v.volumeIsEjectable == true,
+                  (v.volumeTotalCapacity ?? .max) <= 256 << 20 else { continue } // tinyuf2's is a few MB
             let info = volume.appendingPathComponent("INFO_UF2.TXT")
-            if let text = try? String(contentsOf: info, encoding: .utf8) { return (volume, text) }
+            do {
+                let text = try String(contentsOf: info, encoding: .utf8)
+                if !accessSeen { UserDefaults.standard.set(true, forKey: readOnce) }
+                return (volume, text)
+            } catch let error as CocoaError where error.code == .fileReadNoPermission {
+                denied = volume
+            } catch {
+                continue // not a bootloader's drive
+            }
         }
         return nil
     }
+
+    static let deniedHelp = "macOS won't let QMK HID Host use the bootloader drive: in System Settings › Privacy & Security › Files & Folders, turn on Removable Volumes under QMK HID Host, then double-tap the half's reset button"
 }
 
 /// layers-status.json's keyboard line (the overlay's state on the keyboard).
@@ -453,6 +478,9 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
         add("Host", .fail, "the host isn't running: start it on the Host tab, so it can talk to the keyboard")
     } else {
         add("Host", .pass, "running")
+    }
+    if !BootloaderDrive.accessSeen {
+        add("Drive access", .warn, "the first flash on this Mac: macOS will ask to let QMK HID Host use a removable volume once the half is in its bootloader, when the keyboard and its trackball can't click Allow. Have a mouse or trackpad ready. Without one: unplug the cable and plug it back in (the prompt comes before anything is written, so the half starts its old firmware), click Allow, and flash again")
     }
 
     switch status.keyboard {
@@ -696,6 +724,7 @@ final class FlashRun {
             }
         case .waitDrive:
             if BootloaderDrive.find() != nil { finishStep(); begin(.copy) }
+            else if BootloaderDrive.denied != nil, !instructions.hasPrefix("macOS") { instructions = BootloaderDrive.deniedHelp; onChange() }
         case .copy:
             if copying == nil { startCopy() }
         case .waitBack:
