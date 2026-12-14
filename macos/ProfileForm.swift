@@ -505,7 +505,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         boards.spacing = 16
         keyboardBoard.translatesAutoresizingMaskIntoConstraints = false
         keyboardBoard.heightAnchor.constraint(equalTo: keyboardBoard.widthAnchor, multiplier: 1 / LayerBoardView.aspect).isActive = true
-        keyboardBoard.widthAnchor.constraint(equalTo: boards.widthAnchor).isActive = true
+        // the pane's width when there's room, narrower (and so shorter) when the pane is too short for it. Below the split's
+        // holding priorities (250, 260): required, the editor's fit to the pane's height narrowed the whole pane instead,
+        // pushing the list to about half the window and leaving the divider immovable
+        keyboardBoard.widthAnchor.constraint(lessThanOrEqualTo: boards.widthAnchor).isActive = true
+        let fill = keyboardBoard.widthAnchor.constraint(equalTo: boards.widthAnchor)
+        fill.priority = .init(240)
+        fill.isActive = true
         for slot in editorSlots where slot.name.hasSuffix("_RING") {
             let field = NSTextField()
             field.placeholderString = Self.ringDefault

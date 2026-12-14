@@ -38,10 +38,13 @@ private final class ProfileCell: NSTableCellView {
     let live = NSTextField(labelWithString: "IN USE")
     private let stripe = NSView()
 
-    /// The profile the keyboard is using now: an accent stripe down the row's edge and an "IN USE" pill.
+    /// The profile the keyboard is using now: an accent stripe down the row's edge and an "IN USE" pill, on the second
+    /// line in place of the kind and subtitle, so the narrow list still has room for the name.
     var isLive = false {
         didSet {
             live.isHidden = !isLive
+            kind.isHidden = isLive
+            subtitle.isHidden = isLive
             stripe.isHidden = !isLive
         }
     }
@@ -93,14 +96,16 @@ private final class ProfileCell: NSTableCellView {
         addSubview(stripe)
         kind.setContentHuggingPriority(.required, for: .horizontal)
         kind.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let line = NSStackView(views: [kind, subtitle])
+        let line = NSStackView(views: [kind, subtitle, live])
         line.spacing = 6
         line.alignment = .firstBaseline
         let text = NSStackView(views: [title, line])
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 1
-        let stack = NSStackView(views: [icon, text, NSView(), live, swatch])
+        // the text takes the room between the icon and the swatch, which keeps to the right edge
+        text.setContentHuggingPriority(.init(1), for: .horizontal)
+        let stack = NSStackView(views: [icon, text, swatch])
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
@@ -286,7 +291,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         // once it has a size in the window
         if !dividerPlaced, let split {
             split.layoutSubtreeIfNeeded()
-            split.setPosition(300, ofDividerAt: 0)
+            split.setPosition(195, ofDividerAt: 0)
             dividerPlaced = true
         }
     }
@@ -392,8 +397,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         scroll.hasVerticalScroller = true
         let sidebar = NSStackView(views: [scroll])
         sidebar.orientation = .vertical
-        sidebar.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
-        sidebar.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+        sidebar.edgeInsets = NSEdgeInsets(top: 10, left: 6, bottom: 10, right: 6)
+        // as narrow as a row fits: icon, the IN USE pill under the name, swatch; the divider drags it wider
+        sidebar.widthAnchor.constraint(greaterThanOrEqualToConstant: 195).isActive = true
 
         saveButton.target = self
         saveButton.action = #selector(saveClicked)
