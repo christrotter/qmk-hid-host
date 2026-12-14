@@ -1,8 +1,9 @@
 import AppKit
 
-// The App Profiles tab: every profile in profiles.json in a list on the left (apps, then sites; running ones first,
-// ones that aren't running dimmed at the bottom; the profile the keyboard is using now marked), and the selected one's
-// editor on the right. `+` (⌘N) picks an app with the crosshair. Saving writes the file; the host reloads it on
+// The Keyboard tab: one list on the left, Layers & Profiles: the base layers from the firmware repo's layers.json at
+// the top, then every profile in profiles.json, apps and sites together (running ones first, ones that aren't running
+// dimmed at the bottom; the profile the keyboard is using now marked), each tagged with its kind; the selected one's
+// editor on the right (a base layer's is its board). `+` (⌘N) picks an app with the crosshair. Saving writes the file; the host reloads it on
 // the next app switch, so a profile picked with the crosshair brings its app back to the front to take effect.
 // It's built to stay out of the way: no dialogs while you work. Unsaved edits stay with their profile while you look
 // at others (a dot marks them), delete, revert and discard happen at once and can be undone (⌘Z, or the Undo button in
@@ -16,14 +17,23 @@ private struct Entry {
 }
 
 private enum ListRow {
-    case header(String)
+    case header(String) // only to say why there are no base layers
+    case layer(String) // a base layer, by name
     case entry(Int)
+}
+
+/// What a row in the list is, for its tag.
+private enum RowKind: String {
+    case baseLayer = "BASE LAYER"
+    case app = "APP PROFILE"
+    case site = "SITE"
 }
 
 private final class ProfileCell: NSTableCellView {
     let icon = NSImageView()
     let title = NSTextField(labelWithString: "")
     let subtitle = NSTextField(labelWithString: "")
+    let kind = NSTextField(labelWithString: "") // BASE LAYER, APP PROFILE or SITE
     let swatch = NSView()
     let live = NSTextField(labelWithString: "IN USE")
     private let stripe = NSView()
@@ -52,12 +62,14 @@ private final class ProfileCell: NSTableCellView {
         let selected = Theme.isPixel && backgroundStyle == .emphasized
         title.textColor = selected ? Theme.onSelection : running ? Theme.text : Theme.faintText
         subtitle.textColor = selected ? Theme.onSelection : Theme.secondaryText
+        kind.textColor = selected ? Theme.onSelection : Theme.secondaryText
     }
 
     /// Fonts and colours from the current look; the list sets them on every reload.
     func applyTheme() {
         title.font = Theme.body
         subtitle.font = running ? Theme.small : Theme.smallItalic
+        kind.font = Theme.tag
         live.font = Theme.pill
         live.textColor = Theme.onAccent
         swatch.layer?.cornerRadius = Theme.isPixel ? 0 : Theme.swatchSize / 2
@@ -73,13 +85,18 @@ private final class ProfileCell: NSTableCellView {
         swatch.wantsLayer = true
         live.alignment = .center
         live.wantsLayer = true
-        live.layer?.cornerRadius = 7
+        live.layer?.cornerRadius = 14
         live.toolTip = "The keyboard is using this profile now"
         stripe.wantsLayer = true
         stripe.layer?.cornerRadius = 1.5
         stripe.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stripe)
-        let text = NSStackView(views: [title, subtitle])
+        kind.setContentHuggingPriority(.required, for: .horizontal)
+        kind.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let line = NSStackView(views: [kind, subtitle])
+        line.spacing = 6
+        line.alignment = .firstBaseline
+        let text = NSStackView(views: [title, line])
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 1
@@ -94,8 +111,8 @@ private final class ProfileCell: NSTableCellView {
             icon.heightAnchor.constraint(equalToConstant: Theme.listIconSize),
             swatch.widthAnchor.constraint(equalToConstant: Theme.swatchSize),
             swatch.heightAnchor.constraint(equalToConstant: Theme.swatchSize),
-            live.widthAnchor.constraint(equalToConstant: 46),
-            live.heightAnchor.constraint(equalToConstant: 14),
+            live.widthAnchor.constraint(equalToConstant: 92),
+            live.heightAnchor.constraint(equalToConstant: 28),
             stripe.leadingAnchor.constraint(equalTo: leadingAnchor),
             stripe.widthAnchor.constraint(equalToConstant: 3),
             stripe.topAnchor.constraint(equalTo: topAnchor, constant: 4),
@@ -171,14 +188,11 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     // which holds the tabs (and in 8-bit isn't there: macOS 26 puts toolbar buttons on glass capsules that can't be
     // turned off)
     private let topBar = NSStackView()
-    private var profileBarViews: [NSView] = [] // search, +, −, Edit as JSON…: only on the APP layer
-    // the layer picker, at the left of the top bar: APP is the profiles (the list and the editor), any other layer the
-    // whole board from the firmware repo's layers.json (step 4b) with layers-overlay.json's changes over it, edited there
-    // (LayerEditor.swift) and saved to the overlay, which the host puts on the keyboard
+    // the base layers, at the top of the list: selecting one shows its whole board from the firmware repo's layers.json
+    // (step 4b) with layers-overlay.json's changes over it in the editor pane, edited there (LayerEditor.swift) and saved
+    // to the overlay, which the host puts on the keyboard. shownLayer is _APP while a profile is selected
 
     private let layers = BaseLayers()
-    private var layerPicker: ThemedSegmentedControl?
-    private var layerNames: [String] = []
     private static let layerKey = "keyboardLayer"
     private static let appLayer = "_APP"
     private var shownLayer = UserDefaults.standard.string(forKey: layerKey) ?? appLayer
@@ -197,7 +211,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     // the host's layers-status.json: what the keyboard did with the overlay; read every 2 s while a base layer shows
     private var layerStatus: [String: Any] = [:]
     private var layerStatusTimer: Timer?
-    private var profileViews: [NSView] = [] // the split, the rule and the save section
+    private var profileViews: [NSView] = [] // the editor, and the save section's message and buttons
+    private let layerBar = NSStackView() // the layer's message and buttons, in the save section in place of the profile's
     private var split: NSSplitView?
     private var dividerPlaced = false
     private let backupBar: BackupBar
@@ -400,14 +415,14 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let buttons = NSStackView(views: [revertButton, NSView(), discardButton, saveButton])
         // the save section, across the whole bottom of the tab under the list and the editor: messages, the keyboard
         // backup, and the selected profile's Revert / Discard / Save
-        let bottom = NSStackView(views: [messageBar, backupBar, buttons])
+        let bottom = NSStackView(views: [messageBar, layerBar, backupBar, buttons])
         bottom.orientation = .vertical
         bottom.alignment = .width
         bottom.spacing = 8
         // its own height, row by row; the split takes the rest
-        for v in [bottom, messageBar, backupBar, buttons] { v.setHuggingPriority(.required, for: .vertical) }
+        for v in [bottom, messageBar, layerBar, backupBar, buttons] { v.setHuggingPriority(.required, for: .vertical) }
         bottom.edgeInsets = NSEdgeInsets(top: 10, left: Theme.windowInset, bottom: 12, right: Theme.windowInset)
-        for v in [messageBar, backupBar, buttons] as [NSView] {
+        for v in [messageBar, layerBar, backupBar, buttons] as [NSView] {
             v.leadingAnchor.constraint(equalTo: bottom.leadingAnchor, constant: Theme.windowInset).isActive = true
             v.trailingAnchor.constraint(equalTo: bottom.trailingAnchor, constant: -Theme.windowInset).isActive = true
         }
@@ -419,13 +434,15 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         detailScroll.hasVerticalScroller = true
         detailScroll.drawsBackground = false
         detail.translatesAutoresizingMaskIntoConstraints = false
-        let right = NSStackView(views: [detailScroll])
+        let right = NSStackView(views: [detailScroll, layerPage])
         right.orientation = .vertical
         right.alignment = .width
         right.spacing = 0
         // the editor the pane's full width: without this it sat centred, or right, in the pane
-        detailScroll.leadingAnchor.constraint(equalTo: right.leadingAnchor).isActive = true
-        detailScroll.trailingAnchor.constraint(equalTo: right.trailingAnchor).isActive = true
+        for v in [detailScroll, layerPage] {
+            v.leadingAnchor.constraint(equalTo: right.leadingAnchor).isActive = true
+            v.trailingAnchor.constraint(equalTo: right.trailingAnchor).isActive = true
+        }
 
         let split = NSSplitView()
         split.isVertical = true
@@ -445,8 +462,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         rule.topAnchor.constraint(equalTo: split.bottomAnchor).isActive = true
         bottom.topAnchor.constraint(equalTo: rule.bottomAnchor).isActive = true
         bottom.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
-        profileViews = [split, rule, bottom]
-        buildLayerPage(in: root)
+        profileViews = [detailScroll, messageBar, buttons]
+        buildLayerPage()
         self.root = root
         detail.topAnchor.constraint(equalTo: detailScroll.contentView.topAnchor).isActive = true
         detail.leadingAnchor.constraint(equalTo: detailScroll.contentView.leadingAnchor).isActive = true
@@ -475,21 +492,20 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         topBar.edgeInsets = NSEdgeInsets(top: 6, left: Theme.windowInset, bottom: 4, right: Theme.windowInset)
         for v in [search, add, delete] as [NSView] { topBar.addView(v, in: .center) }
         topBar.addView(json, in: .trailing)
-        profileBarViews = [search, add, delete, json]
         topBar.heightAnchor.constraint(equalToConstant: 38).isActive = true
     }
 
     // MARK: layers
 
-    /// The page a base layer shows instead of the profiles: a line on where it comes from, and the board.
-    private func buildLayerPage(in root: NSView) {
+    /// What the editor pane shows for a base layer: a line on where it comes from, and the board; its bar goes in the
+    /// save section.
+    private func buildLayerPage() {
         layerNote.textColor = Theme.secondaryText
         layerBoard.translatesAutoresizingMaskIntoConstraints = false
         layerNote.translatesAutoresizingMaskIntoConstraints = false
         layerPage.translatesAutoresizingMaskIntoConstraints = false
         layerPage.addSubview(layerNote)
         layerPage.addSubview(layerBoard)
-        root.addSubview(layerPage)
         // editing: a click (or Return on the focused part) opens its editor; the bar along the bottom saves
         layerBoard.onEdit = { [weak self] target, name, rect in
             guard let self, let layer = self.shownBaseLayer else { return }
@@ -514,36 +530,23 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerMessage.textColor = Theme.secondaryText
         layerMessage.lineBreakMode = .byTruncatingTail
         layerMessage.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        let bar = NSStackView(views: [layerMessage, layerReset, layerDiscard, layerSave])
-        bar.alignment = .centerY
-        bar.spacing = 10
-        bar.translatesAutoresizingMaskIntoConstraints = false
+        for v in [layerMessage, layerReset, layerDiscard, layerSave] { layerBar.addArrangedSubview(v) }
+        layerBar.alignment = .centerY
+        layerBar.spacing = 10
         layerMessage.setContentHuggingPriority(.init(1), for: .horizontal)
-        layerPage.addSubview(bar)
         NSLayoutConstraint.activate([
-            bar.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
-            bar.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
-            bar.bottomAnchor.constraint(equalTo: layerPage.bottomAnchor, constant: -12),
-        ])
-        layerBoardBottom = layerBoard.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10)
-        NSLayoutConstraint.activate([
-            layerPage.topAnchor.constraint(equalTo: topBar.bottomAnchor),
-            layerPage.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            layerPage.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            layerPage.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             layerNote.topAnchor.constraint(equalTo: layerPage.topAnchor, constant: 8),
             layerNote.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
             layerNote.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
             layerBoard.topAnchor.constraint(equalTo: layerNote.bottomAnchor, constant: 8),
             layerBoard.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: 10),
             layerBoard.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -10),
-            layerBoardBottom!,
+            layerBoard.bottomAnchor.constraint(equalTo: layerPage.bottomAnchor, constant: -10),
         ])
         layerPage.isHidden = true
+        layerBar.isHidden = true
         updateLayerBar()
     }
-
-    private var layerBoardBottom: NSLayoutConstraint?
 
     /// The base layer showing, as edited so far; nil on APP.
     private var shownBaseLayer: BaseLayer? {
@@ -574,20 +577,14 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         updateLayerBar()
     }
 
-    /// The bar's message and buttons, and the picker's marks on the layers with unsaved changes.
+    /// The bar's message and buttons, and the list's marks on the layers with unsaved changes.
     private func updateLayerBar() {
         let dirty = !layerDrafts.isEmpty
         layerSave.isEnabled = dirty
         layerSave.wantsAttention = dirty
         layerDiscard.isEnabled = dirty
         layerReset.isEnabled = shownBaseLayer.map { shown in shown != layers.factory.first { $0.name == shown.name } } ?? false
-        if let picker = layerPicker {
-            for (i, name) in layerNames.enumerated() where i < picker.segmentCount {
-                let title = name.hasPrefix("_") ? String(name.dropFirst()) : name
-                picker.setLabel(layerDrafts[name] == nil ? title : title + " •", forSegment: i)
-            }
-            picker.invalidateIntrinsicContentSize()
-        }
+        layers.layers.filter { !$0.host }.forEach { refreshLayerRow($0.name) }
         if layerMessageIsProblem { return } // a save's result or problem stays until the next change
         let edited = layerDrafts.keys.sorted().map { $0.hasPrefix("_") ? String($0.dropFirst()) : $0 }
         if layersStale {
@@ -721,22 +718,12 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         showLayer(shownLayer)
     }
 
-    /// Rereads layers.json if it (or the repo setting) changed, and rebuilds the picker and the page.
+    /// Rereads layers.json if it (or the repo setting) changed, and refreshes the list's base layers and the page.
     private func reloadLayers() {
         guard root != nil else { return }
         layers.overlayFile = file.url.deletingLastPathComponent().appendingPathComponent(BaseLayers.overlayName)
         let changed = layers.reloadIfChanged()
         let names = layers.layers.isEmpty ? [Self.appLayer] : layers.layers.map(\.name)
-        if names != layerNames || layerPicker == nil {
-            layerNames = names
-            layerPicker.map { topBar.removeView($0) }
-            let picker = ThemedSegmentedControl(labels: names.map { $0.hasPrefix("_") ? String($0.dropFirst()) : $0 },
-                                                trackingMode: .selectOne, target: self, action: #selector(layerPicked))
-            topBar.insertView(picker, at: 0, in: .leading)
-            layerPicker = picker
-        }
-        layerPicker?.toolTip = layers.problem.map { "Only APP: \($0)" }
-            ?? "The keyboard's layers: APP is the app profiles; the others are the firmware's, from layers.json, with your changes"
 
         if changed { forms.values.forEach { $0.bottomLayer = layers.layers.first { !$0.host } } }
         if changed, !layerDrafts.isEmpty { layersStale = true }
@@ -745,19 +732,13 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerEditor.colours = layers.colours
         }
         if changed || !names.contains(shownLayer) { showLayer(names.contains(shownLayer) ? shownLayer : Self.appLayer) }
-        else { layerPicker?.selectedSegment = layerNames.firstIndex(of: shownLayer) ?? 0 }
+        if changed { refreshList() }
     }
 
-    @objc private func layerPicked() {
-        guard let picker = layerPicker, layerNames.indices.contains(picker.selectedSegment) else { return }
-        showLayer(layerNames[picker.selectedSegment])
-    }
-
-    /// Shows a layer: APP, the profiles; another, its board.
+    /// Shows a layer: APP, the selected profile's editor; another, its board, selected in the list.
     private func showLayer(_ name: String) {
         shownLayer = name
         UserDefaults.standard.set(name, forKey: Self.layerKey)
-        layerPicker?.selectedSegment = layerNames.firstIndex(of: name) ?? 0
         let layer = layers.layers.first { $0.name == name }
         let isApp = layer == nil || layer!.host
         if !isApp {
@@ -766,9 +747,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
         layerEditor.close()
         profileViews.forEach { $0.isHidden = !isApp }
-        profileBarViews.forEach { $0.isHidden = !isApp }
         layerPage.isHidden = isApp
+        layerBar.isHidden = isApp
         followLayerStatus(!isApp)
+        if !isApp { selectShownRow() } // a profile's row is selected by select(), which follows
         guard let layer, !isApp else { return }
         layerBoard.colours = layers.colours
         layerBoard.below = layers.layers.first { !$0.host }
@@ -807,7 +789,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         case (.command, "s"): if layerPage.isHidden { saveClicked() } else { saveLayers() }
         case (.command, "."): if layerPage.isHidden { discard() } else { discardLayers() }
         case ([.command, .option], "r"): revertToPrevious()
-        case (.command, "d"): selectedName.map(duplicate)
+        case (.command, "d"): if shownBaseLayer == nil { selectedName.map(duplicate) }
         case (.command, "f"): window?.makeFirstResponder(search)
         // ⌘⌫ only deletes the profile from the list: in a text field it's the usual delete-to-start-of-line
         case (.command, _) where event.keyCode == 51 && tableFocused: deleteSelected()
@@ -847,7 +829,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         // editors without unsaved edits are rebuilt from the file; ones with edits keep them
         forms = forms.filter { name, form in form.isDirty && entries.contains { $0.name == name } }
         refreshList()
-        select(selectedName.flatMap { name in entries.contains { $0.name == name } ? name : nil }, force: true)
+        select(selectedName.flatMap { name in entries.contains { $0.name == name } ? name : nil }, force: true, reveal: false)
     }
 
     private func reloadIfChanged() {
@@ -882,15 +864,45 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
                 return entries[a].name.localizedCaseInsensitiveCompare(entries[b].name) == .orderedAscending
             }
         }
-        let apps = sorted(visible.filter { !appMatches(entries[$0].profile).isEmpty || domainMatches(entries[$0].profile).isEmpty })
-        let sites = sorted(visible.filter { appMatches(entries[$0].profile).isEmpty && !domainMatches(entries[$0].profile).isEmpty })
+        // the base layers first, in layers.json's order, then the profiles, apps and sites together
         rows = []
-        if !apps.isEmpty { rows.append(.header("Apps")); rows += apps.map { .entry($0) } }
-        if !sites.isEmpty { rows.append(.header("Sites")); rows += sites.map { .entry($0) } }
+        if let problem = layers.problem, query.isEmpty { rows.append(.header("No base layers: \(problem)")) }
+        rows += layers.layers.filter { !$0.host && (query.isEmpty || $0.title.lowercased().contains(query)) }.map { .layer($0.name) }
+        rows += sorted(visible).map { .entry($0) }
         table.reloadData()
-        if let name = selectedName, let row = rowIndex(for: name) {
-            table.selectRowIndexes([row], byExtendingSelection: false)
-        }
+        selectShownRow()
+    }
+
+    /// Selects the row of what the editor pane shows: the base layer, or the selected profile.
+    /// The selection is set here, not picked, so tableViewSelectionDidChange leaves it alone: it would call select(),
+    /// which refreshes the list and comes back here, over and over.
+    private func selectShownRow() {
+        let row = shownBaseLayer != nil ? layerRowIndex(for: shownLayer) : selectedName.flatMap(rowIndex)
+        settingSelection = true
+        defer { settingSelection = false }
+        if let row { table.selectRowIndexes([row], byExtendingSelection: false) } else { table.deselectAll(nil) }
+    }
+
+    private var settingSelection = false
+
+    private func layerRowIndex(for name: String) -> Int? {
+        rows.firstIndex { if case .layer(let n) = $0 { return n == name } else { return false } }
+    }
+
+    /// Redraws a base layer's row, e.g. when its unsaved-changes dot comes or goes.
+    private func refreshLayerRow(_ name: String) {
+        guard let row = layerRowIndex(for: name) else { return }
+        table.reloadData(forRowIndexes: [row], columnIndexes: [0])
+    }
+
+    private func kind(of entry: Entry) -> RowKind {
+        appMatches(entry.profile).isEmpty && !domainMatches(entry.profile).isEmpty ? .site : .app
+    }
+
+    /// A base layer's colour, as the firmware defines it for the layer fin and WLED (`LAYER_<name>_COLOUR`).
+    private func layerColour(_ layer: BaseLayer) -> NSColor? {
+        if case .hsv(let colour)? = layers.colours.colour("LAYER_\(layer.title)_COLOUR") { return colour }
+        return nil
     }
 
     /// Redraws one row, e.g. when its unsaved-changes dot comes or goes.
@@ -905,7 +917,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
-    // in an 8-bit look the Apps / Sites rows are plain rows, without the system's group row background
+    // in an 8-bit look the note row is a plain row, without the system's group row background
     func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
         if case .header = rows[row] { return !Theme.isPixel }
         return false
@@ -929,14 +941,28 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             let field = NSTextField(labelWithString: title)
             field.font = Theme.sectionHeading
             field.textColor = Theme.secondaryText
+            field.lineBreakMode = .byTruncatingTail
+            field.toolTip = title
             return field
+        case .layer(let name):
+            let cell = makeCell(tableView)
+            let layer = layerDrafts[name] ?? layers.layers.first { $0.name == name }
+            let edited = layerDrafts[name] != nil
+            let saved = layers.changeCount(name)
+            cell.icon.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: nil)
+            cell.icon.alphaValue = 1
+            cell.title.stringValue = (layer?.title ?? name) + (edited ? "  •" : "")
+            cell.title.toolTip = edited ? "Unsaved changes" : nil
+            cell.subtitle.stringValue = saved == 0 ? "factory layout" : saved == 1 ? "1 change" : "\(saved) changes"
+            cell.kind.stringValue = RowKind.baseLayer.rawValue
+            cell.running = true
+            cell.swatchColour = layer.flatMap(layerColour)
+            cell.applyTheme()
+            cell.isLive = false
+            return cell
         case .entry(let i):
             let entry = entries[i]
-            let cell = (tableView.makeView(withIdentifier: .init("cell"), owner: nil) as? ProfileCell) ?? {
-                let c = ProfileCell()
-                c.identifier = .init("cell")
-                return c
-            }()
+            let cell = makeCell(tableView)
             let running = isRunning(entry)
             let edited = forms[entry.name]?.isDirty == true
             cell.icon.image = icon(for: entry)
@@ -946,12 +972,21 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             let label = entry.profile["label"] as? String
             let detail = running ? (label ?? "") : "not running" + (label.map { " · \($0)" } ?? "")
             cell.subtitle.stringValue = detail
+            cell.kind.stringValue = kind(of: entry).rawValue
             cell.running = running
             cell.swatchColour = profileColour(entry.profile["colour"])
             cell.applyTheme()
             cell.isLive = !entry.draft && entry.name == liveName()
             return cell
         }
+    }
+
+    private func makeCell(_ tableView: NSTableView) -> ProfileCell {
+        (tableView.makeView(withIdentifier: .init("cell"), owner: nil) as? ProfileCell) ?? {
+            let c = ProfileCell()
+            c.identifier = .init("cell")
+            return c
+        }()
     }
 
     private func icon(for entry: Entry) -> NSImage? {
@@ -970,7 +1005,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         guard control === search, selector == #selector(NSResponder.moveDown(_:)) || selector == #selector(NSResponder.insertNewline(_:)) else { return false }
         window?.makeFirstResponder(table)
-        if let first = rows.firstIndex(where: { if case .entry = $0 { return true } else { return false } }) {
+        if let first = rows.firstIndex(where: { if case .header = $0 { return false } else { return true } }) {
             table.selectRowIndexes([first], byExtendingSelection: false)
         }
         return true
@@ -978,13 +1013,19 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         let row = table.selectedRow
-        guard row >= 0, case .entry(let i) = rows[row] else { return }
-        if entries[i].name != selectedName { select(entries[i].name) }
+        guard !settingSelection, row >= 0 else { return }
+        switch rows[row] {
+        case .layer(let name): if name != shownLayer { showLayer(name) }
+        case .entry(let i): select(entries[i].name)
+        case .header: break
+        }
     }
 
     // MARK: detail
 
-    private func select(_ name: String?, force: Bool = false) {
+    /// Shows a profile's editor. reveal: switch the editor pane to it from a base layer; a reload from the file doesn't.
+    private func select(_ name: String?, force: Bool = false, reveal: Bool = true) {
+        if reveal, name != nil, shownBaseLayer != nil { showLayer(Self.appLayer) }
         if !force, name == selectedName, form != nil { return }
         form?.closeSlotEditor()
         form?.stopRecording()
@@ -1148,7 +1189,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
-    @objc private func deleteSelected() { deleteProfile(named: selectedName) }
+    @objc private func deleteSelected() {
+        guard shownBaseLayer == nil else { return } // a base layer can't be deleted
+        deleteProfile(named: selectedName)
+    }
 
     private func deleteProfile(named name: String?) {
         guard let name, let entry = entries.first(where: { $0.name == name }) else { return }

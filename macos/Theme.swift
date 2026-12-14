@@ -271,19 +271,20 @@ enum Theme {
     static var small: NSFont { isPixel ? pixel(17) : .systemFont(ofSize: NSFont.smallSystemFontSize) }
     static var smallItalic: NSFont { isPixel ? pixel(17) : NSFontManager.shared.convert(small, toHaveTrait: .italicFontMask) }
     static var heading: NSFont { isPixel ? pixel(21) : .boldSystemFont(ofSize: NSFont.systemFontSize) }
-    static var sectionHeading: NSFont { isPixel ? pixel(17) : .boldSystemFont(ofSize: NSFont.smallSystemFontSize) } // Apps / Sites
+    static var sectionHeading: NSFont { isPixel ? pixel(17) : .boldSystemFont(ofSize: NSFont.smallSystemFontSize) } // the list's note when there are no base layers; a form's section titles
     static var label: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // form labels, messages
     static var field: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // text and search fields
     static var control: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // popups and their menus
     static var alarm: NSFont { isPixel ? pixel(40) : .systemFont(ofSize: 26, weight: .heavy) } // Build & Flash's DO NOT UNPLUG
-    static var pill: NSFont { isPixel ? pixel(14) : .systemFont(ofSize: 9, weight: .heavy) }
+    static var pill: NSFont { isPixel ? pixel(28) : .systemFont(ofSize: 18, weight: .heavy) } // IN USE
+    static var tag: NSFont { isPixel ? pixel(14) : .systemFont(ofSize: 9, weight: .heavy) } // a list row's BASE LAYER / APP PROFILE / SITE
     static var boardLabel: NSFont { pixel(18) } // the board view's captions; the board is pixel art in every look
     static let mono = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
 
     // MARK: sizes, in points
 
     static let listRowHeight: CGFloat = 56 // a profile in the App Profiles list
-    static let listHeaderHeight: CGFloat = 24 // the list's Apps / Sites rows
+    static let listHeaderHeight: CGFloat = 24 // the list's note when there are no base layers
     static let listIconSize: CGFloat = 40 // the app's icon in a profile's row
     static let swatchSize: CGFloat = 24 // a profile's layer colour in its row
     static let searchWidth: CGFloat = 300 // the App Profiles toolbar's search field
