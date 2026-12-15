@@ -1078,6 +1078,12 @@ final class FlashRun {
                 for line in out.split(separator: "\n") { self.log("uf2conv: \(line)") }
                 if proc.terminationStatus == 0 {
                     self.begin(.waitBack)
+                } else if out.contains("Flashing ") {
+                    // the write had started: tinyuf2 restarts as soon as it has the last block, which can take the drive
+                    // away before the file's close, and uf2conv then exits 1 on a copy that landed (issue 38). Whether it
+                    // did is the wait's to say, by the image the half comes back with
+                    self.log("uf2conv exited \(proc.terminationStatus) after it started writing; waiting to see which build \(self.sideName) comes back with")
+                    self.begin(.waitBack)
                 } else {
                     self.begin(.failed("copying to the bootloader drive failed (uf2conv exit \(proc.terminationStatus)); double-tap reset and try again"))
                 }
