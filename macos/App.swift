@@ -146,10 +146,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         badgeView.image = StatusIcon.image(for: badge)
         button.appearsDisabled = dimmed
         mainWindow.setFirmwareMismatch(firmwareMismatch, flashing: firmware.flashOther)
-        button.toolTip = "QMK HID Host: \(statusText)" + (firmwareMismatch.map { "\nFirmware mismatch: \($0)" } ?? "")
-            + (sync.hasConflict ? "\nKeyboard backup needs a decision" : "")
-            + (supervisor.connectedDevices.isEmpty ? "\nNo devices connected" : "")
-            + (supervisor.missingDevices.isEmpty ? "" : "\nDisconnected: " + supervisor.missingDevices.joined(separator: ", "))
+        var tip: String = "QMK HID Host: \(statusText)"
+        if let mismatch = firmwareMismatch { tip += "\nFirmware mismatch: \(mismatch)" }
+        if sync.hasConflict { tip += "\nKeyboard backup needs a decision" }
+        if supervisor.connectedDevices.isEmpty { tip += "\nNo devices connected" }
+        if !supervisor.missingDevices.isEmpty { tip += "\nDisconnected: " + supervisor.missingDevices.joined(separator: ", ") }
+        button.toolTip = tip
     }
 
     @objc private func statusClicked() {
