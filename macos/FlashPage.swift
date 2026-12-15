@@ -485,7 +485,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
             log("\(b.name) is what a half runs: it's the way back to it, so it stays")
             return
         }
-        for ext in ["uf2", "json", "elf"] where FileManager.default.fileExists(atPath: b.sibling(ext).path) {
+        for ext in ArchivedBuild.files where FileManager.default.fileExists(atPath: b.sibling(ext).path) {
             try? FileManager.default.trashItem(at: b.sibling(ext), resultingItemURL: nil)
         }
         log("Moved \(b.name) to the Trash")

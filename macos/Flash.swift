@@ -139,7 +139,12 @@ struct ArchivedBuild {
     var name: String { uf2.deletingPathExtension().lastPathComponent }
     var warnings: [BuildCheck] { checks.filter { $0.result == "WARN" } }
     var failures: [BuildCheck] { checks.filter { $0.result == "FAIL" } }
-    func sibling(_ ext: String) -> URL { uf2.deletingPathExtension().appendingPathExtension(ext) }
+    func sibling(_ ext: String) -> URL {
+        uf2.deletingLastPathComponent().appendingPathComponent(uf2.deletingPathExtension().lastPathComponent + "." + ext)
+    }
+    /// What build.sh archives for a build, by sibling extension: the image, its sidecar, its .elf, and the layers it was
+    /// built from with their names (the firmware's layers-on-keyboard.md).
+    static let files = ["uf2", "json", "elf", "layers.json", "layer-names.json"]
 
     init(uf2: URL, knownGood: Bool) {
         self.uf2 = uf2
@@ -193,13 +198,13 @@ enum FirmwareHistory {
         return builds.first { $0.imageCrc == crc && (length == nil || $0.imageLength == length) }
     }
 
-    /// Copies a build into known-good, as `build.sh keep` does: its name plus a label, with its sidecar and .elf.
+    /// Copies a build into known-good, as `build.sh keep` does: its name plus a label, with its sidecar, .elf and layers.
     static func keep(_ build: ArchivedBuild, label: String, in dir: URL) throws -> URL {
         let safe = String(label.map { $0.isLetter || $0.isNumber || "._-".contains($0) ? $0 : "-" })
         let base = build.name + (safe.isEmpty ? "" : "_" + safe)
         let target = dir.appendingPathComponent("known-good")
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        for ext in ["uf2", "json", "elf"] {
+        for ext in ArchivedBuild.files {
             let from = build.sibling(ext)
             guard FileManager.default.fileExists(atPath: from.path) else { continue }
             try FileManager.default.copyItem(at: from, to: target.appendingPathComponent(base + "." + ext))
