@@ -504,7 +504,7 @@ final class LayerBoardView: NSView {
             return Look(label: "ring encoder", led: led) // its turns are in the tooltip
         case .wheel(let encoder):
             let turns = layer.encoders[encoder].map(keyLabel)
-            if turns.allSatisfy(\.isEmpty), below?.name != layer.name, let under = belowLabel(part) { return Look(label: under, faint: true) }
+            if turns.allSatisfy(\.isEmpty), below?.name != layer.name, let under = belowLabel(part) { return Look(label: under, led: led, faint: true) }
             return Look(label: "⟲ \(turns[0].isEmpty ? "–" : turns[0])  ⟳ \(turns[1].isEmpty ? "–" : turns[1])", led: led)
         }
     }
@@ -524,6 +524,7 @@ final class LayerBoardView: NSView {
         switch part.kind {
         case .key(_, let led?): return led < layer.leds.count ? layer.leds[led] : nil
         case .dpad(_, let led?, _): return led < layer.dpad.count ? layer.dpad[led] : nil
+        case .wheel(let encoder), .ring(let encoder): return encoder < layer.encoderLeds.count ? layer.encoderLeds[encoder][0] : nil // its own
         default: return nil
         }
     }
@@ -543,8 +544,13 @@ final class LayerBoardView: NSView {
         case .wheel(let encoder), .ring(let encoder):
             lines.append("counter-clockwise: \(layer.encoders[encoder][0])")
             lines.append("clockwise: \(layer.encoders[encoder][1])")
+            if encoder < layer.encoderLeds.count {
+                let leds = layer.encoderLeds[encoder]
+                lines.append("leds: \(leds[0]), turning ⟲ \(leds[1]), ⟳ \(leds[2])")
+            }
         }
-        if let led = ledName(part) { lines.append("led: \(led)") }
+        if case .key = part.kind, let led = ledName(part) { lines.append("led: \(led)") }
+        if case .dpad = part.kind, let led = ledName(part) { lines.append("led: \(led)") }
         if changed?(target(part)) == true { lines.append("changed from the factory layout") }
         return lines.joined(separator: "\n")
     }

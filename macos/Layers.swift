@@ -41,6 +41,7 @@ struct BaseLayer: Equatable {
     var leds: [String] // LEDMAP's order, 58: the four key rows, then the thumbs
     var dpad: [String] // DPADMAP's order: each half's four, counter-clockwise from 12 o'clock, left then right
     var encoders: [[String]] // [ccw, cw] x 6: left top lower, left top upper, left ring, then the right's
+    var encoderLeds: [[String]] // [own, ccw, cw] x 6, in encoders' order; layers.json's optional encoderLeds (firmware 5.17.0)
 
     var title: String { name.hasPrefix("_") ? String(name.dropFirst()) : name }
 }
@@ -62,7 +63,7 @@ final class BaseLayers {
     private var loaded: (path: String, modified: Date?)?
     private var overlayLoaded: (path: String, modified: Date?)?
 
-    static let keyCount = 74, ledCount = 58, dpadCount = 8, encoderCount = 6
+    static let keyCount = 74, ledCount = 58, dpadCount = 8, encoderCount = 6, encoderLedCount = 3
     static let overlayName = "layers-overlay.json"
 
     private static func modified(_ url: URL) -> Date? {
@@ -134,6 +135,9 @@ final class BaseLayers {
             for d in 0..<2 {
                 out.append(("\(name).encoders.\(e).\(d)", { $0.encoders[e][d] }, { $0.encoders[e][d] = $1 }, false))
             }
+            for w in 0..<encoderLedCount {
+                out.append(("\(name).encoderLeds.\(e).\(w)", { $0.encoderLeds[e][w] }, { $0.encoderLeds[e][w] = $1 }, true))
+            }
         }
         return out
     }
@@ -178,7 +182,7 @@ final class BaseLayers {
             switch target {
             case .key(let index, let led): return layer.keys[index] != factory.keys[index] || led.map { layer.leds[$0] != factory.leds[$0] } == true
             case .dpad(let index, let led): return layer.keys[index] != factory.keys[index] || led.map { layer.dpad[$0] != factory.dpad[$0] } == true
-            case .encoder(let e): return layer.encoders[e] != factory.encoders[e]
+            case .encoder(let e): return layer.encoders[e] != factory.encoders[e] || layer.encoderLeds[e] != factory.encoderLeds[e]
             }
         }
     }
@@ -249,7 +253,9 @@ final class BaseLayers {
         }
         return try list.map { layer in
             guard let name = layer["name"] as? String else { throw BadFile(errorDescription: "a layer has no name") }
-            if layer["host"] as? Bool == true { return BaseLayer(name: name, host: true, keys: [], leds: [], dpad: [], encoders: []) }
+            if layer["host"] as? Bool == true {
+                return BaseLayer(name: name, host: true, keys: [], leds: [], dpad: [], encoders: [], encoderLeds: [])
+            }
             func flat(_ field: String, _ count: Int) throws -> [String] {
                 let cells = (layer[field] as? [[String]])?.flatMap { $0 } ?? []
                 guard cells.count == count else { throw BadFile(errorDescription: "\(name): \(field) should have \(count) cells") }
@@ -259,8 +265,14 @@ final class BaseLayers {
             guard encoders.count == encoderCount, encoders.allSatisfy({ $0.count == 2 }) else {
                 throw BadFile(errorDescription: "\(name): encoders should be \(encoderCount) [ccw, cw] pairs")
             }
+            // optional: gen-layers.py takes a layer without it as all transparent
+            let encoderLeds = layer["encoderLeds"] as? [[String]]
+                ?? Array(repeating: Array(repeating: "___t___", count: encoderLedCount), count: encoderCount)
+            guard encoderLeds.count == encoderCount, encoderLeds.allSatisfy({ $0.count == encoderLedCount }) else {
+                throw BadFile(errorDescription: "\(name): encoderLeds should be \(encoderCount) [own, ccw, cw] triples")
+            }
             return BaseLayer(name: name, host: false, keys: try flat("keys", keyCount), leds: try flat("leds", ledCount),
-                             dpad: try flat("dpad", dpadCount), encoders: encoders)
+                             dpad: try flat("dpad", dpadCount), encoders: encoders, encoderLeds: encoderLeds)
         }
     }
 }

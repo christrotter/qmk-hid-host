@@ -30,23 +30,27 @@ const KIND_KEY: u8 = 1;
 const KIND_LED: u8 = 2;
 const KIND_DPAD: u8 = 3;
 const KIND_ENCODER: u8 = 4;
+const KIND_ENCODER_LED: u8 = 5; // firmware 5.17.0, _IDENT layers 2
 // layers.json's shape (the firmware's gen-layers.py): LAYOUT's rows, LEDMAP's rows, 4 dpad leds per half, 6 encoders
 const KEY_ROWS: [usize; 7] = [12, 12, 12, 12, 10, 6, 10];
 const LED_ROWS: [usize; 5] = [12, 12, 12, 12, 10];
 const DPAD_HALF: usize = 4;
 const ENCODERS: usize = 6;
+const ENCODER_LEDS: usize = 3; // an encoder's own colour, then its ccw and cw turn colours (encoder_leds.h)
 
 // the keyboard's overlay status (layers_overlay.h), as the menu-bar app reads it in layers-status.json
 pub const STATUS_NAMES: &[&str] = &["none", "applied", "pending", "other-firmware", "damaged", "refused", "safe-start"];
 pub const STATUS_DAMAGED: u8 = 4;
 
 /// What the keyboard says about its layers: the id its numbering hashes to (a built file must carry it), its layer
-/// names in enum order, and which of them the host fills (`_APP`), which the overlay can't set.
+/// names in enum order, which of them the host fills (`_APP`), which the overlay can't set, and whether it takes
+/// encoder leds (`_IDENT`'s layers byte 2, firmware 5.17.0; an older one would take the whole file as damaged).
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyboardLayers {
     pub layout_id: u32,
     pub names: Vec<String>,
     pub host: Vec<bool>,
+    pub encoder_leds: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -59,8 +63,8 @@ pub struct Info {
 
 /// layers-overlay.json: `{"version": 1, "defines": {name: expression}, "cells": {"_NAV.keys.3.4": "KC_A", ...}}`.
 /// A cell is `layer.part.row.column` in layers.json's terms: keys and leds by row and column, dpad by half (0 left) and
-/// led, encoders by encoder and direction (0 counter-clockwise, 1 clockwise). A key or encoder holds a keycode as
-/// layers.json writes one; a led `[h, s]` or `[h, s, "NAME"]` (the name is for the editor) or `"___t___"`, `"___o___"`,
+/// led, encoders by encoder and direction (0 counter-clockwise, 1 clockwise), encoderLeds by encoder and colour (0 its
+/// own, 1 counter-clockwise, 2 clockwise). A key or encoder holds a keycode as layers.json writes one; a led `[h, s]` or `[h, s, "NAME"]` (the name is for the editor) or `"___t___"`, `"___o___"`,
 /// `"___b___"`. `defines` holds the keymap's own names the cells use (KC_TAB_R and the like) as the app read them.
 #[derive(serde::Deserialize, Default, Debug)]
 pub struct Overlay {
@@ -129,7 +133,7 @@ fn led(value: &Value) -> Result<(u8, u8), String> {
 }
 
 // a cell's place: layer, then its part's entry kind, index and direction
-fn place(cell: &str, layers: &HashMap<&str, usize>, host: &[bool]) -> Result<(u8, u8, u8, u8), String> {
+fn place(cell: &str, layers: &HashMap<&str, usize>, host: &[bool], encoder_leds: bool) -> Result<(u8, u8, u8, u8), String> {
     let parts: Vec<&str> = cell.split('.').collect();
     let [layer, part, row, col] = parts[..] else {
         return Err("not layer.part.row.column".to_string());
@@ -154,21 +158,23 @@ fn place(cell: &str, layers: &HashMap<&str, usize>, host: &[bool]) -> Result<(u8
         "leds" => Ok((layer, KIND_LED, flat(&LED_ROWS)?, 0)),
         "dpad" if row < 2 && col < DPAD_HALF => Ok((layer, KIND_DPAD, (row * DPAD_HALF + col) as u8, 0)),
         "encoders" if row < ENCODERS && col < 2 => Ok((layer, KIND_ENCODER, row as u8, col as u8)),
-        "dpad" | "encoders" => Err(format!("{part} has no row {row} column {col}")),
+        "encoderLeds" if !encoder_leds => Err("encoder leds need keyboard firmware 5.17.0 or later".to_string()),
+        "encoderLeds" if row < ENCODERS && col < ENCODER_LEDS => Ok((layer, KIND_ENCODER_LED, row as u8, col as u8)),
+        "dpad" | "encoders" | "encoderLeds" => Err(format!("{part} has no row {row} column {col}")),
         _ => Err(format!("unknown part {part}")),
     }
 }
 
 /// layers.bin for this keyboard: a 16-byte header (`ALAY`, the format, the layer count, the entry count, the
-/// keyboard's layout id, the entries' crc-32), then 6 bytes per cell (layer, kind, index, direction, then a keycode or
-/// h and s). A cell that doesn't resolve is left out and reported, so one bad cell doesn't take the rest down.
+/// keyboard's layout id, the entries' crc-32), then 6 bytes per cell (layer, kind, index, direction or which encoder
+/// colour, then a keycode or h and s). A cell that doesn't resolve is left out and reported, so one bad cell doesn't take the rest down.
 pub fn compile(overlay: &Overlay, kb: &KeyboardLayers, custom: &CustomKeycodes) -> Compiled {
     let layers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let mut entries: Vec<[u8; 6]> = Vec::new();
     let mut errors = Vec::new();
     for (cell, value) in &overlay.cells {
-        let entry = place(cell, &layers, &kb.host).and_then(|(layer, kind, index, sub)| {
-            let (a, b) = if kind == KIND_LED || kind == KIND_DPAD {
+        let entry = place(cell, &layers, &kb.host, kb.encoder_leds).and_then(|(layer, kind, index, sub)| {
+            let (a, b) = if kind == KIND_LED || kind == KIND_DPAD || kind == KIND_ENCODER_LED {
                 led(value)?
             } else {
                 let text = value.as_str().ok_or("a key or encoder holds a keycode, as text")?;
@@ -250,7 +256,8 @@ impl LayersClient {
             names.push(r[10..].iter().take_while(|b| **b != 0).map(|b| *b as char).collect());
             host.push(r[8] != 0);
         }
-        Some(KeyboardLayers { layout_id: info.layout_id, names, host })
+        let encoder_leds = matches!(crate::ident::IDENTS.support(crate::ident::LAYERS), crate::ident::Support::Has(v) if v >= 2);
+        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds })
     }
 }
 
@@ -265,6 +272,7 @@ mod tests {
             layout_id: 0x1234_5678,
             names: names.iter().map(|n| n.to_string()).collect(),
             host: names.iter().map(|n| *n == "_APP").collect(),
+            encoder_leds: true,
         }
     }
 
@@ -285,15 +293,17 @@ mod tests {
                 "_NAV.leds.4.9": [128, 255, "CYAN"],  // the last key led, position 57
                 "_NAV.dpad.1.3": "___o___",           // the right dpad's last led, 7
                 "_MOUSE.encoders.5.1": "KC_TAB_R",    // the right ring, clockwise
+                "_NAV.encoderLeds.2.0": [85, 255, "GREEN"], // the left ring's own colour
+                "_NAV.encoderLeds.5.2": "___o___",    // the right ring's clockwise turn, off
             }
         }));
         let c = compile(&o, &keyboard(), &custom);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
-        assert_eq!(c.entries, 6);
+        assert_eq!(c.entries, 8);
         assert_eq!(&c.data[0..4], b"ALAY");
         assert_eq!(c.data[4], 1);
         assert_eq!(c.data[5], 7);
-        assert_eq!(&c.data[6..8], &[0, 6]);
+        assert_eq!(&c.data[6..8], &[0, 8]);
         assert_eq!(&c.data[8..12], &[0x12, 0x34, 0x56, 0x78]);
         assert_eq!(c.data[12..16], crate::sync::crc32(&c.data[16..]).to_be_bytes());
         let entries: Vec<&[u8]> = c.data[16..].chunks(6).collect();
@@ -306,8 +316,23 @@ mod tests {
                 &[4, KIND_KEY, 12, 0, 0x52, 0x26],    // MO(6)
                 &[4, KIND_LED, 57, 0, 128, 255],
                 &[4, KIND_DPAD, 7, 0, 254, 255],
+                &[4, KIND_ENCODER_LED, 2, 0, 85, 255],
+                &[4, KIND_ENCODER_LED, 5, 2, 254, 255],
             ]
         );
+    }
+
+    #[test]
+    fn encoder_leds_only_for_firmware_that_takes_them() {
+        let o = overlay(json!({ "cells": { "_NAV.encoderLeds.0.1": [0, 255], "_NAV.encoderLeds.6.0": [0, 255], "_NAV.keys.0.0": "KC_A" } }));
+        let c = compile(&o, &keyboard(), &CustomKeycodes::new());
+        assert_eq!((c.entries, c.errors.len()), (2, 1), "{:?}", c.errors);
+        assert!(c.errors[0].starts_with("_NAV.encoderLeds.6.0: encoderLeds has no row 6"));
+        let old = KeyboardLayers { encoder_leds: false, ..keyboard() };
+        let c = compile(&o, &old, &CustomKeycodes::new());
+        assert_eq!(c.entries, 1, "an older keyboard would take the whole file as damaged");
+        assert_eq!(c.errors.len(), 2);
+        assert!(c.errors.iter().any(|e| e == "_NAV.encoderLeds.0.1: encoder leds need keyboard firmware 5.17.0 or later"));
     }
 
     #[test]

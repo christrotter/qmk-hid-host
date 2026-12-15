@@ -1,7 +1,8 @@
 import AppKit
 
 // Editing a base layer (step 4c of the firmware's menu-bar-app-redesign.md): a popover by the part clicked on the board,
-// with its keycode (an encoder's two turns) and its led, and the factory default to go back to. Each change goes into
+// with its keycode (an encoder's two turns) and its led (an encoder's three: its own and one per turn, as an app
+// profile sets them), and the factory default to go back to. Each change goes into
 // the window's draft of the layer at once, undoably; Save Layers writes layers-overlay.json (BaseLayers.save), which
 // the host puts on the keyboard: no flashing.
 
@@ -73,12 +74,27 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         }
     }
 
-    private func led(_ layer: BaseLayer, _ target: BoardTarget) -> String? {
+    /// The led cells a part has: a key's or dpad button's one, an encoder's three (its own, then each turn's).
+    private func leds(_ layer: BaseLayer, _ target: BoardTarget) -> [String] {
         switch target {
-        case .key(_, let led?): return layer.leds[led]
-        case .dpad(_, let led?): return layer.dpad[led]
-        default: return nil
+        case .key(_, let led?): return [layer.leds[led]]
+        case .dpad(_, let led?): return [layer.dpad[led]]
+        case .encoder(let e): return layer.encoderLeds[e]
+        default: return []
         }
+    }
+
+    private func setLed(_ value: String, row: Int) {
+        guard let (layer, target, name) = current else { return }
+        change(layer, "Change \(name)'s LED") { l in
+            switch target {
+            case .key(_, let led?): l.leds[led] = value
+            case .dpad(_, let led?): l.dpad[led] = value
+            case .encoder(let e): l.encoderLeds[e][row] = value
+            default: break
+            }
+        }
+        refresh()
     }
 
     private func setValue(_ value: String, row: Int) {
@@ -93,15 +109,8 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func ledChosen(_ sender: NSPopUpButton) {
-        guard let (layer, target, name) = current, let value = sender.titleOfSelectedItem else { return }
-        change(layer, "Change \(name)'s LED") { l in
-            switch target {
-            case .key(_, let led?): l.leds[led] = value
-            case .dpad(_, let led?): l.dpad[led] = value
-            default: break
-            }
-        }
-        refresh()
+        guard let value = sender.titleOfSelectedItem else { return }
+        setLed(value, row: sender.tag)
     }
 
     // MARK: the popover
@@ -154,21 +163,30 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
             }
             grid.addRow(with: [label, shown, search, record, clear, row5])
         }
-        if let current = led(layer, target) {
+        let ledCells = leds(layer, target)
+        let factoryLeds = base.map { leds($0, target) }
+        let encoder = if case .encoder = target { true } else { false }
+        for (row, current) in ledCells.enumerated() {
             let popup = ThemedPopUpButton()
             var names = colours.names
             if !names.contains(current) { names.insert(current, at: 0) }
+            let help = encoder ? Self.encoderLedHelp : Self.ledHelp
             for n in names {
                 popup.addItem(withTitle: n)
                 popup.lastItem?.image = swatch(n)
-                popup.lastItem?.toolTip = Self.ledHelp[n]
+                popup.lastItem?.toolTip = help[n]
             }
             popup.selectItem(withTitle: current)
             popup.target = self
             popup.action = #selector(ledChosen(_:))
-            var views: [NSView] = [label("LED:"), popup]
-            if let base, let was = led(base, target), was != current {
+            popup.tag = row
+            let title = !encoder ? "LED:" : ["◯  LED, still:", "⟲  LED, turning:", "⟳  LED, turning:"][row]
+            let rowLabel = label(title)
+            if encoder { rowLabel.toolTip = row == 0 ? Self.stillLedHelp : Self.turnLedHelp }
+            var views: [NSView] = [rowLabel, popup]
+            if let was = factoryLeds?[row], was != current {
                 let reset = ThemedButton(title: "Use Factory", target: self, action: #selector(factoryLedPressed(_:)))
+                reset.tag = row
                 reset.toolTip = "Go back to the firmware's \(was)"
                 views += [NSGridCell.emptyContentView, NSGridCell.emptyContentView, NSGridCell.emptyContentView, reset]
             }
@@ -184,18 +202,18 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func factoryLedPressed(_ sender: NSButton) {
-        guard let (layer, target, name) = current, let base = factory(layer), let was = led(base, target) else { return }
-        change(layer, "Change \(name)'s LED") { l in
-            switch target {
-            case .key(_, let led?): l.leds[led] = was
-            case .dpad(_, let led?): l.dpad[led] = was
-            default: break
-            }
-        }
-        refresh()
+        guard let (layer, target, _) = current, let base = factory(layer) else { return }
+        let was = leds(base, target)
+        guard sender.tag < was.count else { return }
+        setLed(was[sender.tag], row: sender.tag)
     }
 
     private static let ledHelp = ["___t___": "Transparent: the layer below's colour", "___o___": "Off", "___b___": "The keyboard's base effect"]
+    /// An encoder's: below the bottom layer, and for ___b___, is the colour the firmware's config.h gives it.
+    private static let encoderLedHelp = ["___t___": "Transparent: the layer below's colour, or the encoder's usual one",
+                                         "___o___": "Off", "___b___": "The encoder's usual colour (the firmware's config.h)"]
+    private static let stillLedHelp = "The encoder's leds while it isn't turning"
+    private static let turnLedHelp = "The encoder's leds on the side it's turning towards, for a moment after each step this way"
 
     /// A led colour name's swatch, from the firmware's #defines, for the native menu.
     private func swatch(_ name: String) -> NSImage? {
