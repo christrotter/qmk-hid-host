@@ -94,6 +94,7 @@ Default configuration is set to [stront](https://github.com/zzeneg/stront). For 
 - `reconnectDelay` - delay between reconnecting attempts in milliseconds (optional, default is 5000)
 
 - `profiles.json`, next to the config file: app profiles for keyboards with an `_APP` layer (arcboard mk22 firmware 2.8.0 and later). Each profile matches apps by `bundleId` or `name`, or Chrome tabs by `domain`, and sets keycodes and LED colours for the keyboard's slots, plus a label and colour. The format is in the firmware's `app-profiles.md`; `dist/profiles.json` is an example. Changes are picked up on the next app switch.
+- `home-base.json`, next to the config file (arcboard mk22 firmware 5.18.0 and later): whether this Mac is the keyboard's home base, `{"homeBase": true, "repo": "<qmk_firmware>"}`, set in the menu-bar app's Settings. At home base the base layers are the firmware repo's `layers.json`; away they're the keyboard's, copied to `layers.json` next to the config. Without the file, a Mac is the home base if `~/git/qmk_firmware` has the keyboard. `layers-factory.json` and `layer-names.json` there are the keyboard's own, pulled from it. The design is the firmware's `configuring-the-keyboard.md`.
 
 #### Minimal config
 
