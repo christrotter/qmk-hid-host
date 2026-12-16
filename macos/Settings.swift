@@ -15,8 +15,12 @@ final class SettingsWindow: NSObject, TabPage {
     private let repoPath = NSTextField(labelWithString: "")
     private let repoNote = NSTextField(labelWithString: "")
     private let chooseRepo = ThemedButton(title: "Choose…", target: nil, action: nil)
+    private let homeBase = NSButton(checkboxWithTitle: "Home base: I make firmware changes on this Mac", target: nil, action: nil)
+    private let homeNote = NSTextField(wrappingLabelWithString: "")
 
     func willShow() { refresh() }
+    /// The switch moved: the window dims Build & Flash away from home base.
+    var onHomeBaseChange: (() -> Void)?
 
     private func build() -> NSView {
         look.target = self
@@ -42,6 +46,10 @@ final class SettingsWindow: NSObject, TabPage {
         repoPath.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         let repo = NSStackView(views: [repoPath, chooseRepo])
         repo.spacing = 8
+        homeBase.target = self
+        homeBase.action = #selector(homeBaseChanged)
+        homeBase.toolTip = "At home base, layer changes go into the repo's layers.json; away, they go to the keyboard, and Build & Flash is off"
+        homeNote.preferredMaxLayoutWidth = 460
         let grid = NSGridView(views: [
             [label("Look"), look],
             [NSGridCell.emptyContentView, match],
@@ -49,6 +57,8 @@ final class SettingsWindow: NSObject, TabPage {
             [label("Appearance"), appearance],
             [label("Firmware repo"), repo],
             [NSGridCell.emptyContentView, repoNote],
+            [NSGridCell.emptyContentView, homeBase],
+            [NSGridCell.emptyContentView, homeNote],
         ])
         grid.row(at: 4).topPadding = 8
         grid.column(at: 0).xPlacement = .trailing
@@ -93,9 +103,22 @@ final class SettingsWindow: NSObject, TabPage {
         repoPath.stringValue = FirmwareRepo.url.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "not set"
         repoPath.font = Theme.label
         repoPath.textColor = Theme.text
-        repoNote.stringValue = FirmwareRepo.problem ?? "The Keyboard tab's layers come from its layers.json."
-        repoNote.textColor = FirmwareRepo.problem == nil ? Theme.secondaryText : Theme.problem
+        repoNote.stringValue = FirmwareRepo.problem ?? (HomeBase.isOn ? "The Keyboard tab's layers are its layers.json." : "Not used: this Mac is away.")
+        repoNote.textColor = FirmwareRepo.problem == nil || !HomeBase.isOn ? Theme.secondaryText : Theme.problem
         repoNote.font = paletteNote.font
+        homeBase.state = HomeBase.isOn ? .on : .off
+        homeBase.attributedTitle = NSAttributedString(string: homeBase.title, attributes: [
+            .foregroundColor: Theme.text, .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+        ])
+        if let h = HomeBase.handedOver {
+            homeNote.stringValue = "\(h.name) became the home base\(h.at.isEmpty ? "" : " on \(h.at.prefix(10))"), so this Mac is away."
+        } else {
+            homeNote.stringValue = HomeBase.isOn
+                ? "Layer changes go into the repo's layers.json, and the keyboard gets them from there. One Mac should be the home base: two would each write changes into their own repo."
+                : "Away: the layers come from the keyboard, and changes are saved to it. Build & Flash is for the home base."
+        }
+        homeNote.textColor = Theme.secondaryText
+        homeNote.font = paletteNote.font
     }
 
     @objc private func chooseRepoClicked() {
@@ -108,8 +131,15 @@ final class SettingsWindow: NSObject, TabPage {
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
             FirmwareRepo.url = url
+            HomeBase.set(HomeBase.isOn) // the host reads the repo from home-base.json
             self?.refresh()
         }
+    }
+
+    @objc private func homeBaseChanged() {
+        HomeBase.set(homeBase.state == .on)
+        refresh()
+        onHomeBaseChange?()
     }
 
     @objc private func lookChanged() {

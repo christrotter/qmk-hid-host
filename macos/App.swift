@@ -19,6 +19,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     init(host: String, config: String, logPath: String) {
         configPath = config
+        HomeBase.configDir = URL(fileURLWithPath: config).deletingLastPathComponent()
+        // a repo chosen in Settings before the switch existed: the host reads it from home-base.json
+        if !HomeBase.decided, UserDefaults.standard.string(forKey: FirmwareRepo.defaultsKey) != nil { HomeBase.set(HomeBase.isOn) }
         log = LogStore(path: logPath)
         let supervisor = Supervisor(host: host, config: config, log: log)
         self.supervisor = supervisor
@@ -41,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         profilesWindow.dirtyChanged = { main.updateEdited() }
         configWindow.dirtyChanged = { main.updateEdited() }
         hostPage.showLogs = { main.show(.logs) }
+        settingsWindow.onHomeBaseChange = { main.followHomeBase() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

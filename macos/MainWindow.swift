@@ -107,6 +107,16 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
 
     func orderOut() { window?.orderOut(nil) }
 
+    /// Build & Flash is for the home base: away, its tab is dimmed (still reachable, and the page says why).
+    func followHomeBase() {
+        let on = HomeBase.isOn
+        for tabs in [toolbarTabs, barTabs] as [NSSegmentedControl] {
+            tabs.setEnabled(on || current == .flash, forSegment: Tab.flash.rawValue)
+            tabs.setToolTip(on ? "\(Tab.flash.title)  ⌘\(Tab.flash.rawValue + 1)" : "Build & Flash is for the home base: this Mac is away (Settings)",
+                            forSegment: Tab.flash.rawValue)
+        }
+    }
+
     /// Marks the window edited while any page has unsaved changes.
     func updateEdited() {
         window?.isDocumentEdited = pages.values.contains { $0.isDirty }
@@ -120,6 +130,7 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         toolbarTabs.selectedSegment = tab.rawValue
         barTabs.selectedSegment = tab.rawValue
         window?.title = tab.title
+        followHomeBase()
         page.willShow()
         container.subviews.forEach { $0.removeFromSuperview() }
         let view = page.view

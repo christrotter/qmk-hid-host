@@ -1,10 +1,12 @@
 import AppKit
 
-// The keyboard's base layers, read from the firmware repo at home base (step 4b of the firmware's
-// menu-bar-app-redesign.md): keymaps/christrotter/layers.json, the source gen-layers.py makes the keymap from, and the
-// colour names its leds use, from the firmware's headers. Edited in the app without flashing: a save writes the changes
-// to layers-overlay.json, which the host builds into layers.bin and the keyboard reads over its compiled layers (the
-// firmware's layers-overlay.md). layers.json stays the factory defaults.
+// The keyboard's base layers (the firmware's layers-on-keyboard.md, phase 4). With a keyboard on firmware 5.18.0 or
+// later the layers are layers.json, the one source of truth: this Mac's copy is the firmware repo's file at home base,
+// a cache next to the config away, and the host syncs it with the keyboard's and builds layers.bin from it. The factory
+// layers (layers-factory.json, for the dots and Use Factory) and the names the cells use (layer-names.json: colours,
+// the keymap's keycodes and defines) are the keyboard's own, pulled by the host next to the config; at home base the
+// repo stands in until a keyboard has been seen. With older firmware the host keeps the old overlay
+// (layers-overlay.json over the repo's layers.json, the firmware's layers-overlay.md), and so does this.
 
 /// The firmware repo (qmk_firmware with the arcboard_mk22 keyboard), set in Settings; ~/git/qmk_firmware until then.
 enum FirmwareRepo {
@@ -33,6 +35,55 @@ enum FirmwareRepo {
     }
 }
 
+/// The home base switch: whether this Mac makes firmware changes, so its layers.json is the repo's. home-base.json next
+/// to the config, `{"homeBase": true, "repo": "<qmk_firmware>"}`, which the host reads too (its layer_file.rs
+/// HomeBase); without one, this Mac is the home base if the repo is found. The host writes `handedOverTo` and
+/// `handedOverAt` into it when another Mac took over.
+enum HomeBase {
+    /// The config folder, set at launch.
+    static var configDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/qmk-hid-host")
+    static var file: URL { configDir.appendingPathComponent("home-base.json") }
+
+    static var saved: [String: Any]? {
+        (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    }
+
+    /// Whether the question was answered (or the switch set) on this Mac.
+    static var decided: Bool { saved?["homeBase"] is Bool }
+
+    static var isOn: Bool { saved?["homeBase"] as? Bool ?? (FirmwareRepo.problem == nil) }
+
+    /// Sets the switch (and the repo the host should use), dropping any hand-over note.
+    static func set(_ on: Bool) {
+        var out: [String: Any] = ["homeBase": on]
+        if let repo = FirmwareRepo.url { out["repo"] = repo.path }
+        if !on, let saved, saved["homeBase"] as? Bool == false {
+            for key in ["handedOverTo", "handedOverAt"] { out[key] = saved[key] }
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys]) {
+            try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    /// Another Mac became the home base: its name and when the host saw it.
+    static var handedOver: (name: String, at: String)? {
+        guard let saved, saved["homeBase"] as? Bool == false, let to = saved["handedOverTo"] as? [String: Any] else { return nil }
+        return (to["name"] as? String ?? "Another Mac", saved["handedOverAt"] as? String ?? "")
+    }
+
+    /// This Mac's name and id, as the host keeps them in sync/state.json, for layers.json's homeBase.
+    static var me: (name: String, id: String)? {
+        guard let data = try? Data(contentsOf: configDir.appendingPathComponent("sync/state.json")),
+              let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let name = state["machine"] as? String, let id = state["id"] as? String, !id.isEmpty else { return nil }
+        return (name, id)
+    }
+
+    /// This Mac's layers.json: the repo's at home base, the cache next to the config away.
+    static var layersFile: URL? { isOn ? FirmwareRepo.layersFile : configDir.appendingPathComponent("layers.json") }
+}
+
 /// One layer of layers.json. A host layer (`_APP`) has no keys of its own: the host fills it from the profiles.
 struct BaseLayer: Equatable {
     let name: String // "_QWERTY"
@@ -46,61 +97,116 @@ struct BaseLayer: Equatable {
     var title: String { name.hasPrefix("_") ? String(name.dropFirst()) : name }
 }
 
-/// The keyboard's layers as the editor shows them: the factory defaults, layers.json from the firmware repo, with the
-/// user's changes over them from layers-overlay.json (next to profiles.json), which the host builds into layers.bin for
-/// the keyboard. Both are reread when they change; the colour names come from the repo too.
+/// The keyboard's layers as the editor shows them, the factory layers they're compared with, and the names the cells
+/// use. Reread when any of their files, the switch or the repo setting changes.
 final class BaseLayers {
-    /// layers.json: what the firmware has compiled in, as far as the app can tell (the repo, not what's flashed).
+    enum Source {
+        case layerFile // layers.json, saved whole (firmware 5.18.0)
+        case overlay // layers-overlay.json over the repo's layers.json (older firmware)
+    }
+
+    private(set) var source = Source.layerFile
+    /// What the dots and Use Factory compare with: the keyboard's layers-factory.json (the repo's layers.json with the
+    /// overlay, or when no keyboard has been seen at home base).
     private(set) var factory: [BaseLayer] = []
-    /// The factory layers with the overlay's cells over them: what the keyboard runs with the overlay applied.
+    /// The layers as the keyboard should run them: layers.json (or the factory layers with the overlay over them).
     private(set) var layers: [BaseLayer] = []
     private(set) var colours = LedColours(defines: [:])
+    private(set) var keymap = KeymapNames()
     private(set) var problem: String?
-    /// layers-overlay.json, as read; written back with the cells of each saved layer replaced. Unknown keys are kept.
+    /// The layer file's own homeBase, if it names one: the Mac that keeps the repo's copy.
+    private(set) var homeBase: (name: String, id: String)?
+    /// layers.json as read, written back with the edited layers replaced; or layers-overlay.json, the same way.
+    private var doc: [String: Any] = [:]
     private var overlay: [String: Any] = [:]
-    /// Where layers-overlay.json is: beside profiles.json. Set by the window.
-    var overlayFile: URL?
-    private var loaded: (path: String, modified: Date?)?
-    private var overlayLoaded: (path: String, modified: Date?)?
+    /// The config folder, next to profiles.json. Set by the window.
+    var configDir: URL?
+    var overlayFile: URL? { configDir?.appendingPathComponent(Self.overlayName) }
+    /// The files read, by path and modification time, to tell when to read them again.
+    private var loaded: [String] = []
+    private var savedFile: (path: String, modified: Date?)?
 
     static let keyCount = 74, ledCount = 58, dpadCount = 8, encoderCount = 6, encoderLedCount = 3
     static let overlayName = "layers-overlay.json"
+    static let factoryName = "layers-factory.json", namesName = "layer-names.json"
 
     private static func modified(_ url: URL) -> Date? {
         (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 
-    /// Rereads layers.json and the overlay if either, or the repo setting, changed. Returns true if anything was reread.
+    /// The file a save writes: layers.json, or the overlay.
+    var savedURL: URL? { source == .layerFile ? HomeBase.layersFile : overlayFile }
+
+    /// Which file the host builds the keyboard's layers from, as its layers-status.json says: the overlay only with
+    /// firmware older than 5.18.0.
+    private func readSource() -> Source {
+        guard let configDir,
+              let data = try? Data(contentsOf: configDir.appendingPathComponent("layers-status.json")),
+              let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .layerFile }
+        return status["source"] as? String == Self.overlayName ? .overlay : .layerFile
+    }
+
+    /// Rereads the layers and names if any of their files, the switch or the repo setting changed. Returns true if
+    /// anything was reread.
     @discardableResult
     func reloadIfChanged() -> Bool {
-        if let problem = FirmwareRepo.problem {
-            let changed = self.problem != problem || !layers.isEmpty
-            self.problem = problem
+        let source = readSource()
+        let configDir = configDir ?? HomeBase.configDir
+        let factoryFile = configDir.appendingPathComponent(Self.factoryName)
+        let namesFile = configDir.appendingPathComponent(Self.namesName)
+        let files: [URL?] = [HomeBase.layersFile, FirmwareRepo.layersFile, factoryFile, namesFile, overlayFile]
+        let stamp = ["\(source)", "\(HomeBase.isOn)"] + files.map { url in
+            url.map { "\($0.path) \(Self.modified($0)?.timeIntervalSince1970 ?? 0)" } ?? "-"
+        }
+        guard stamp != loaded else { return false }
+        loaded = stamp
+        self.source = source
+        problem = nil
+        factory = []
+        layers = []
+        homeBase = nil
+        let have = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
+        // the names: the keyboard's, else the repo's headers
+        if have(namesFile), let data = try? Data(contentsOf: namesFile), let names = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            colours = LedColours(names: names)
+            keymap = KeymapNames(names: names)
+        } else if let repo = FirmwareRepo.url, FirmwareRepo.problem == nil {
+            colours = LedColours(repo: repo)
+            keymap = KeymapNames(repo: repo)
+        } else {
+            colours = LedColours(defines: [:])
+            keymap = KeymapNames()
+        }
+        do {
+            switch source {
+            case .overlay:
+                if let problem = FirmwareRepo.problem { throw BadFile(errorDescription: problem) }
+                let file = FirmwareRepo.layersFile!
+                factory = try Self.parse(Data(contentsOf: file))
+                overlay = overlayFile.flatMap { try? Data(contentsOf: $0) }
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                layers = factory.map(applied)
+            case .layerFile:
+                guard let file = HomeBase.layersFile else { throw BadFile(errorDescription: FirmwareRepo.problem ?? "no firmware repo") }
+                guard have(file) else {
+                    throw BadFile(errorDescription: HomeBase.isOn ? (FirmwareRepo.problem ?? "no \(file.path)")
+                        : "this Mac is away, so its layers come from the keyboard. Connect it, and the host brings them over.")
+                }
+                let data = try Data(contentsOf: file)
+                doc = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+                layers = try Self.parse(data)
+                if let home = doc["homeBase"] as? [String: Any], let id = home["id"] as? String {
+                    homeBase = (home["name"] as? String ?? "another Mac", id)
+                }
+                let factorySource = have(factoryFile) ? factoryFile : file
+                factory = (try? Self.parse(Data(contentsOf: factorySource))) ?? layers
+            }
+        } catch {
+            problem = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             factory = []
             layers = []
-            loaded = nil
-            return changed
         }
-        let file = FirmwareRepo.layersFile!
-        let modified = Self.modified(file)
-        let overlayNow = overlayFile.map { (path: $0.path, modified: Self.modified($0)) }
-        if let loaded, loaded.path == file.path, loaded.modified == modified,
-           overlayLoaded?.path == overlayNow?.path, overlayLoaded?.modified == overlayNow?.modified { return false }
-        if loaded?.path != file.path || loaded?.modified != modified {
-            loaded = (file.path, modified)
-            do {
-                factory = try Self.parse(Data(contentsOf: file))
-                problem = nil
-            } catch {
-                factory = []
-                problem = "Can't read \(file.path): \(error.localizedDescription)"
-            }
-            colours = LedColours(repo: FirmwareRepo.url!)
-        }
-        overlayLoaded = overlayNow
-        overlay = overlayFile.flatMap { try? Data(contentsOf: $0) }
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-        layers = factory.map(applied)
+        savedFile = savedURL.map { ($0.path, Self.modified($0)) }
         return true
     }
 
@@ -110,9 +216,9 @@ final class BaseLayers {
 
     static let keyRows = [12, 12, 12, 12, 10, 6, 10], ledRows = [12, 12, 12, 12, 10] // gen-layers.py's KEY_ROWS, LED_ROWS
 
-    // MARK: the overlay's cells
+    // MARK: cells
 
-    /// A cell's name in layers-overlay.json: `layer.part.row.column`, in layers.json's rows (the host's layers.rs reads it).
+    /// A cell's name: `layer.part.row.column`, in layers.json's rows, as the overlay and the host name them.
     private static func cell(_ layer: String, _ part: String, _ index: Int, rows: [Int]) -> String {
         var row = 0, at = index
         while row < rows.count, at >= rows[row] { at -= rows[row]; row += 1 }
@@ -140,6 +246,12 @@ final class BaseLayers {
             }
         }
         return out
+    }
+
+    /// The cells of a layer that differ from another, by name.
+    static func differences(_ a: BaseLayer, _ b: BaseLayer) -> [String] {
+        guard !a.host, !b.host else { return [] }
+        return cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key)
     }
 
     private var overlayCells: [String: Any] { overlay["cells"] as? [String: Any] ?? [:] }
@@ -175,7 +287,7 @@ final class BaseLayers {
         return name.hasPrefix("{") ? hs : (hs as [Any]) + [name]
     }
 
-    /// Whether a layer's cell is set by the overlay, for the board's marks.
+    /// Whether a layer's cell differs from the factory layer, for the board's marks.
     func isChanged(_ layer: BaseLayer, from factory: BaseLayer?) -> (BoardTarget) -> Bool {
         { target in
             guard let factory else { return false }
@@ -187,21 +299,57 @@ final class BaseLayers {
         }
     }
 
-    /// Whether layers-overlay.json changed on disk since it was read, so edits made against the old one shouldn't be saved
-    /// over it.
+    /// Whether the file a save writes changed on disk since it was read, so edits made against the old one shouldn't
+    /// be saved over it.
     var changedOnDisk: Bool {
-        guard let overlayFile else { return false }
-        return overlayLoaded?.path != overlayFile.path || overlayLoaded?.modified != Self.modified(overlayFile)
+        guard let url = savedURL else { return false }
+        return savedFile?.path != url.path || savedFile?.modified != Self.modified(url)
     }
 
-    /// Saves edited layers to layers-overlay.json: each one's cells that differ from the factory layer, replacing what
-    /// the overlay had for it (a cell back to its factory value is dropped). The keymap's own names the cells use go in
-    /// `defines`, so the host can build them. Throws a message to show; rereads the file after.
-    func save(_ edited: [String: BaseLayer], keymap: KeymapNames) throws {
-        guard let overlayFile else { throw BadFile(errorDescription: "No place for \(Self.overlayName).") }
+    /// Saves edited layers: into layers.json, each edited layer's cells replacing the file's, the rest of the file as
+    /// it was; or, with older firmware, into the overlay. Throws a message to show; rereads the files after.
+    func save(_ edited: [String: BaseLayer]) throws {
         guard !changedOnDisk else {
-            throw BadFile(errorDescription: "\(Self.overlayName) changed on disk since it was read. Discard your changes to load it again.")
+            throw BadFile(errorDescription: "\(savedURL?.lastPathComponent ?? "The file") changed on disk since it was read. Discard your changes to load it again.")
         }
+        switch source {
+        case .overlay: try saveOverlay(edited)
+        case .layerFile:
+            guard let url = HomeBase.layersFile else { throw BadFile(errorDescription: "No layers.json to save to.") }
+            var root = doc
+            var list = root["layers"] as? [[String: Any]] ?? []
+            for i in list.indices {
+                guard let name = list[i]["name"] as? String, let layer = edited[name], !layer.host else { continue }
+                list[i]["keys"] = LayerFile.rows(layer.keys, Self.keyRows)
+                list[i]["leds"] = LayerFile.rows(layer.leds, Self.ledRows)
+                list[i]["dpad"] = LayerFile.rows(layer.dpad, [4, 4])
+                list[i]["encoders"] = layer.encoders
+                // optional in the file: kept if it was there, added once a colour isn't transparent
+                if list[i]["encoderLeds"] != nil || layer.encoderLeds.joined().contains(where: { $0 != "___t___" }) {
+                    list[i]["encoderLeds"] = layer.encoderLeds
+                }
+            }
+            root["layers"] = list
+            try LayerFile.format(root).write(to: url, options: .atomic)
+        }
+        reloadIfChanged()
+    }
+
+    /// Names this Mac as the keyboard's home base in layers.json (homeBase); the host pushes it, and the Mac that was the
+    /// home base turns away on its next sync.
+    func claimHomeBase(name: String, id: String) throws {
+        guard source == .layerFile, let url = HomeBase.layersFile, !doc.isEmpty else { return }
+        var root = doc
+        root["homeBase"] = ["name": name, "id": id]
+        try LayerFile.format(root).write(to: url, options: .atomic)
+        reloadIfChanged()
+    }
+
+    /// The overlay's save: each edited layer's cells that differ from the factory layer, replacing what the overlay
+    /// had for it (a cell back to its factory value is dropped). The keymap's own names the cells use go in `defines`,
+    /// so the host can build them.
+    private func saveOverlay(_ edited: [String: BaseLayer]) throws {
+        guard let overlayFile else { throw BadFile(errorDescription: "No place for \(Self.overlayName).") }
         var cells = overlayCells
         for (name, layer) in edited {
             guard let base = factory.first(where: { $0.name == name }), !base.host else { continue }
@@ -238,12 +386,20 @@ final class BaseLayers {
         let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
         try FileManager.default.createDirectory(at: overlayFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: overlayFile, options: .atomic)
-        reloadIfChanged()
     }
 
-    /// How many cells the overlay sets on a layer.
+    /// How many cells of a layer differ from the factory layer.
     func changeCount(_ name: String) -> Int {
-        overlayCells.keys.filter { $0.hasPrefix(name + ".") }.count
+        guard let layer = layers.first(where: { $0.name == name }), let base = factory.first(where: { $0.name == name }) else { return 0 }
+        return Self.differences(layer, base).count
+    }
+
+    /// The text that names this Mac's layers, for the board's note.
+    var sourceNote: String {
+        switch source {
+        case .overlay: return "the firmware's layout with your changes"
+        case .layerFile: return HomeBase.isOn ? "the repo's layers.json" : "the keyboard's layers.json"
+        }
     }
 
     static func parse(_ data: Data) throws -> [BaseLayer] {
@@ -295,6 +451,19 @@ struct LedColours {
     init(defines: [String: String]) {
         self.defines = defines
         names = []
+    }
+
+    /// From the keyboard's layer-names.json: each colour as `[h, s]`, in the file's order.
+    init(names file: [String: Any]) {
+        var defines: [String: String] = [:]
+        var names: [String] = []
+        for colour in file["colours"] as? [[String: Any]] ?? [] {
+            guard let name = colour["name"] as? String, let v = colour["values"] as? [Int], v.count >= 2 else { continue }
+            defines[name] = "{\(v[0]), \(v[1]), 255}"
+            names.append(name)
+        }
+        self.defines = defines
+        self.names = names
     }
 
     init(repo: URL) {
@@ -381,6 +550,14 @@ struct KeymapNames {
     init(entries: [(name: String, detail: String)] = []) {
         self.entries = entries
         defines = [:]
+    }
+
+    /// From the keyboard's layer-names.json, which gen-layers.py writes the way init(repo:) reads the headers.
+    init(names file: [String: Any]) {
+        entries = (file["keycodes"] as? [[String: Any]] ?? []).compactMap { k in
+            (k["name"] as? String).map { ($0, k["detail"] as? String ?? "") }
+        }
+        defines = file["defines"] as? [String: String] ?? [:]
     }
 
     init(repo: URL) {

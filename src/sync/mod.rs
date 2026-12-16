@@ -1147,6 +1147,8 @@ impl Worker {
             "home_base": self.home.home,
             "layers_path": self.store.local_path(LAYERS_FILE).to_string_lossy(),
             "factory_not_taken": self.layers.not_taken,
+            // the keyboard's layers.json the last layers.bin was built from, by crc-32, for the app's "on the keyboard"
+            "built_from": self.layers.built_from.map(|b| format!("{:08x}", b.0)),
         });
         if self.layers.status.as_ref() == Some(&status) {
             return;

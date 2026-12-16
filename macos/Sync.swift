@@ -234,6 +234,7 @@ final class SyncMonitor {
         case "synced": lines = ["Keyboard backup: up to date (\(time))"]
         case "pulled": lines = ["Keyboard backup: pulled \(s.detail) (\(time))"]
         case "conflict": lines = ["Keyboard backup: needs a decision"]
+        case "incoming": lines = ["Keyboard backup: the keyboard's layers are newer; answer in the Keyboard tab"]
         case "no-storage": lines = ["Keyboard backup: no storage on the keyboard"]
         case "offline": lines = ["Keyboard backup: keyboard not answering"]
         default: lines = ["Keyboard backup: error, \(s.detail)"]

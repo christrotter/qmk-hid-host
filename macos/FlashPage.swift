@@ -211,7 +211,9 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     // MARK: checks and the report
 
     private func refreshChecks() {
-        if let problem = FirmwareRepo.problem {
+        if !HomeBase.isOn {
+            note.stringValue = "This Mac is away: building and flashing are for the home base, the Mac with the firmware repo (Settings)."
+        } else if let problem = FirmwareRepo.problem {
             note.stringValue = problem
         } else if historyDir == nil {
             note.stringValue = "Can't find the firmware history: build.sh sets no USERSPACE_DIR"
@@ -247,9 +249,9 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         if let c = confirming, busy || c.build != selected?.name { confirming = nil } // another build picked, or something started
         let warns = checks.contains { $0.result == .warn }, fails = checks.contains { $0.result == .fail }
         acknowledge.isHidden = !warns || busy
-        flashButton.isEnabled = !busy && confirming == nil && selected != nil && !fails && (!warns || acknowledge.state == .on)
+        flashButton.isEnabled = !busy && confirming == nil && selected != nil && !fails && (!warns || acknowledge.state == .on) && HomeBase.isOn
         flashButton.wantsAttention = flashButton.isEnabled
-        buildButton.isEnabled = !busy && FirmwareRepo.problem == nil
+        buildButton.isEnabled = !busy && FirmwareRepo.problem == nil && HomeBase.isOn
         keepButton.isEnabled = !busy && selected != nil && selected?.knownGood == false
         trashButton.isEnabled = !busy && selected != nil
         let phase = run?.phase

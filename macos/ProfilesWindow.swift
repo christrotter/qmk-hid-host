@@ -213,9 +213,16 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let layerSave = ThemedButton(title: "Save Layers", target: nil, action: nil)
     private let layerDiscard = ThemedButton(title: "Discard Changes", target: nil, action: nil)
     private let layerReset = ThemedButton(title: "Reset Layer", target: nil, action: nil)
-    // the host's layers-status.json: what the keyboard did with the overlay; read every 2 s while a base layer shows
+    // the host's layers-status.json: what the keyboard did with the layers; read every 2 s while the tab shows, with
+    // sync-status.json for the band, and the layer files reread if they changed
     private var layerStatus: [String: Any] = [:]
+    private var syncStatus: [String: Any] = [:]
     private var layerStatusTimer: Timer?
+    // across the top of the tab, under the search: the home base question, the keyboard's changes waiting to come into
+    // the repo, another Mac named as the home base, or this Mac handed over (layers-on-keyboard.md, "Home base and away")
+    private let band = NoticeBand()
+    private var bandShowing: Band = .none
+    private var laterIncoming: String? // the incoming changes Later was clicked for; shown again when they change
     private var profileViews: [NSView] = [] // the editor, and the save section's message and buttons
     private let layerBar = NSStackView() // the layer's message and buttons, in the save section in place of the profile's
     private var split: NSSplitView?
@@ -284,7 +291,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         buildIfNeeded()
         if loadedAt == nil || (file.modified != loadedAt && !hasUnsavedChanges) { reloadFromFile() }
         reloadLayers()
-        followLayerStatus(!layerPage.isHidden)
+        followLayerStatus(true)
     }
 
     func didShow() {
@@ -456,15 +463,20 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         split.addArrangedSubview(sidebar)
         split.addArrangedSubview(right)
         split.setHoldingPriority(.init(260), forSubviewAt: 0)
+        band.onButton = { [weak self] index in self?.bandClicked(index) }
+        let header = NSStackView(views: [topBar, band])
+        header.orientation = .vertical
+        header.alignment = .width
+        header.spacing = 0
         let root = NSView()
-        for v in [topBar, split, rule, bottom] as [NSView] {
+        for v in [header, split, rule, bottom] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
             v.leadingAnchor.constraint(equalTo: root.leadingAnchor).isActive = true
             v.trailingAnchor.constraint(equalTo: root.trailingAnchor).isActive = true
         }
-        topBar.topAnchor.constraint(equalTo: root.topAnchor).isActive = true
-        split.topAnchor.constraint(equalTo: topBar.bottomAnchor).isActive = true
+        header.topAnchor.constraint(equalTo: root.topAnchor).isActive = true
+        split.topAnchor.constraint(equalTo: header.bottomAnchor).isActive = true
         rule.topAnchor.constraint(equalTo: split.bottomAnchor).isActive = true
         bottom.topAnchor.constraint(equalTo: rule.bottomAnchor).isActive = true
         bottom.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
@@ -515,6 +527,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         // editing: a click (or Return on the focused part) opens its editor; the bar along the bottom saves
         layerBoard.onEdit = { [weak self] target, name, rect in
             guard let self, let layer = self.shownBaseLayer else { return }
+            if let why = self.cantEditLayers {
+                self.sayLayers(why, problem: true)
+                return
+            }
             self.layerBoard.openPart = name
             self.layerEditor.open(layer: layer.name, target: target, name: name, at: rect, of: self.layerBoard)
         }
@@ -526,13 +542,13 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerSave.target = self
         layerSave.action = #selector(saveLayersClicked)
         layerSave.isPrimary = true
-        layerSave.toolTip = "Save your layer changes to layers-overlay.json; the host puts them on the keyboard, no flashing  ⌘S"
+        layerSave.toolTip = "Save your layer changes; the host puts them on the keyboard, no flashing  ⌘S"
         layerDiscard.target = self
         layerDiscard.action = #selector(discardLayers)
         layerDiscard.toolTip = "Throw away the unsaved layer changes  ⌘."
         layerReset.target = self
         layerReset.action = #selector(resetLayer)
-        layerReset.toolTip = "Put this layer back to the firmware's compiled layout (layers.json); Save Layers to put that on the keyboard"
+        layerReset.toolTip = "Put this layer back to the factory layout the keyboard's firmware was built with; Save Layers to put that on the keyboard"
         layerMessage.textColor = Theme.secondaryText
         layerMessage.lineBreakMode = .byTruncatingTail
         layerMessage.setContentCompressionResistancePriority(.init(1), for: .horizontal)
@@ -594,7 +610,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if layerMessageIsProblem { return } // a save's result or problem stays until the next change
         let edited = layerDrafts.keys.sorted().map { $0.hasPrefix("_") ? String($0.dropFirst()) : $0 }
         if layersStale {
-            sayLayers("layers.json or layers-overlay.json changed on disk under your changes. Discard them to load it.", problem: true)
+            sayLayers("The layers changed on disk under your changes. Discard them to load the new ones.", problem: true)
         } else if dirty {
             sayLayers("Unsaved changes on \(edited.joined(separator: ", ")).", problem: false)
         } else {
@@ -603,47 +619,92 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
-    /// What the keyboard is doing with the saved changes, from the host's layers-status.json.
+    /// What the keyboard is doing with the saved layers, from the host's layers-status.json.
     private func keyboardLayerStatus() -> (String, Bool) {
+        if let why = cantEditLayers { return (why, false) }
         let saved = layers.layers.reduce(0) { $0 + layers.changeCount($1.name) }
-        let overlay = file.url.deletingLastPathComponent().appendingPathComponent(BaseLayers.overlayName)
-        let savedAt = ((try? FileManager.default.attributesOfItem(atPath: overlay.path))?[.modificationDate] as? Date)
-            .map { Int($0.timeIntervalSince1970) } ?? 0
-        let builtFrom = layerStatus["source_mtime"] as? Int ?? 0
         let applied = layerStatus["applied"] as? Int ?? 0
         let errors = layerStatus["errors"] as? [String] ?? []
         let changes = { (n: Int) in n == 1 ? "1 change" : "\(n) changes" }
-        if saved == 0, savedAt == 0 { return ("No changes from the factory layout.", false) }
-        if savedAt > builtFrom { return ("Saved. Waiting for the host to put it on the keyboard (is it running?).", false) }
+        let fromFactory = saved == 0 ? "the factory layout" : "\(changes(saved)) from the factory layout"
         var text: String
         var problem = false
-        switch layerStatus["keyboard"] as? String {
-        case "applied": text = saved == 0 ? "The factory layout, on the keyboard." : "On the keyboard: \(changes(applied)) from the factory layout."
-        case "pending": text = "On the keyboard once every key is up."
-        case "none": text = saved == 0 ? "The factory layout, on the keyboard." : "Not on the keyboard yet."
-        case "other-firmware": text = "The keyboard's firmware changed; the host is building your changes for it again."
-        case "damaged": text = "The keyboard couldn't read your changes, so it's using the factory layout; the host sends them once more."; problem = true
-        case "refused":
-            text = "The keyboard refused your changes: no key would be QK_BOOT or reach _MGMT. It's using the factory layout."; problem = true
-        case "safe-start": text = "Safe start: the keyboard is ignoring your changes until it's plugged in again."; problem = true
-        case "unsupported": text = "Saved, but the keyboard's firmware is older than 5.11.0, so it can't use them yet."; problem = true
-        case "offline": text = "Saved. On the keyboard when one connects."
-        default: text = "Saved."
+        if layers.source == .layerFile {
+            // on the keyboard once the host has built layers.bin from the layers.json this Mac has
+            let mine = layers.savedURL.flatMap { try? Data(contentsOf: $0) }.map { String(format: "%08x", LayerFile.crc32($0)) }
+            if let mine, layerStatus["built_from"] as? String != mine, layerStatus["keyboard"] as? String != "offline" {
+                return ("Saved: \(fromFactory). Waiting for the host to put it on the keyboard (is it running?).", false)
+            }
+            switch layerStatus["keyboard"] as? String {
+            case "applied": text = "On the keyboard: \(fromFactory)."
+            case "pending": text = "On the keyboard once every key is up."
+            case "stale", "none": text = "Not on the keyboard yet: the host is building it."
+            case "other-firmware": text = "The keyboard's firmware changed; the host is building the layers for it again."
+            case "damaged": text = "The keyboard couldn't read its layers, so it's using the factory layout; the host sends them once more."; problem = true
+            case "refused":
+                text = "The keyboard refused these layers: no key would be QK_BOOT or reach _MGMT. It's using the factory layout."; problem = true
+            case "safe-start": text = "Safe start: the keyboard is using the factory layout until it's plugged in again."; problem = true
+            case "offline": text = HomeBase.isOn ? "Saved: \(fromFactory). On the keyboard when it connects." : "The keyboard's layers, as last seen."
+            default: text = "Saved: \(fromFactory)."
+            }
+            if let notTaken = layerStatus["factory_not_taken"] as? [String], let first = notTaken.first {
+                text += " \(notTaken.count == 1 ? "1 change" : "\(notTaken.count) changes") in the new firmware's factory layout not taken, "
+                    + "because you'd changed \(notTaken.count == 1 ? "that key" : "those keys") (\(first)\(notTaken.count > 1 ? ", …" : "")): Use Factory takes one."
+            }
+        } else {
+            let overlay = file.url.deletingLastPathComponent().appendingPathComponent(BaseLayers.overlayName)
+            let savedAt = ((try? FileManager.default.attributesOfItem(atPath: overlay.path))?[.modificationDate] as? Date)
+                .map { Int($0.timeIntervalSince1970) } ?? 0
+            let builtFrom = layerStatus["source_mtime"] as? Int ?? 0
+            if saved == 0, savedAt == 0 { return ("No changes from the factory layout.", false) }
+            if savedAt > builtFrom { return ("Saved. Waiting for the host to put it on the keyboard (is it running?).", false) }
+            switch layerStatus["keyboard"] as? String {
+            case "applied": text = saved == 0 ? "The factory layout, on the keyboard." : "On the keyboard: \(changes(applied)) from the factory layout."
+            case "pending": text = "On the keyboard once every key is up."
+            case "none": text = saved == 0 ? "The factory layout, on the keyboard." : "Not on the keyboard yet."
+            case "other-firmware": text = "The keyboard's firmware changed; the host is building your changes for it again."
+            case "damaged": text = "The keyboard couldn't read your changes, so it's using the factory layout; the host sends them once more."; problem = true
+            case "refused":
+                text = "The keyboard refused your changes: no key would be QK_BOOT or reach _MGMT. It's using the factory layout."; problem = true
+            case "safe-start": text = "Safe start: the keyboard is ignoring your changes until it's plugged in again."; problem = true
+            case "unsupported": text = "Saved, but the keyboard's firmware is older than 5.11.0, so it can't use them yet."; problem = true
+            case "offline": text = "Saved. On the keyboard when one connects."
+            default: text = "Saved."
+            }
         }
         if let first = errors.first {
-            text += " \(errors.count == 1 ? "1 change" : "\(errors.count) changes") left out: \(first)"
+            text += " \(errors.count == 1 ? "1 key" : "\(errors.count) keys") left out: \(first)"
             problem = true
         }
         return (text, problem)
     }
 
-    /// Rereads the host's layers-status.json; the bar follows it.
+    /// Why the base layers can't be changed on this Mac now, or nil: away without the keyboard, or while the keyboard's
+    /// newer layers wait for an answer.
+    private var cantEditLayers: String? {
+        guard layers.source == .layerFile, layers.problem == nil else { return nil }
+        if syncStatus["incoming"] is [String: Any] { return "Answer the keyboard's changes above first: saves wait until then." }
+        if !HomeBase.isOn, ["offline", nil].contains(layerStatus["keyboard"] as? String) {
+            return "Connect the keyboard to change its layers: this Mac is away, so they're saved on the keyboard."
+        }
+        return nil
+    }
+
+    /// Rereads the host's layers-status.json and sync-status.json, and the layer files if they changed; the bar and the
+    /// band follow them.
     private func readLayerStatus() {
-        let url = file.url.deletingLastPathComponent().appendingPathComponent("layers-status.json")
-        let status = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-        guard !NSDictionary(dictionary: status).isEqual(to: layerStatus) else { return }
+        let dir = file.url.deletingLastPathComponent()
+        let read = { (name: String) in
+            (try? Data(contentsOf: dir.appendingPathComponent(name))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        }
+        reloadLayers()
+        let status = read("layers-status.json"), sync = read("sync-status.json")
+        let changed = !NSDictionary(dictionary: status).isEqual(to: layerStatus) || !NSDictionary(dictionary: sync).isEqual(to: syncStatus)
         layerStatus = status
-        if !layerMessageIsProblem { updateLayerBar() }
+        syncStatus = sync
+        claimHomeBaseIfNone()
+        updateBand()
+        if changed, !layerMessageIsProblem { updateLayerBar() }
     }
 
     private func followLayerStatus(_ on: Bool) {
@@ -652,6 +713,125 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard on else { return }
         readLayerStatus()
         layerStatusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.readLayerStatus() }
+    }
+
+    // MARK: the band
+
+    private enum Band: Equatable {
+        case none
+        case ask // no repo found and the switch never set: will you make firmware changes here?
+        case handedOver(name: String, at: String)
+        case incoming(key: String)
+        case rival(name: String) // the switch is on and layers.json names another Mac as the home base
+    }
+
+    private static let handoverSeenKey = "homeBaseHandoverSeen"
+
+    private var incoming: [String: Any]? { syncStatus["incoming"] as? [String: Any] }
+
+    /// What the band should say now.
+    private func currentBand() -> Band {
+        if !HomeBase.decided, FirmwareRepo.problem != nil { return .ask }
+        if let h = HomeBase.handedOver, UserDefaults.standard.string(forKey: Self.handoverSeenKey) != h.at { return .handedOver(name: h.name, at: h.at) }
+        if let incoming {
+            let key = "\(incoming["writer"] ?? "") \((incoming["cells"] as? [String])?.joined(separator: ",") ?? "")"
+            if key != laterIncoming { return .incoming(key: key) }
+        }
+        if HomeBase.isOn, layers.source == .layerFile, let theirs = layers.homeBase, let me = HomeBase.me, theirs.id != me.id {
+            return .rival(name: theirs.name)
+        }
+        return .none
+    }
+
+    private func updateBand() {
+        let now = currentBand()
+        guard now != bandShowing else { return }
+        bandShowing = now
+        switch now {
+        case .none:
+            band.isHidden = true
+            return
+        case .ask:
+            band.show("Will you make firmware changes on this Mac? If you will, choose your qmk_firmware folder, and layer changes go into its "
+                      + "layers.json. If not, this Mac uses the keyboard's own layers and saves changes to the keyboard.",
+                      buttons: ["Yes, Choose the Repo…", "No, Use the Keyboard's"])
+        case .handedOver(let name, let at):
+            let day = at.prefix(10)
+            band.show("\(name) became this keyboard's home base\(day.isEmpty ? "" : " on \(day)"); this Mac is away now, and its repo isn't changed any more.",
+                      buttons: ["OK"])
+        case .incoming:
+            let writer = incoming?["writer"] as? String ?? "Another Mac"
+            let cells = (incoming?["cells"] as? [String])?.count ?? 0
+            let on = (incoming?["layers"] as? [String] ?? []).map { $0.hasPrefix("_") ? String($0.dropFirst()) : $0 }
+            let where_ = on.isEmpty ? "" : " on " + (on.count == 1 ? on[0] : on.dropLast().joined(separator: ", ") + " and " + on.last!)
+            let n = cells == 1 ? "1 key" : "\(cells) keys"
+            let text = writer == "firmware"
+                ? "The keyboard's layers were reset to the factory layout: \(n)\(where_) differ from the repo's layers.json. Bring the reset into layers.json, or put the repo's layers back on the keyboard?"
+                : "\(writer) changed \(n)\(where_) while you were away. Bring them into layers.json?"
+            band.show(text, buttons: ["Bring Them In", "Keep the Repo's", "Later"])
+        case .rival(let name):
+            band.show("\(name) is this keyboard's home base. Two home bases each write changes into their own repo, and the repos drift apart.",
+                      buttons: ["Make This Mac the Home Base", "Keep This Mac Away"])
+        }
+        band.isHidden = false
+    }
+
+    private func bandClicked(_ index: Int) {
+        let dir = file.url.deletingLastPathComponent()
+        switch bandShowing {
+        case .none: break
+        case .ask:
+            if index == 0 {
+                chooseRepo()
+                return
+            }
+            HomeBase.set(false)
+        case .handedOver(_, let at):
+            UserDefaults.standard.set(at, forKey: Self.handoverSeenKey)
+        case .incoming(let key):
+            if index == 2 {
+                laterIncoming = key
+            } else {
+                let keep = index == 0 ? ["(bring in)"] : [String]()
+                let decision: [String: Any] = ["file": "layers.json", "keep_keyboard": keep]
+                if let data = try? JSONSerialization.data(withJSONObject: decision) {
+                    try? data.write(to: dir.appendingPathComponent("sync-decision.json"), options: .atomic)
+                }
+                band.say(index == 0 ? "Bringing them in…" : "Putting the repo's layers back on the keyboard…")
+                return
+            }
+        case .rival:
+            if index == 0, let me = HomeBase.me {
+                do { try layers.claimHomeBase(name: me.name, id: me.id) } catch { sayLayers("Not saved: \(error.localizedDescription)", problem: true) }
+            } else {
+                HomeBase.set(false)
+            }
+        }
+        reloadLayers()
+        updateBand()
+    }
+
+    /// The first time: the qmk_firmware folder, and the switch on.
+    private func chooseRepo() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.message = "Choose your qmk_firmware folder"
+        guard let window = root?.window else { return }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            FirmwareRepo.url = url
+            HomeBase.set(true)
+            self?.reloadLayers()
+            self?.updateBand()
+        }
+    }
+
+    /// At home base, with no Mac named in layers.json yet, this one is: the first Mac to be the home base writes it.
+    private func claimHomeBaseIfNone() {
+        guard HomeBase.isOn, layers.source == .layerFile, layers.problem == nil, layers.homeBase == nil, layerDrafts.isEmpty,
+              incoming == nil, let me = HomeBase.me else { return }
+        try? layers.claimHomeBase(name: me.name, id: me.id)
     }
 
     /// The shown layer back to the firmware's compiled one, as an unsaved change.
@@ -682,6 +862,13 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             updateLayerBar()
             return false
         }
+        if let why = cantEditLayers {
+            laterIncoming = nil // Later hid the band; the question comes back with the refusal
+            updateBand()
+            sayLayers("Not saved. \(why)", problem: true)
+            layerMessageIsProblem = true
+            return false
+        }
         let all = layers.layers.map { layerDrafts[$0.name] ?? $0 }.filter { !$0.host }
         let cells = all.flatMap { $0.keys + $0.encoders.flatMap { $0 } }
         var missing: [String] = []
@@ -694,7 +881,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             return false
         }
         do {
-            try layers.save(layerDrafts, keymap: layerEditor.keymap)
+            try layers.save(layerDrafts)
         } catch {
             sayLayers("Not saved: \(error.localizedDescription)", problem: true)
             layerMessageIsProblem = true
@@ -727,14 +914,14 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// Rereads layers.json if it (or the repo setting) changed, and refreshes the list's base layers and the page.
     private func reloadLayers() {
         guard root != nil else { return }
-        layers.overlayFile = file.url.deletingLastPathComponent().appendingPathComponent(BaseLayers.overlayName)
+        layers.configDir = file.url.deletingLastPathComponent()
         let changed = layers.reloadIfChanged()
         let names = layers.layers.isEmpty ? [Self.appLayer] : layers.layers.map(\.name)
 
         if changed { forms.values.forEach { $0.bottomLayer = layers.layers.first { !$0.host } } }
         if changed, !layerDrafts.isEmpty { layersStale = true }
-        if changed, let repo = FirmwareRepo.url {
-            layerEditor.keymap = KeymapNames(repo: repo)
+        if changed {
+            layerEditor.keymap = layers.keymap
             layerEditor.colours = layers.colours
         }
         if changed || !names.contains(shownLayer) { showLayer(names.contains(shownLayer) ? shownLayer : Self.appLayer) }
@@ -755,7 +942,6 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         profileViews.forEach { $0.isHidden = !isApp }
         layerPage.isHidden = isApp
         layerBar.isHidden = isApp
-        followLayerStatus(!isApp)
         if !isApp { selectShownRow() } // a profile's row is selected by select(), which follows
         guard let layer, !isApp else { return }
         layerBoard.colours = layers.colours
@@ -764,7 +950,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerBoard.shown = layerDrafts[layer.name] ?? layer
         layerBoard.changed = layers.isChanged(layerBoard.shown!, from: layers.factory.first { $0.name == layer.name })
         let below = layerBoard.below.flatMap { $0.name == layer.name ? nil : $0.title }
-        layerNote.stringValue = "\(layer.title): the firmware's layout with your changes, marked with a dot. Click a key, dpad or encoder to change it."
+        layerNote.stringValue = "\(layer.title): \(layers.sourceNote), changes from the factory layout marked with a dot. Click a key, dpad or encoder to change it."
             + (below.map { " Faint labels are transparent keys, showing \($0)'s." } ?? "")
         updateLayerBar()
     }
@@ -1301,4 +1487,70 @@ func profilesProblem(_ text: String) -> String? {
 /// A view whose origin is at the top-left, for a scroll view's document.
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
+}
+
+/// A band across the top of the Keyboard tab: a line of text and its buttons, on the panel colour between two rules.
+final class NoticeBand: NSView {
+    var onButton: ((Int) -> Void)?
+    private let text = NSTextField(wrappingLabelWithString: "")
+    private let buttons = NSStackView()
+    private let row = NSStackView()
+
+    init() {
+        super.init(frame: .zero)
+        isHidden = true
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        row.edgeInsets = NSEdgeInsets(top: 8, left: Theme.windowInset, bottom: 8, right: Theme.windowInset)
+        buttons.spacing = 8
+        text.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        text.setContentHuggingPriority(.init(1), for: .horizontal)
+        buttons.setContentCompressionResistancePriority(.required, for: .horizontal)
+        row.addArrangedSubview(text)
+        row.addArrangedSubview(buttons)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: topAnchor),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ message: String, buttons titles: [String]) {
+        text.stringValue = message
+        text.font = Theme.label
+        text.textColor = Theme.text
+        buttons.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for (i, title) in titles.enumerated() {
+            let b = ThemedButton(title: title, target: self, action: #selector(clicked(_:)))
+            b.tag = i
+            b.isPrimary = i == 0
+            buttons.addArrangedSubview(b)
+        }
+        needsDisplay = true
+    }
+
+    /// Replaces the buttons with a note, until the next show.
+    func say(_ note: String) {
+        buttons.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let label = NSTextField(labelWithString: note)
+        label.font = Theme.label
+        label.textColor = Theme.secondaryText
+        buttons.addArrangedSubview(label)
+    }
+
+    @objc private func clicked(_ sender: NSButton) { onButton?(sender.tag) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Theme.panelBackground.setFill()
+        bounds.fill()
+        Theme.line.setFill()
+        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+    }
 }

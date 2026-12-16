@@ -1,0 +1,92 @@
+import Foundation
+
+// layers.json as gen-layers.py's --format writes it (canonical_json), and the host's layer_file.rs (format): one row per
+// line, so a change to a key is a one-line diff in the repo. Keep the three in step. No AppKit, so it can be checked on
+// its own against the repo's file.
+
+enum LayerFile {
+    /// A layer's parts in the file's order.
+    static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds"]
+
+    /// A string as Python's json.dumps writes it (ensure_ascii).
+    static func pyString(_ s: String) -> String {
+        var out = "\""
+        for unit in s.unicodeScalars {
+            switch unit {
+            case "\"": out += "\\\""
+            case "\\": out += "\\\\"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            case "\t": out += "\\t"
+            case "\u{08}": out += "\\b"
+            case "\u{0c}": out += "\\f"
+            case _ where unit.value < 0x20 || unit.value > 0x7e:
+                for u in String(unit).utf16 { out += String(format: "\\u%04x", u) }
+            default: out.unicodeScalars.append(unit)
+            }
+        }
+        return out + "\""
+    }
+
+    /// Any JSON value as json.dumps writes it with its default separators.
+    static func pyValue(_ v: Any) -> String {
+        switch v {
+        case let s as String: return pyString(s)
+        case let a as [Any]: return "[" + a.map(pyValue).joined(separator: ", ") + "]"
+        case let n as NSNumber:
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
+            return n.stringValue
+        default: return "null"
+        }
+    }
+
+    /// The whole file, from its JSON (JSONSerialization's), homeBase as name then id.
+    static func format(_ root: [String: Any]) -> Data {
+        var lines = ["{", "  \"version\": \((root["version"] as? Int) ?? 1),"]
+        if let home = root["homeBase"] as? [String: Any] {
+            let fields = ["name", "id"].compactMap { k in home[k].map { "\(pyString(k)): \(pyValue($0))" } }
+            lines.append("  \"homeBase\": {\(fields.joined(separator: ", "))},")
+        }
+        lines.append("  \"layers\": [")
+        let list = root["layers"] as? [[String: Any]] ?? []
+        for (i, layer) in list.enumerated() {
+            var fields = ["\"name\": \(pyString(layer["name"] as? String ?? ""))"]
+            if layer["host"] as? Bool == true {
+                fields.append("\"host\": true")
+            } else {
+                for part in parts {
+                    guard let rows = layer[part] as? [Any] else { continue }
+                    let inner = rows.map { "        " + pyValue($0) }.joined(separator: ",\n")
+                    fields.append("\"\(part)\": [\n\(inner)\n      ]")
+                }
+            }
+            lines.append("    {\n      " + fields.joined(separator: ",\n      ") + "\n    }" + (i + 1 < list.count ? "," : ""))
+        }
+        lines += ["  ]", "}", ""]
+        return Data(lines.joined(separator: "\n").utf8)
+    }
+
+    /// A flat list of cells as rows of the given lengths.
+    static func rows(_ cells: [String], _ lengths: [Int]) -> [[String]] {
+        var out: [[String]] = []
+        var at = 0
+        for n in lengths {
+            out.append(Array(cells[at..<min(at + n, cells.count)]))
+            at += n
+        }
+        return out
+    }
+
+    private static let table: [UInt32] = (0..<256).map { i in
+        var c = UInt32(i)
+        for _ in 0..<8 { c = c & 1 != 0 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 }
+        return c
+    }
+
+    /// crc-32 as zlib, the keyboard and the host take it: what the host's layers-status.json names a layers.json by.
+    static func crc32(_ data: Data) -> UInt32 {
+        var c: UInt32 = 0xFFFF_FFFF
+        for b in data { c = table[Int((c ^ UInt32(b)) & 0xFF)] ^ (c >> 8) }
+        return c ^ 0xFFFF_FFFF
+    }
+}
