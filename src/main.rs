@@ -8,6 +8,7 @@ mod data_type;
 mod firmware;
 mod ident;
 mod keyboard;
+mod layer_file;
 mod layers;
 mod profiles;
 mod providers;

@@ -41,7 +41,7 @@ pub struct Merged {
 
 // three-way merge of one json object's keys: a key changed on one side takes that side; changed the same way on both is
 // fine; changed differently on both is a conflict
-fn merge_keys(base: &Map<String, Value>, local: &Map<String, Value>, keyboard: &Map<String, Value>, out: &mut Map<String, Value>, conflicts: &mut Vec<Conflict>) {
+pub(crate) fn merge_keys(base: &Map<String, Value>, local: &Map<String, Value>, keyboard: &Map<String, Value>, out: &mut Map<String, Value>, conflicts: &mut Vec<Conflict>) {
     let mut names: Vec<&String> = local.keys().chain(keyboard.keys()).chain(base.keys()).collect();
     names.sort();
     names.dedup();
@@ -166,6 +166,59 @@ pub fn resolve_overlay(merged: &mut Value, conflicts: &[Conflict], keep_keyboard
     }
 }
 
+// layers.json: merged per cell (layer_file::cells), its other top-level fields (version, homeBase) as wholes. The
+// layers are this Mac's list, with any the keyboard's copy has and this Mac's doesn't added after them. A conflict is
+// named by its cell ("_NAV.keys.3.4"), or "(key)" for a top-level one. The caller passes the factory file as the base
+// when there's none yet, so a first sync only asks about cells both sides changed from the defaults
+pub fn merge_layers(base: Option<&Value>, local: &Value, keyboard: &Value) -> Merged {
+    use crate::layer_file::{cells, with_cells};
+    let empty = Value::Object(Map::new());
+    let base = base.unwrap_or(&empty);
+    let mut conflicts = Vec::new();
+    let strip = |v: &Value| {
+        let mut m = object(v);
+        m.remove("layers");
+        m
+    };
+    let mut top = Map::new();
+    merge_keys(&strip(base), &strip(local), &strip(keyboard), &mut top, &mut conflicts);
+    for c in conflicts.iter_mut() {
+        c.name = format!("({})", c.name);
+    }
+    let mut layers: Vec<Value> = local.get("layers").and_then(|l| l.as_array()).cloned().unwrap_or_default();
+    let name = |l: &Value| l.get("name").and_then(|n| n.as_str()).map(str::to_string);
+    for l in keyboard.get("layers").and_then(|l| l.as_array()).into_iter().flatten() {
+        if !layers.iter().any(|m| name(m) == name(l)) {
+            layers.push(l.clone());
+        }
+    }
+    top.insert("layers".to_string(), Value::Array(layers));
+    let as_map = |v: &Value| cells(v).into_iter().collect::<Map<String, Value>>();
+    let (mut out, mut found) = (Map::new(), Vec::new());
+    merge_keys(&as_map(base), &as_map(local), &as_map(keyboard), &mut out, &mut found);
+    conflicts.extend(found);
+    let (value, _) = with_cells(&Value::Object(top), &out.into_iter().collect());
+    Merged { value, conflicts }
+}
+
+// applies the user's choices to a layers.json merge, as resolve_overlay does for the overlay
+pub fn resolve_layers(merged: &mut Value, conflicts: &[Conflict], keep_keyboard: &dyn Fn(&str) -> bool) {
+    let mut cells = std::collections::BTreeMap::new();
+    for c in conflicts.iter().filter(|c| keep_keyboard(&c.name)) {
+        if let Some(top) = c.name.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
+            if let Some(map) = merged.as_object_mut() {
+                match &c.keyboard {
+                    Some(v) => map.insert(top.to_string(), v.clone()),
+                    None => map.remove(top),
+                };
+            }
+        } else if let Some(v) = &c.keyboard {
+            cells.insert(c.name.clone(), v.clone());
+        }
+    }
+    *merged = crate::layer_file::with_cells(merged, &cells).0;
+}
+
 // profiles-history.json: { name: [ { "savedAt": ..., "profile": {...} }, ... ] }, oldest first. Each entry is kept if
 // both sides have it, or if it's new on one side; one that the other side removed (Revert to Previous pops it) stays
 // gone. Never a conflict. Each list is then sorted by savedAt and cut to the newest `limit`
@@ -255,6 +308,32 @@ mod tests {
         let m = merge_profiles(None, &local, &keyboard);
         assert_eq!(m.conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["B"]);
         assert_eq!(m.value, profiles(&[("A", 1), ("B", 1), ("C", 1)]));
+    }
+
+    #[test]
+    fn layers_merge_per_cell() {
+        // a tiny layer: cells() reads only the cells it has, which is all this needs
+        let doc = |a: &str, b: &str, hb: Option<&str>| {
+            let mut d = json!({ "version": 1, "layers": [ { "name": "_NAV", "keys": [[a, b]] } ] });
+            if let Some(id) = hb {
+                d["homeBase"] = json!({ "name": "X", "id": id });
+            }
+            d
+        };
+        let base = doc("KC_A", "KC_B", None);
+        // each side changed a different cell, and only the keyboard's copy names a home base
+        let m = merge_layers(Some(&base), &doc("KC_1", "KC_B", None), &doc("KC_A", "KC_2", Some("k")));
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(m.value["layers"][0]["keys"][0], json!(["KC_1", "KC_2"]));
+        assert_eq!(m.value["homeBase"]["id"], json!("k"));
+        // the same cell changed differently: this Mac's side until the user decides
+        let mut m = merge_layers(Some(&base), &doc("KC_1", "KC_B", None), &doc("KC_9", "KC_B", None));
+        assert_eq!(m.conflicts.len(), 1);
+        assert_eq!(m.conflicts[0].name, "_NAV.keys.0.0");
+        assert_eq!(m.value["layers"][0]["keys"][0][0], json!("KC_1"));
+        let conflicts = m.conflicts.clone();
+        resolve_layers(&mut m.value, &conflicts, &|n| n == "_NAV.keys.0.0");
+        assert_eq!(m.value["layers"][0]["keys"][0][0], json!("KC_9"));
     }
 
     #[test]

@@ -23,11 +23,13 @@ use tokio::sync::broadcast;
 
 use crate::providers::_base::Provider;
 use client::{Client, Error, Meta};
+use crate::layer_file::{self, HomeBase, Names, FACTORY_FILE, LAYERS_FILE, NAMES_FILE};
 use crate::layers::{self, KeyboardLayers, LayersClient, KEYBOARD_FILE, OVERLAY_FILE, STATUS_FILE};
 use crate::firmware::FirmwareSync;
 use crate::profiles::CustomKeycodes;
-use merge::{decide, merge_history, merge_overlay, merge_profiles, resolve_overlay, resolve_profiles, Action, Conflict};
-use store::{ConflictView, Decision, Progress, PullInfo, Status, Store};
+use merge::{decide, merge_history, merge_layers, merge_overlay, merge_profiles, resolve_layers, resolve_overlay, resolve_profiles, Action, Conflict};
+use serde_json::Value;
+use store::{ConflictView, Decision, Incoming, Progress, PullInfo, Status, Store};
 
 pub use client::{crc32, FILES_TYPE};
 // for firmware.rs, which writes its status and backups the same way
@@ -39,8 +41,23 @@ pub(crate) fn now() -> String {
 
 // the host files that travel with the keyboard. Not the ones rebuilt from the keyboard or the apps
 // (keyboard-keycodes.json, shortcuts-cache.json, layers-status.json), wled-sleep.json (state of this Mac's WLED), or
-// backups. layers.bin is built from layers-overlay.json for the keyboard (layers_task), not synced
+// backups. layers.bin is built for the keyboard (layers_task), not synced. layers.json is synced too, with a keyboard
+// that has it (files()); layers-factory.json and layer-names.json are only pulled (pull_layer_names)
 const FILES: &[&str] = &["profiles.json", "profiles-history.json", "qmk-hid-host.json", OVERLAY_FILE];
+// the decision that takes the keyboard's newer layers.json into the repo at home base (store::Incoming)
+const BRING_IN: &str = "(bring in)";
+// the factory file this Mac had before the keyboard's last new one, the base of the factory merge
+const PREVIOUS_FACTORY: &str = "layers-factory.previous.json";
+
+// a keyboard with the layer file (firmware 5.18.0, _IDENT layers 3): layers.json is the source, layers.bin is built
+// from every cell of it, and the overlay is moved into it (layers-on-keyboard.md). An older one keeps the overlay
+fn layer_file_supported() -> bool {
+    matches!(crate::ident::IDENTS.support(crate::ident::LAYERS), crate::ident::Support::Has(v) if v >= 3)
+}
+
+fn parse(data: &[u8]) -> Option<Value> {
+    serde_json::from_slice(data).ok()
+}
 const PROFILES: &str = "profiles.json";
 const HISTORY: &str = "profiles-history.json";
 const HISTORY_LIMIT: usize = 5; // versions per profile; the menu-bar app's ProfileHistory.limit matches
@@ -102,6 +119,15 @@ struct Plan {
     action: Action,
 }
 
+// at home base, the keyboard's newer layers.json, waiting for Bring Them In
+struct Held {
+    local_crc: u32, // this Mac's copy when it was held; if it changes, the sync merges instead
+    keyboard: Vec<u8>,
+    meta: Meta,
+    cells: Vec<String>,
+    layers: Vec<String>,
+}
+
 // a merge waiting for the user
 struct Pending {
     file: String,
@@ -128,6 +154,13 @@ struct LayersSync {
     status: Option<serde_json::Value>,  // what layers-status.json says, without its time
     resent: Option<u32>,                // the build sent again because the keyboard said its copy was damaged, once per build
     resend: bool,                       // send the next build even if the keyboard's checksum matches it
+    // with the layer file: what layers.bin was last built from (the keyboard's layers.json, layer-names.json and the
+    // factory file, by checksum), and the build sent again because the keyboard lost or couldn't use it, once per build
+    built_from: Option<(u32, u32, u32)>,
+    resent_from: Option<(u32, u32, u32)>,
+    sent_at: Option<Instant>, // when layers.bin was last sent: the keyboard's status isn't taken as lost until it's had time
+    names_pulled: bool,     // the factory and names files were checked since the keyboard connected
+    not_taken: Vec<String>, // the last factory merge's changes not taken, because the layer file had changed those cells
 }
 
 impl LayersSync {
@@ -147,6 +180,11 @@ impl LayersSync {
             status: None,
             resent: None,
             resend: false,
+            built_from: None,
+            resent_from: None,
+            sent_at: None,
+            names_pulled: false,
+            not_taken: vec![],
         }
     }
 
@@ -157,6 +195,8 @@ impl LayersSync {
         self.built = None;
         self.info_at = None;
         self.retry_at = None;
+        self.built_from = None;
+        self.names_pulled = false;
     }
 }
 
@@ -171,6 +211,9 @@ struct Worker {
     retry_wait: Duration,        // the wait after the next failure
     seen: HashMap<String, (Option<u32>, Instant)>, // each file's checksum and when it was first seen that way
     pending: Option<Pending>,
+    held: Option<Held>,
+    home: HomeBase,
+    recheck: bool, // compare every file again after this pass (this Mac stopped being the home base mid-pass)
     last_pull: Option<PullInfo>,
     pass: Option<Progress>,                 // while a pass moves files: bytes moved by its finished transfers, and in all
     last_status: RefCell<(String, String)>, // written again without the progress when the pass ends
@@ -214,8 +257,20 @@ fn pretty(value: &serde_json::Value) -> Vec<u8> {
     serde_json::to_vec_pretty(value).unwrap_or_default()
 }
 
+// a merged file as it's written: layers.json as gen-layers.py lays it out, so the repo's diff is the cells that changed
+fn encode(file: &str, value: &Value) -> Vec<u8> {
+    if file == LAYERS_FILE {
+        layer_file::format(value)
+    } else {
+        pretty(value)
+    }
+}
+
 impl Worker {
-    fn new(client: Client, store: Store, layers: LayersSync, firmware: FirmwareSync) -> Self {
+    fn new(client: Client, mut store: Store, layers: LayersSync, firmware: FirmwareSync) -> Self {
+        let home = HomeBase::read(store.dir());
+        store.set_local_path(LAYERS_FILE, home.layers_path(store.dir()));
+        tracing::info!("layers: this Mac is {}; its layers.json is {}", if home.home { "the home base" } else { "away" }, store.local_path(LAYERS_FILE).display());
         Worker {
             client,
             layers,
@@ -227,6 +282,9 @@ impl Worker {
             retry_wait: RETRY_FIRST,
             seen: HashMap::new(),
             pending: None,
+            held: None,
+            home,
+            recheck: false,
             last_pull: None,
             pass: None,
             last_status: RefCell::new((String::new(), String::new())),
@@ -241,7 +299,14 @@ impl Worker {
     fn status_value(&self, state: &str, detail: String) -> Status {
         let conflicts = self.pending.as_ref().map(|p| self.conflict_views(p)).unwrap_or_default();
         let state = if conflicts.is_empty() { state } else { "conflict" };
-        Status { state: state.to_string(), detail, conflicts, last_pull: self.last_pull.clone(), progress: self.pass, ..Default::default() }
+        let incoming = self.held.as_ref().map(|h| Incoming {
+            file: LAYERS_FILE.to_string(),
+            writer: h.meta.writer.clone(),
+            mtime: h.meta.mtime,
+            cells: h.cells.clone(),
+            layers: h.layers.clone(),
+        });
+        Status { state: state.to_string(), detail, conflicts, last_pull: self.last_pull.clone(), progress: self.pass, incoming, ..Default::default() }
     }
 
     // a transfer finished: its bytes count towards the pass
@@ -287,6 +352,7 @@ impl Worker {
                 Ok(Event::Connected) => {
                     self.connected = true;
                     self.check_all = true;
+                    self.held = None; // asked again: the keyboard may have changed while it was away
                     self.retry_at = None;
                     self.retry_wait = RETRY_FIRST;
                 }
@@ -303,10 +369,49 @@ impl Worker {
         }
     }
 
+    // the synced files: FILES, and layers.json with a keyboard that keeps it
+    fn files(&self) -> Vec<&'static str> {
+        let mut files = FILES.to_vec();
+        if layer_file_supported() {
+            files.push(LAYERS_FILE);
+        }
+        files
+    }
+
+    // the home base switch, from home-base.json (layer_file::HomeBase): read every tick, so the app's switch applies
+    // without a restart. A change moves this Mac's layers.json and compares every file again
+    fn refresh_home_base(&mut self) {
+        let home = HomeBase::read(self.store.dir());
+        if home == self.home {
+            return;
+        }
+        self.switch_home_base(home);
+    }
+
+    fn switch_home_base(&mut self, home: HomeBase) {
+        let path = home.layers_path(self.store.dir());
+        tracing::info!("layers: this Mac is {} now; its layers.json is {}", if home.home { "the home base" } else { "away" }, path.display());
+        self.home = home;
+        self.store.set_local_path(LAYERS_FILE, path);
+        // away, the cache starts as the copy both sides had at the last sync, so an old cache isn't taken for an edit.
+        // (at home base the repo's file is this Mac's copy, edits and all)
+        if !self.home.home {
+            if let Some(base) = self.store.read_base(LAYERS_FILE) {
+                if let Err(e) = self.store.replace_local(LAYERS_FILE, &base, "away") {
+                    tracing::warn!("layers: couldn't write the away copy of {LAYERS_FILE}: {e}");
+                }
+            }
+        }
+        self.seen.remove(LAYERS_FILE);
+        self.held = None;
+        self.check_all = true;
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
+        self.refresh_home_base();
         // note when each file last changed here, for the debounce
-        for file in FILES {
+        for file in self.files() {
             let crc = self.store.read_local(file).map(|d| crc32(&d));
             let entry = self.seen.entry(file.to_string()).or_insert((crc, now));
             if entry.0 != crc {
@@ -370,12 +475,20 @@ impl Worker {
 
     fn work(&mut self, now: Instant) -> Result<(), Error> {
         if let Some(decision) = self.store.take_decision() {
-            self.apply_decision(decision)?;
+            if decision.file == LAYERS_FILE && self.held.is_some() {
+                self.bring_in(decision)?;
+            } else {
+                self.apply_decision(decision)?;
+            }
         }
-        let due: Vec<&str> = FILES
-            .iter()
-            .copied()
+        let due: Vec<&str> = self
+            .files()
+            .into_iter()
             .filter(|f| {
+                // held for Bring Them In: this Mac's saves wait until it's answered
+                if *f == LAYERS_FILE && self.held.is_some() && !self.check_all {
+                    return false;
+                }
                 let (crc, since) = self.seen.get(*f).cloned().unwrap_or((None, now));
                 // waiting for the user, unless this Mac's copy changed since (which starts the merge again)
                 if let Some(p) = self.pending.as_ref().filter(|p| p.file == *f) {
@@ -399,6 +512,10 @@ impl Worker {
                 return Err(Error::Status(5, "the keyboard's file system failed; see its config page".to_string()));
             }
             return Ok(());
+        }
+        // the firmware's own files first, so the factory file is there to merge layers.json against
+        if layer_file_supported() && (self.check_all || !self.layers.names_pulled) {
+            self.pull_layer_names()?;
         }
         // decide every file first, so the keyboard can be told up front how much is about to move: its fins show the
         // whole sync as one progress bar
@@ -433,7 +550,7 @@ impl Worker {
             self.end_sync(&result);
         }
         result?;
-        self.check_all = false;
+        self.check_all = std::mem::take(&mut self.recheck);
         tracing::debug!("sync: keyboard {} of {} KB used", info.used_kb, info.total_kb);
         Ok(())
     }
@@ -482,6 +599,8 @@ impl Worker {
                 self.stale(file, local_crc)?;
                 self.push(file, &local.unwrap())?
             }
+            // at home base the keyboard's newer layers.json waits for Bring Them In, unless another Mac took over
+            Action::Pull if file == LAYERS_FILE && self.home.home && local.is_some() => self.hold(local.unwrap(), meta.unwrap())?,
             Action::Pull => {
                 let meta = meta.unwrap();
                 let data = {
@@ -539,10 +658,19 @@ impl Worker {
 
     // both sides changed: merge what can be, push the result, and hold any conflicts for the user
     fn merge(&mut self, file: &str, local: Vec<u8>, keyboard: Vec<u8>, meta: Meta) -> Result<(), Error> {
-        let parse = |d: &[u8]| serde_json::from_slice::<serde_json::Value>(d).ok();
-        let base = self.store.read_base(file).and_then(|d| parse(&d));
+        let mut base = self.store.read_base(file).and_then(|d| parse(&d));
         let local_crc = crc32(&local);
         let (l, k) = (parse(&local), parse(&keyboard));
+        if file == LAYERS_FILE {
+            if k.as_ref().is_some_and(|k| self.handed_over(k)) {
+                self.recheck = true; // this Mac is away now: sync again from its cache
+                return Ok(());
+            }
+            // no sync yet: what both started from is the factory file, so only cells both sides changed are asked about
+            if base.is_none() {
+                base = std::fs::read(self.store.dir().join(FACTORY_FILE)).ok().and_then(|d| parse(&d));
+            }
+        }
 
         let (merged, conflicts) = match (file, l, k) {
             (PROFILES, Some(l), Some(k)) => {
@@ -554,11 +682,15 @@ impl Worker {
                 let m = merge_overlay(base.as_ref(), &l, &k);
                 (m.value, m.conflicts)
             }
+            (LAYERS_FILE, Some(l), Some(k)) => {
+                let m = merge_layers(base.as_ref(), &l, &k);
+                (m.value, m.conflicts)
+            }
             // qmk-hid-host.json, or something that isn't json: one side or the other, whole
             _ => (serde_json::Value::Null, vec![Conflict { name: WHOLE_FILE.to_string(), local: None, keyboard: None }]),
         };
         if conflicts.is_empty() {
-            return self.finish_merge(file, &pretty(&merged));
+            return self.finish_merge(file, &encode(file, &merged));
         }
         tracing::info!("sync: {file} changed here and on {}; {} to decide", meta.writer, conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
         self.pending = Some(Pending { file: file.to_string(), local_crc, merged, conflicts, keyboard, keyboard_meta: meta });
@@ -601,14 +733,302 @@ impl Worker {
         let mut merged = p.merged.clone();
         if p.file == OVERLAY_FILE {
             resolve_overlay(&mut merged, &p.conflicts, &keep);
+        } else if p.file == LAYERS_FILE {
+            resolve_layers(&mut merged, &p.conflicts, &keep);
         } else {
             resolve_profiles(&mut merged, &p.conflicts, &keep);
         }
-        let merged = pretty(&merged);
+        let merged = encode(&p.file, &merged);
         self.client.sync_begin(merged.len() as u32, 0);
         let result = self.finish_merge(&p.file, &merged);
         self.end_sync(&result);
         result
+    }
+
+    // ---- the layer file (layers-on-keyboard.md): a keyboard with firmware 5.18.0 or later
+
+    // layers-factory.json and layer-names.json, which the keyboard writes from its firmware image: pulled whenever the
+    // keyboard's differ from this Mac's cache, never pushed. A new factory file is then merged into layers.json
+    fn pull_layer_names(&mut self) -> Result<(), Error> {
+        let mut new_factory = None;
+        for file in [FACTORY_FILE, NAMES_FILE] {
+            let Some(meta) = self.client.meta(file)? else { continue };
+            let path = self.store.dir().join(file);
+            let have = std::fs::read(&path).ok();
+            if have.as_deref().map(crc32) == Some(meta.crc) {
+                continue;
+            }
+            let data = self.client.get(file, &meta, &mut |_| {})?;
+            if file == FACTORY_FILE {
+                if let Some(old) = &have {
+                    let _ = store::write_atomic(&self.store.sync_path(PREVIOUS_FACTORY), old);
+                }
+                new_factory = Some((have, data.clone()));
+            }
+            store::write_atomic(&path, &data).map_err(|e| Error::Status(4, format!("couldn't write {file}: {e}")))?;
+            tracing::info!("layers: pulled {file} from the keyboard ({} bytes)", data.len());
+        }
+        self.layers.names_pulled = true;
+        if let Some((old, new)) = new_factory {
+            // the factory file before this one: this Mac's, else the keyboard's previous version of it
+            let old = match old {
+                Some(old) => Some(old),
+                None => match self.client.meta_version(FACTORY_FILE, 1)? {
+                    Some(m) => Some(self.client.get_version(FACTORY_FILE, 1, &m, &mut |_| {})?),
+                    None => None,
+                },
+            };
+            self.merge_factory(old, new)?;
+        }
+        Ok(())
+    }
+
+    // a new factory file merged into the keyboard's layers.json, the current file winning (layer_file::factory_merge).
+    // When this Mac's copy is the keyboard's, both get the result; otherwise only the keyboard, and the sync merges it
+    // with this Mac's copy
+    fn merge_factory(&mut self, old: Option<Vec<u8>>, new: Vec<u8>) -> Result<(), Error> {
+        let Some(new) = parse(&new) else {
+            tracing::warn!("layers: the keyboard's {FACTORY_FILE} isn't json; not merged");
+            return Ok(());
+        };
+        let Some(meta) = self.client.meta(LAYERS_FILE)? else { return Ok(()) }; // the firmware seeds one at mount
+        let current_bytes = self.client.get(LAYERS_FILE, &meta, &mut |_| {})?;
+        let Some(current) = parse(&current_bytes) else {
+            tracing::warn!("layers: the keyboard's {LAYERS_FILE} isn't json; the new factory file isn't merged into it");
+            return Ok(());
+        };
+        let m = layer_file::factory_merge(old.as_deref().and_then(parse).as_ref(), &current, &new);
+        self.layers.not_taken = m.not_taken.clone();
+        if !m.left_out.is_empty() {
+            tracing::warn!("layers: the new firmware has no place for {} cells of {LAYERS_FILE}, left out: {}", m.left_out.len(), m.left_out.join(", "));
+        }
+        let (taken, _) = layer_file::changed_cells(&current, &m.doc);
+        tracing::info!("layers: a new factory file: {} cells take its defaults, {} of its changes not taken (changed here)", taken.len(), m.not_taken.len());
+        if taken.is_empty() && m.left_out.is_empty() {
+            return Ok(());
+        }
+        let out = layer_file::format(&m.doc);
+        let in_sync = self.store.read_local(LAYERS_FILE).as_deref().map(crc32) == Some(meta.crc);
+        if in_sync {
+            self.store.replace_local(LAYERS_FILE, &out, "factory").map_err(|e| Error::Status(4, format!("couldn't write {LAYERS_FILE}: {e}")))?;
+            self.seen.insert(LAYERS_FILE.to_string(), (Some(crc32(&out)), Instant::now()));
+            self.client.sync_begin(out.len() as u32, 0);
+            let result = self.push(LAYERS_FILE, &out);
+            self.end_sync(&result);
+            return result;
+        }
+        let machine = self.store.state.machine.clone();
+        self.client.put(LAYERS_FILE, &out, Store::unix_now(), &machine, &mut |_| true)?;
+        Ok(())
+    }
+
+    // another Mac became the home base: the keyboard's layers.json names it, and didn't at this Mac's last sync. This
+    // Mac turns away (HomeBase::hand_over); its repo is left as it is
+    fn handed_over(&mut self, keyboard: &Value) -> bool {
+        if !self.home.home {
+            return false;
+        }
+        let Some(theirs) = layer_file::home_base_of(keyboard) else { return false };
+        if theirs.get("id").and_then(|i| i.as_str()) == Some(self.store.state.id.as_str()) {
+            return false;
+        }
+        let base = self.store.read_base(LAYERS_FILE).and_then(|d| parse(&d));
+        if base.as_ref().and_then(layer_file::home_base_of) == Some(theirs) {
+            return false; // not new: this Mac was made the home base with another one named (the app warns about that)
+        }
+        let name = theirs.get("name").and_then(|n| n.as_str()).unwrap_or("another Mac").to_string();
+        tracing::info!("layers: {name} became the home base; this Mac is away now and its repo isn't changed any more");
+        let theirs = theirs.clone();
+        let mut home = self.home.clone();
+        home.hand_over(self.store.dir(), &theirs);
+        self.switch_home_base(home);
+        true
+    }
+
+    // at home base, the keyboard's layers.json changed and this Mac's didn't: say what changed, and wait for Bring
+    // Them In (store::Incoming)
+    fn hold(&mut self, local: Vec<u8>, meta: Meta) -> Result<(), Error> {
+        let keyboard = {
+            let status = self.status_value("syncing", format!("{LAYERS_FILE} from the keyboard"));
+            let mut report = progress_reporter(&self.store, status, self.pass);
+            self.client.get(LAYERS_FILE, &meta, &mut report)?
+        };
+        self.moved(keyboard.len());
+        let k = parse(&keyboard);
+        if k.as_ref().is_some_and(|k| self.handed_over(k)) {
+            self.recheck = true;
+            return Ok(());
+        }
+        let (cells, layers) = match (parse(&local), &k) {
+            (Some(l), Some(k)) => layer_file::changed_cells(&l, k),
+            _ => (vec![], vec![]),
+        };
+        tracing::info!(
+            "layers: the keyboard's {LAYERS_FILE} (from {}) changed {} cells on {}; waiting for Bring Them In",
+            meta.writer,
+            cells.len(),
+            layers.join(", ")
+        );
+        let detail = format!("{} changed {} cells; bring them into the repo?", meta.writer, cells.len());
+        self.held = Some(Held { local_crc: crc32(&local), keyboard, meta, cells, layers });
+        self.status("incoming", detail);
+        Ok(())
+    }
+
+    // the answer to a held layers.json: Bring Them In ("(bring in)") writes the keyboard's into the repo, a snapshot of
+    // the repo's first; nothing named keeps this Mac's, as a conflict's unnamed sides do, and puts it back on the
+    // keyboard (after a LAYERS_RESET at home base, say)
+    fn bring_in(&mut self, decision: Decision) -> Result<(), Error> {
+        let Some(held) = self.held.take() else { return Ok(()) };
+        self.stale(LAYERS_FILE, Some(held.local_crc))?; // changed here since: the next pass merges instead
+        if !decision.keep_keyboard.iter().any(|n| n == BRING_IN) {
+            let local = self.store.read_local(LAYERS_FILE).unwrap_or_default();
+            tracing::info!("sync: keeping this Mac's {LAYERS_FILE}; putting it back on the keyboard");
+            self.client.sync_begin(local.len() as u32, 0);
+            let result = self.push(LAYERS_FILE, &local);
+            self.end_sync(&result);
+            return result;
+        }
+        self.store
+            .replace_local(LAYERS_FILE, &held.keyboard, "bring-in")
+            .map_err(|e| Error::Status(4, format!("couldn't write {LAYERS_FILE}: {e}")))?;
+        self.store.set_synced(LAYERS_FILE, &held.keyboard, held.meta.crc, held.meta.generation);
+        self.seen.insert(LAYERS_FILE.to_string(), (Some(held.meta.crc), Instant::now()));
+        tracing::info!("sync: brought {} cells of {LAYERS_FILE} into {}", held.cells.len(), self.store.local_path(LAYERS_FILE).display());
+        self.pulled(LAYERS_FILE, &held.meta.writer);
+        Ok(())
+    }
+
+    // a layer-file keyboard's layers.bin: built from every cell of its layers.json (format 2), sent when the keyboard's
+    // differs, sent again once if the keyboard lost it or can't use it; every LAYERS_INFO_EVERY, and at once when the
+    // layers.json it was built from changed. Moves the old overlay into layers.json first
+    fn layer_file_task(&mut self, now: Instant, keyboard: &KeyboardLayers, custom: &CustomKeycodes) {
+        let synced = self.store.state.files.get(LAYERS_FILE).map(|s| s.crc);
+        let rebuilt = self.layers.built_from.is_some_and(|b| Some(b.0) != synced);
+        let due = rebuilt || self.layers.info_at.is_none_or(|t| now.duration_since(t) >= LAYERS_INFO_EVERY);
+        if !due {
+            return;
+        }
+        self.layers.info_at = Some(now);
+        if let Err(e) = self.layer_file_step(keyboard, custom) {
+            tracing::warn!("layers: {e}; trying again in {}s", LAYERS_RETRY.as_secs());
+            self.layers.retry_at = Some(now + LAYERS_RETRY);
+        }
+    }
+
+    fn layer_file_step(&mut self, keyboard: &KeyboardLayers, custom: &CustomKeycodes) -> Result<(), Error> {
+        let mut info = self.layers.client.info();
+        if info.as_ref().is_some_and(|i| i.layout_id != keyboard.layout_id) {
+            self.layers.reset(); // reflashed without a replug: ask again and rebuild
+            return Ok(());
+        }
+        let Some(mut meta) = self.client.meta(LAYERS_FILE)? else {
+            self.write_layers_status(info.as_ref()); // the firmware seeds one at mount
+            return Ok(());
+        };
+        let synced = self.store.state.files.get(LAYERS_FILE).map(|s| s.crc);
+        let waiting = self.held.is_some() || self.pending.as_ref().is_some_and(|p| p.file == LAYERS_FILE);
+        if synced != Some(meta.crc) && !waiting {
+            // changed on the keyboard since the last sync (LAYERS_RESET, or the firmware reseeded it): sync it first
+            tracing::info!("layers: the keyboard's {LAYERS_FILE} changed (from {}); syncing it", meta.writer);
+            self.check_all = true;
+            self.layers.info_at = None;
+            return Ok(());
+        }
+        if self.migrate(&meta)? {
+            meta = self.client.meta(LAYERS_FILE)?.ok_or(Error::Status(1, format!("{LAYERS_FILE} went missing")))?;
+        }
+        let names_bytes = std::fs::read(self.store.dir().join(NAMES_FILE)).ok();
+        let factory_bytes = std::fs::read(self.store.dir().join(FACTORY_FILE)).ok();
+        let Some(names_bytes) = names_bytes else {
+            self.layers.errors = vec![format!("no {NAMES_FILE} from the keyboard yet")];
+            self.write_layers_status(info.as_ref());
+            return Ok(());
+        };
+        let key = (meta.crc, crc32(&names_bytes), factory_bytes.as_deref().map_or(0, crc32));
+        let status = info.as_ref().map(|i| i.status);
+        // the keyboard has no layers.bin, or one it can't use, though this is what was sent: send it once more
+        let lost = self.layers.built_from == Some(key)
+            && self.layers.sent_at.is_none_or(|t| t.elapsed() >= LAYERS_INFO_EVERY)
+            && matches!(status, Some(layers::STATUS_NONE | layers::STATUS_STALE | layers::STATUS_DAMAGED | 3))
+            && self.layers.resent_from != Some(key);
+        if self.layers.built_from != Some(key) || lost {
+            if lost {
+                tracing::warn!("layers: the keyboard's {KEYBOARD_FILE} is {}; sending it again", layers::STATUS_NAMES[status.unwrap() as usize]);
+                self.layers.resent_from = Some(key);
+                self.layers.resend = true;
+            }
+            // the keyboard's layers.json: the sync's base when that's what the keyboard has, else read from it
+            let doc = match self.store.read_base(LAYERS_FILE).filter(|b| crc32(b) == meta.crc) {
+                Some(b) => b,
+                None => self.client.get(LAYERS_FILE, &meta, &mut |_| {})?,
+            };
+            let doc = parse(&doc).ok_or(Error::Status(3, format!("the keyboard's {LAYERS_FILE} isn't json")))?;
+            let names = Names::parse(&parse(&names_bytes).unwrap_or_default());
+            let factory = factory_bytes.as_deref().and_then(parse);
+            let built = layers::compile_layers(&doc, factory.as_ref(), &names, keyboard, custom, meta.crc);
+            for e in &built.errors {
+                tracing::warn!("layers: left out {e}");
+            }
+            self.layers.errors = built.errors.clone();
+            self.layers.built_entries = built.entries;
+            let have = self.client.meta(KEYBOARD_FILE)?;
+            if self.layers.resend || !have.as_ref().is_some_and(|m| m.crc == crc32(&built.data) && m.size as usize == built.data.len()) {
+                self.layers.resend = false;
+                let machine = self.store.state.machine.clone();
+                self.client.put(KEYBOARD_FILE, &built.data, Store::unix_now(), &machine, &mut |_| true)?;
+                tracing::info!("layers: put {KEYBOARD_FILE} on the keyboard ({} cells, from {LAYERS_FILE} {:08x})", built.entries, meta.crc);
+                self.layers.sent_at = Some(Instant::now());
+                info = self.layers.client.info();
+            }
+            self.layers.built_from = Some(key);
+        }
+        self.write_layers_status(info.as_ref());
+        Ok(())
+    }
+
+    // the old overlay (layers-overlay.json) moved into layers.json, which keeps the same effective layers: its cells
+    // written into this Mac's layers.json (the repo's at home base) and pushed, then the overlay deleted from both
+    // sides; sync/snapshots keeps it. Only once both sides agree on both files, so nothing lands on an out-of-date
+    // copy. The menu-bar app still saves base-layer edits as an overlay until it edits layers.json itself (phase 4);
+    // each one is moved in the same way
+    fn migrate(&mut self, meta: &Meta) -> Result<bool, Error> {
+        let Some(overlay) = self.store.read_local(OVERLAY_FILE) else { return Ok(false) };
+        let local = self.store.read_local(LAYERS_FILE);
+        let synced = |f: &str| self.store.state.files.get(f).map(|s| s.crc);
+        let agreed = synced(OVERLAY_FILE) == Some(crc32(&overlay)) && local.as_deref().map(crc32) == Some(meta.crc) && synced(LAYERS_FILE) == Some(meta.crc);
+        if !agreed || self.pending.is_some() || self.held.is_some() {
+            return Ok(false);
+        }
+        let Some(names) = std::fs::read(self.store.dir().join(NAMES_FILE)).ok().and_then(|d| parse(&d)) else { return Ok(false) };
+        let (Some(doc), Some(overlay_doc)) = (local.as_deref().and_then(parse), parse(&overlay)) else {
+            tracing::warn!("layers: {OVERLAY_FILE} or {LAYERS_FILE} isn't json; not moved");
+            return Ok(false);
+        };
+        let (out, left_out) = layer_file::apply_overlay(&doc, &overlay_doc, &Names::parse(&names));
+        for e in &left_out {
+            tracing::warn!("layers: not moved into {LAYERS_FILE}: {e}");
+        }
+        let (changed, _) = layer_file::changed_cells(&doc, &out);
+        let out = layer_file::format(&out);
+        tracing::info!(
+            "layers: moving {OVERLAY_FILE} into {} ({} cells change); the overlay is kept in sync/snapshots",
+            self.store.local_path(LAYERS_FILE).display(),
+            changed.len()
+        );
+        if out != local.unwrap_or_default() {
+            self.store.replace_local(LAYERS_FILE, &out, "overlay").map_err(|e| Error::Status(4, format!("couldn't write {LAYERS_FILE}: {e}")))?;
+            self.seen.insert(LAYERS_FILE.to_string(), (Some(crc32(&out)), Instant::now()));
+            self.client.sync_begin(out.len() as u32, 0);
+            let result = self.push(LAYERS_FILE, &out);
+            self.end_sync(&result);
+            result?;
+        }
+        self.client.delete(OVERLAY_FILE)?;
+        self.store.remove_local(OVERLAY_FILE, "moved").map_err(|e| Error::Status(4, format!("couldn't remove {OVERLAY_FILE}: {e}")))?;
+        self.store.forget(OVERLAY_FILE);
+        self.seen.remove(OVERLAY_FILE);
+        Ok(true)
     }
 
     // the layers overlay: asks a newly connected keyboard about its layers, builds layers.bin from layers-overlay.json
@@ -645,6 +1065,9 @@ impl Worker {
             self.write_layers_status(None);
             return;
         };
+        if layer_file_supported() {
+            return self.layer_file_task(now, &keyboard, &custom);
+        }
         let local = self.store.read_local(OVERLAY_FILE);
         let local_crc = local.as_deref().map(crc32);
         if self.layers.built != Some(local_crc) {
@@ -719,6 +1142,11 @@ impl Worker {
             "errors": self.layers.errors,
             // the layers-overlay.json this is about (its mtime), so the app can tell a save the host hasn't seen yet
             "source_mtime": file_mtime(&self.store.local_path(OVERLAY_FILE)),
+            // what layers.bin is built from: layers.json with a keyboard that keeps one (firmware 5.18.0), else the overlay
+            "source": if layer_file_supported() { LAYERS_FILE } else { OVERLAY_FILE },
+            "home_base": self.home.home,
+            "layers_path": self.store.local_path(LAYERS_FILE).to_string_lossy(),
+            "factory_not_taken": self.layers.not_taken,
         });
         if self.layers.status.as_ref() == Some(&status) {
             return;

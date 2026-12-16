@@ -177,7 +177,15 @@ impl Client {
 
     // None if the keyboard doesn't have the file
     pub fn meta(&mut self, name: &str) -> Result<Option<Meta>, Error> {
-        let r = self.request(Sub::Meta, |p| set_name(p, name))?;
+        self.meta_version(name, 0)
+    }
+
+    // an older version's: 1 is the one before the current, up to the 5 the keyboard keeps
+    pub fn meta_version(&mut self, name: &str, version: u8) -> Result<Option<Meta>, Error> {
+        let r = self.request(Sub::Meta, |p| {
+            p[9] = version;
+            set_name(p, name)
+        })?;
         if r[5] == NOT_FOUND {
             return Ok(None);
         }
@@ -234,11 +242,17 @@ impl Client {
 
     // reads the whole current file and checks it against its checksum
     pub fn get(&mut self, name: &str, meta: &Meta, progress: &mut dyn FnMut(usize)) -> Result<Vec<u8>, Error> {
+        self.get_version(name, 0, meta, progress)
+    }
+
+    // the same for an older version (meta from meta_version)
+    pub fn get_version(&mut self, name: &str, version: u8, meta: &Meta, progress: &mut dyn FnMut(usize)) -> Result<Vec<u8>, Error> {
         let mut data: Vec<u8> = Vec::with_capacity(meta.size as usize);
         loop {
             let offset = data.len() as u32;
             let r = Self::check(self.request(Sub::Read, |p| {
                 put24(p, 6, offset);
+                p[9] = version;
                 set_name(p, name);
             })?, &format!("read {name} at {offset}"))?;
             let len = r[9] as usize;

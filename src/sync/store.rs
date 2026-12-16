@@ -7,8 +7,9 @@
 //   sync-status.json            what the sync is doing, and any conflict waiting for a decision
 //   sync-decision.json          written by the menu-bar app: which side to keep for each conflict
 //   sync-request.json           written by the menu-bar app's Sync Now: compare every file at the next tick
+// layers.json's copy on this Mac can live elsewhere: in the firmware repo at home base (set_local_path)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,9 @@ pub struct State {
     // up to 8 ascii characters, sent with each write so another Mac can say where a file came from. not synced, so each
     // Mac keeps its own; edit it here to rename this Mac
     pub machine: String,
+    // this Mac's random id, for layers.json's homeBase (layers-on-keyboard.md): names can repeat, this doesn't
+    #[serde(default)]
+    pub id: String,
     pub files: BTreeMap<String, FileState>,
 }
 
@@ -56,6 +60,20 @@ pub struct Status {
     pub conflicts: Vec<ConflictView>,
     pub last_pull: Option<PullInfo>,
     pub progress: Option<Progress>, // while a pass is moving files: its bytes so far and in all, for the editor's save bar
+    pub incoming: Option<Incoming>, // at home base: the keyboard's layers.json is newer, waiting for Bring Them In
+}
+
+// the keyboard brought layers home: its layers.json changed since this Mac's last sync and this Mac's didn't. At home
+// base it isn't pulled into the repo until the user says so: sync-decision.json {"file": "layers.json",
+// "keep_keyboard": ["(bring in)"]}, or "keep_keyboard": [] to put this Mac's back on the keyboard instead. Until then
+// this Mac's layer saves wait
+#[derive(Serialize, Default, Clone)]
+pub struct Incoming {
+    pub file: String,
+    pub writer: String,      // the keyboard's copy's writer: a Mac's name, or "firmware" (a reseed or LAYERS_RESET)
+    pub mtime: u32,
+    pub cells: Vec<String>,  // the cells it changed, layer.part.row.column
+    pub layers: Vec<String>, // the layers they're on
 }
 
 #[derive(Serialize, Default, Clone, Copy)]
@@ -74,6 +92,17 @@ pub struct Store {
     dir: PathBuf,    // the config folder
     sync: PathBuf,   // its sync/ folder
     pub state: State,
+    elsewhere: HashMap<String, PathBuf>, // files whose copy on this Mac isn't in the config folder
+}
+
+// 16 hex digits, from the clock, the process and this Mac's name: random enough to tell two Macs apart
+fn new_id(machine: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).hash(&mut h);
+    std::process::id().hash(&mut h);
+    machine.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -107,7 +136,10 @@ impl Store {
         if state.machine.is_empty() {
             state.machine = default_machine();
         }
-        let store = Store { dir, sync, state };
+        if state.id.is_empty() {
+            state.id = new_id(&state.machine);
+        }
+        let store = Store { dir, sync, state, elsewhere: HashMap::new() };
         store.save_state();
         store
     }
@@ -121,7 +153,41 @@ impl Store {
     }
 
     pub fn local_path(&self, file: &str) -> PathBuf {
-        self.dir.join(file)
+        self.elsewhere.get(file).cloned().unwrap_or_else(|| self.dir.join(file))
+    }
+
+    // where this Mac keeps its copy of file, when that's not the config folder
+    pub fn set_local_path(&mut self, file: &str, path: PathBuf) {
+        if path == self.dir.join(file) {
+            self.elsewhere.remove(file);
+        } else {
+            self.elsewhere.insert(file.to_string(), path);
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    // a file of the sync's own, in sync/
+    pub fn sync_path(&self, name: &str) -> PathBuf {
+        self.sync.join(name)
+    }
+
+    // removes this Mac's copy, keeping it as a snapshot first
+    pub fn remove_local(&self, file: &str, reason: &str) -> std::io::Result<()> {
+        if let Some(old) = self.read_local(file) {
+            self.snapshot(file, &old, reason);
+            std::fs::remove_file(self.local_path(file))?;
+        }
+        Ok(())
+    }
+
+    // the file is gone from both sides: no base, nothing synced
+    pub fn forget(&mut self, file: &str) {
+        let _ = std::fs::remove_file(self.sync.join("base").join(file));
+        self.state.files.remove(file);
+        self.save_state();
     }
 
     pub fn read_local(&self, file: &str) -> Option<Vec<u8>> {
@@ -166,6 +232,10 @@ impl Store {
         for old in all.iter().take(all.len().saturating_sub(SNAPSHOTS)) {
             let _ = std::fs::remove_file(old);
         }
+    }
+
+    pub fn unix_now() -> u32 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
     }
 
     pub fn now() -> String {

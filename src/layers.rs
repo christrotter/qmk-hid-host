@@ -26,21 +26,26 @@ const ATTEMPTS: usize = 3;
 
 const MAGIC: &[u8; 4] = b"ALAY";
 const FORMAT_VERSION: u8 = 1;
+// built from every cell of the keyboard's layers.json, the header followed by that file's crc-32: the keyboard uses it
+// only while its layers.json is that file (firmware 5.18.0, layers-on-keyboard.md)
+const FORMAT_FROM_LAYERS: u8 = 2;
 const KIND_KEY: u8 = 1;
 const KIND_LED: u8 = 2;
 const KIND_DPAD: u8 = 3;
 const KIND_ENCODER: u8 = 4;
 const KIND_ENCODER_LED: u8 = 5; // firmware 5.17.0, _IDENT layers 2
 // layers.json's shape (the firmware's gen-layers.py): LAYOUT's rows, LEDMAP's rows, 4 dpad leds per half, 6 encoders
-const KEY_ROWS: [usize; 7] = [12, 12, 12, 12, 10, 6, 10];
-const LED_ROWS: [usize; 5] = [12, 12, 12, 12, 10];
-const DPAD_HALF: usize = 4;
-const ENCODERS: usize = 6;
-const ENCODER_LEDS: usize = 3; // an encoder's own colour, then its ccw and cw turn colours (encoder_leds.h)
+pub(crate) const KEY_ROWS: [usize; 7] = [12, 12, 12, 12, 10, 6, 10];
+pub(crate) const LED_ROWS: [usize; 5] = [12, 12, 12, 12, 10];
+pub(crate) const DPAD_HALF: usize = 4;
+pub(crate) const ENCODERS: usize = 6;
+pub(crate) const ENCODER_LEDS: usize = 3; // an encoder's own colour, then its ccw and cw turn colours (encoder_leds.h)
 
 // the keyboard's overlay status (layers_overlay.h), as the menu-bar app reads it in layers-status.json
-pub const STATUS_NAMES: &[&str] = &["none", "applied", "pending", "other-firmware", "damaged", "refused", "safe-start"];
+pub const STATUS_NAMES: &[&str] = &["none", "applied", "pending", "other-firmware", "damaged", "refused", "safe-start", "stale"];
+pub const STATUS_NONE: u8 = 0;
 pub const STATUS_DAMAGED: u8 = 4;
+pub const STATUS_STALE: u8 = 7; // a format 2 file built from another layers.json than the keyboard's
 
 /// What the keyboard says about its layers: the id its numbering hashes to (a built file must carry it), its layer
 /// names in enum order, which of them the host fills (`_APP`), which the overlay can't set, and whether it takes
@@ -169,34 +174,75 @@ fn place(cell: &str, layers: &HashMap<&str, usize>, host: &[bool], encoder_leds:
 /// keyboard's layout id, the entries' crc-32), then 6 bytes per cell (layer, kind, index, direction or which encoder
 /// colour, then a keycode or h and s). A cell that doesn't resolve is left out and reported, so one bad cell doesn't take the rest down.
 pub fn compile(overlay: &Overlay, kb: &KeyboardLayers, custom: &CustomKeycodes) -> Compiled {
+    build(overlay.cells.iter(), &overlay.defines, &|v| led(v), &|_, _| false, kb, custom, None)
+}
+
+/// layers.bin from every cell of a layers.json (format 2): its leds by name, through layer-names.json's colours, its
+/// keycodes through that file's defines; the header is followed by `source_crc`, the crc-32 of the keyboard's
+/// layers.json this was built from. A host layer (`_APP`) isn't in it, and a cell on a layer the keyboard doesn't have
+/// is left out and reported. A cell that doesn't resolve but is the factory file's (`factory`) is left out without a
+/// word: the compiled layers are made from that file, so the keyboard has it anyway. That's how a keycode the host
+/// can't number (DRG_TOG: the keyboard's own, which the keycode request doesn't list) stays where the factory put it.
+pub fn compile_layers(
+    doc: &Value,
+    factory: Option<&Value>,
+    names: &crate::layer_file::Names,
+    kb: &KeyboardLayers,
+    custom: &CustomKeycodes,
+    source_crc: u32,
+) -> Compiled {
+    let cells = crate::layer_file::cells(doc);
+    let factory = factory.map(crate::layer_file::cells).unwrap_or_default();
+    let quiet = |cell: &str, value: &Value| factory.get(cell) == Some(value);
+    let colours = names.colour_map();
+    let named = |v: &Value| match v {
+        Value::String(name) => colours.get(name).copied().ok_or_else(|| format!("no colour {name} in layer-names.json")),
+        other => led(other),
+    };
+    build(cells.iter(), &names.defines, &named, &quiet, kb, custom, Some(source_crc))
+}
+
+fn build<'a>(
+    cells: impl Iterator<Item = (&'a String, &'a Value)>,
+    defines: &BTreeMap<String, String>,
+    led: &dyn Fn(&Value) -> Result<(u8, u8), String>,
+    quiet: &dyn Fn(&str, &Value) -> bool, // a cell that doesn't resolve is left out unreported
+    kb: &KeyboardLayers,
+    custom: &CustomKeycodes,
+    source_crc: Option<u32>,
+) -> Compiled {
     let layers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let mut entries: Vec<[u8; 6]> = Vec::new();
     let mut errors = Vec::new();
-    for (cell, value) in &overlay.cells {
+    for (cell, value) in cells {
         let entry = place(cell, &layers, &kb.host, kb.encoder_leds).and_then(|(layer, kind, index, sub)| {
             let (a, b) = if kind == KIND_LED || kind == KIND_DPAD || kind == KIND_ENCODER_LED {
                 led(value)?
             } else {
                 let text = value.as_str().ok_or("a key or encoder holds a keycode, as text")?;
-                let k = resolve_keycode(text, &overlay.defines, &layers, custom)?;
+                let k = resolve_keycode(text, defines, &layers, custom)?;
                 ((k >> 8) as u8, k as u8)
             };
             Ok([layer, kind, index, sub, a, b])
         });
         match entry {
             Ok(e) => entries.push(e),
+            Err(_) if quiet(cell, value) => {}
             Err(why) => errors.push(format!("{cell}: {why}")),
         }
     }
     entries.sort();
     let body: Vec<u8> = entries.iter().flatten().copied().collect();
-    let mut data = Vec::with_capacity(16 + body.len());
+    let mut data = Vec::with_capacity(20 + body.len());
     data.extend_from_slice(MAGIC);
-    data.push(FORMAT_VERSION);
+    data.push(if source_crc.is_some() { FORMAT_FROM_LAYERS } else { FORMAT_VERSION });
     data.push(kb.names.len() as u8);
     data.extend_from_slice(&(entries.len() as u16).to_be_bytes());
     data.extend_from_slice(&kb.layout_id.to_be_bytes());
     data.extend_from_slice(&crate::sync::crc32(&body).to_be_bytes());
+    if let Some(crc) = source_crc {
+        data.extend_from_slice(&crc.to_be_bytes());
+    }
     data.extend_from_slice(&body);
     Compiled { data, entries: entries.len(), errors }
 }
@@ -351,6 +397,54 @@ mod tests {
         assert_eq!(c.entries, 1);
         assert_eq!(c.errors.len(), 5, "{:?}", c.errors);
         assert!(c.errors.iter().any(|e| e.starts_with("_APP.keys.0.0: the host fills")));
+    }
+
+    #[test]
+    fn layer_file_is_format_2_with_every_cell() {
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "___t___", "values": [255, 255] }, { "name": "CYAN", "values": [128, 255] } ], "defines": { "KC_TAB_R": "LCTL(KC_TAB)" } }));
+        let row = |n: usize, v: &'static str| vec![v; n];
+        let layer = |name: &str| json!({
+            "name": name,
+            "keys": KEY_ROWS.iter().map(|n| row(*n, "KC_TAB_R")).collect::<Vec<_>>(),
+            "leds": LED_ROWS.iter().map(|n| row(*n, "CYAN")).collect::<Vec<_>>(),
+            "dpad": [row(4, "___t___"), row(4, "CYAN")],
+            "encoders": vec![row(2, "_______"); ENCODERS],
+        });
+        let doc = json!({ "version": 1, "layers": [layer("_QWERTY"), { "name": "_APP", "host": true }, layer("_NAV"), layer("_GONE")] });
+        let c = compile_layers(&doc, None, &names, &keyboard(), &CustomKeycodes::new(), 0xA1B2_C3D4);
+        let per_layer = 74 + 58 + 8 + 12 + 18;
+        assert_eq!(c.entries, 2 * per_layer);
+        assert_eq!(c.errors.len(), per_layer, "every _GONE cell left out");
+        assert_eq!(c.data[4], 2);
+        assert_eq!(&c.data[6..8], &((2 * per_layer) as u16).to_be_bytes());
+        assert_eq!(&c.data[16..20], &[0xA1, 0xB2, 0xC3, 0xD4]);
+        assert_eq!(c.data[12..16], crate::sync::crc32(&c.data[20..]).to_be_bytes(), "the crc covers the entries only");
+        assert_eq!(c.data.len(), 20 + 6 * 2 * per_layer);
+        assert_eq!(&c.data[20..26], &[0, KIND_KEY, 0, 0, 0x01, 0x2B], "_QWERTY's first key, LCTL(KC_TAB)");
+    }
+
+    // the firmware repo's layers.json and layer-names.json, every cell resolved (skipped on a Mac without the repo)
+    #[test]
+    fn the_repo_layers_compile() {
+        let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("git/qmk_firmware/keyboards/handwired/arcboard_mk22/keymaps/christrotter");
+        let (Ok(doc), Ok(names)) = (std::fs::read(dir.join("layers.json")), std::fs::read(dir.join("layer-names.json"))) else { return };
+        let doc: Value = serde_json::from_slice(&doc).unwrap();
+        let names: Value = serde_json::from_slice(&names).unwrap();
+        // the keyboard's own keycodes, numbered as the keyboard would tell the host
+        let custom: CustomKeycodes = names["keycodes"].as_array().unwrap().iter().filter(|k| k["detail"] == "the keymap's own keycode").enumerate()
+            .map(|(i, k)| (k["name"].as_str().unwrap().to_string(), 0x7E00 + i as u16)).collect();
+        let layer_names: Vec<String> = names["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
+        let host = names["layers"].as_array().unwrap().iter().map(|l| l["host"] == true).collect();
+        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true };
+        let names = crate::layer_file::Names::parse(&names);
+        let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        // the two the host can't number, LT(0, KC_YAY) and DRG_TOG, are the factory's: left out, unreported
+        assert_eq!(c.entries, 6 * (74 + 58 + 8 + 12 + 18) - 2);
+        // the same cells edited are reported
+        let edited = crate::layer_file::with_cells(&doc, &BTreeMap::from([("_NAV.keys.0.0".to_string(), json!("DRG_TOG"))])).0;
+        let c = compile_layers(&edited, Some(&doc), &names, &kb, &custom, 0);
+        assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
     }
 
     #[test]

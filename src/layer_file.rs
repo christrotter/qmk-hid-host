@@ -1,0 +1,499 @@
+// layers.json, the keyboard's layer file, and the two files the keyboard's firmware writes from its own image beside it
+// (the firmware's layers-on-keyboard.md; firmware 5.18.0, _IDENT layers byte 3):
+//   layers.json          the layer set, every key, led, dpad and encoder by name: the source of truth. Synced like
+//                        profiles.json and merged per cell. This Mac's copy is the firmware repo's file at home base,
+//                        a cache next to the config away
+//   layers-factory.json  the layers.json the flashed firmware was built from. Pull-only, cached next to the config
+//   layer-names.json     the names layers.json uses: colours as [h, s], the keymap's #defines. Pull-only, cached
+// Pure functions, tested here; the sync worker (sync/mod.rs) moves the files.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+use crate::layers::{DPAD_HALF, ENCODERS, ENCODER_LEDS, KEY_ROWS, LED_ROWS};
+
+pub const LAYERS_FILE: &str = "layers.json";
+pub const FACTORY_FILE: &str = "layers-factory.json";
+pub const NAMES_FILE: &str = "layer-names.json";
+// next to the config, written by the menu-bar app's Settings (phase 4): {"homeBase": true, "repo": "<qmk_firmware>"}
+pub const HOME_BASE_FILE: &str = "home-base.json";
+// the layer file's place in the firmware repo
+pub const REPO_LAYERS: &str = "keyboards/handwired/arcboard_mk22/keymaps/christrotter/layers.json";
+const DEFAULT_REPO: &str = "git/qmk_firmware"; // under the home folder, as the menu-bar app's Settings default it
+
+const TRANSPARENT_KEY: &str = "_______";
+const TRANSPARENT_LED: &str = "___t___";
+const SPECIAL_LEDS: [&str; 3] = ["___t___", "___o___", "___b___"];
+
+// a layer's parts in layers.json's order (gen-layers.py's canonical_json), each with its rows' lengths
+fn parts() -> [(&'static str, Vec<usize>); 5] {
+    [
+        ("keys", KEY_ROWS.to_vec()),
+        ("leds", LED_ROWS.to_vec()),
+        ("dpad", vec![DPAD_HALF; 2]),
+        ("encoders", vec![2; ENCODERS]),
+        ("encoderLeds", vec![ENCODER_LEDS; ENCODERS]),
+    ]
+}
+
+fn is_host(layer: &Value) -> bool {
+    layer.get("host").and_then(|h| h.as_bool()) == Some(true)
+}
+
+fn layer_list(doc: &Value) -> &[Value] {
+    doc.get("layers").and_then(|l| l.as_array()).map(|a| a.as_slice()).unwrap_or(&[])
+}
+
+fn layer_name(layer: &Value) -> &str {
+    layer.get("name").and_then(|n| n.as_str()).unwrap_or("")
+}
+
+/// Every cell of every layer the keyboard fills itself (not a host layer like `_APP`), as `layer.part.row.column`,
+/// the overlay's names for them. A layer without `encoderLeds` has them all `___t___`, as gen-layers.py fills them.
+pub fn cells(doc: &Value) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for layer in layer_list(doc) {
+        if is_host(layer) {
+            continue;
+        }
+        let name = layer_name(layer);
+        for (part, rows) in parts() {
+            let have = layer.get(part).and_then(|p| p.as_array());
+            for (r, n) in rows.iter().enumerate() {
+                for c in 0..*n {
+                    let value = have.and_then(|p| p.get(r)).and_then(|row| row.get(c)).cloned();
+                    let value = match value {
+                        Some(v) => v,
+                        None if part == "encoderLeds" => Value::String(TRANSPARENT_LED.to_string()),
+                        None => continue, // a short or missing row: gen-layers.py refuses the file, so leave the cell out
+                    };
+                    out.insert(format!("{name}.{part}.{r}.{c}"), value);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn empty_part(part: &str, rows: &[usize]) -> Value {
+    let fill = if part == "keys" || part == "encoders" { TRANSPARENT_KEY } else { TRANSPARENT_LED };
+    Value::Array(rows.iter().map(|n| Value::Array(vec![Value::String(fill.to_string()); *n])).collect())
+}
+
+/// `doc` with `cells` set in it. A cell names its layer, part and place as `cells` gives them; one on a layer `doc`
+/// doesn't have, a host layer, or a place the part doesn't have is left out and returned.
+pub fn with_cells(doc: &Value, cells: &BTreeMap<String, Value>) -> (Value, Vec<String>) {
+    let mut doc = doc.clone();
+    let mut left_out = Vec::new();
+    let parts = parts();
+    let Some(layers) = doc.get_mut("layers").and_then(|l| l.as_array_mut()) else {
+        return (doc, cells.keys().cloned().collect());
+    };
+    for (cell, value) in cells {
+        let bits: Vec<&str> = cell.split('.').collect();
+        let [layer, part, row, col] = bits[..] else {
+            left_out.push(cell.clone());
+            continue;
+        };
+        let (Ok(row), Ok(col)) = (row.parse::<usize>(), col.parse::<usize>()) else {
+            left_out.push(cell.clone());
+            continue;
+        };
+        let Some(rows) = parts.iter().find(|(p, _)| *p == part).map(|(_, r)| r) else {
+            left_out.push(cell.clone());
+            continue;
+        };
+        let Some(l) = layers.iter_mut().find(|l| layer_name(l) == layer && !is_host(l)) else {
+            left_out.push(cell.clone());
+            continue;
+        };
+        if row >= rows.len() || col >= rows[row] {
+            left_out.push(cell.clone());
+            continue;
+        }
+        let Some(obj) = l.as_object_mut() else {
+            left_out.push(cell.clone());
+            continue;
+        };
+        let p = obj.entry(part.to_string()).or_insert_with(|| empty_part(part, rows));
+        match p.get_mut(row).and_then(|r| r.get_mut(col)) {
+            Some(slot) => *slot = value.clone(),
+            None => left_out.push(cell.clone()),
+        }
+    }
+    (doc, left_out)
+}
+
+// a string as Python's json.dumps writes it (ensure_ascii), so a file the host writes is byte for byte gen-layers.py's
+fn py_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// any json value as json.dumps writes it with its default separators; objects in the order given
+fn py_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => py_string(s),
+        Value::Array(a) => format!("[{}]", a.iter().map(py_value).collect::<Vec<_>>().join(", ")),
+        Value::Object(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}: {}", py_string(k), py_value(v))).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
+    }
+}
+
+// homeBase as gen-layers.py writes it: name, then id
+fn home_base_line(hb: &Value) -> String {
+    let mut fields = Vec::new();
+    for key in ["name", "id"] {
+        if let Some(v) = hb.get(key) {
+            fields.push(format!("{}: {}", py_string(key), py_value(v)));
+        }
+    }
+    format!("{{{}}}", fields.join(", "))
+}
+
+/// layers.json as gen-layers.py's `--format` writes it (canonical_json): one row per line, so a change to a key is a
+/// one-line diff in the repo. Keep them in step.
+pub fn format(doc: &Value) -> Vec<u8> {
+    let mut lines = vec!["{".to_string(), format!("  \"version\": {},", doc.get("version").map(|v| v.to_string()).unwrap_or("1".into()))];
+    if let Some(hb) = doc.get("homeBase").filter(|v| v.is_object()) {
+        lines.push(format!("  \"homeBase\": {},", home_base_line(hb)));
+    }
+    lines.push("  \"layers\": [".to_string());
+    let layers = layer_list(doc);
+    for (i, layer) in layers.iter().enumerate() {
+        let mut fields = vec![format!("\"name\": {}", py_string(layer_name(layer)))];
+        if is_host(layer) {
+            fields.push("\"host\": true".to_string());
+        } else {
+            for (part, _) in parts() {
+                let Some(rows) = layer.get(part).and_then(|p| p.as_array()) else { continue };
+                let inner: Vec<String> = rows.iter().map(|r| format!("        {}", py_value(r))).collect();
+                fields.push(format!("\"{part}\": [\n{}\n      ]", inner.join(",\n")));
+            }
+        }
+        let comma = if i + 1 < layers.len() { "," } else { "" };
+        lines.push(format!("    {{\n      {}\n    }}{comma}", fields.join(",\n      ")));
+    }
+    lines.extend(["  ]".to_string(), "}".to_string(), String::new()]);
+    lines.join("\n").into_bytes()
+}
+
+/// layer-names.json: each colour name's `[h, s]`, in the file's order, and the keymap's `#define`s.
+#[derive(Default, Debug)]
+pub struct Names {
+    pub colours: Vec<(String, (u8, u8))>,
+    pub defines: BTreeMap<String, String>,
+}
+
+impl Names {
+    pub fn parse(v: &Value) -> Names {
+        let colours = v
+            .get("colours")
+            .and_then(|c| c.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| {
+                        let name = c.get("name")?.as_str()?.to_string();
+                        let vals = c.get("values")?.as_array()?;
+                        let part = |i: usize| vals.get(i).and_then(|x| x.as_u64()).filter(|n| *n <= 255).map(|n| n as u8);
+                        Some((name, (part(0)?, part(1)?)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let defines = v
+            .get("defines")
+            .and_then(|d| d.as_object())
+            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+            .unwrap_or_default();
+        Names { colours, defines }
+    }
+
+    // a colour's name from its value: the first name the file gives it that isn't one of the special leds
+    fn name_of(&self, hs: (u8, u8)) -> Option<&str> {
+        self.colours.iter().find(|(n, v)| *v == hs && !SPECIAL_LEDS.contains(&n.as_str())).map(|(n, _)| n.as_str())
+    }
+
+    pub fn colour_map(&self) -> HashMap<String, (u8, u8)> {
+        self.colours.iter().cloned().collect()
+    }
+}
+
+pub struct FactoryMerge {
+    pub doc: Value,
+    pub not_taken: Vec<String>, // factory changes not taken, because the current file had changed those cells
+    pub left_out: Vec<String>,  // the current file's cells on layers the new firmware doesn't have
+}
+
+/// A new factory file, merged into the keyboard's layers.json, the current file winning (layers-on-keyboard.md, "A new
+/// factory file"): a cell unchanged since the old factory file takes the new one's; a cell changed in the current file
+/// keeps it, and is listed in `not_taken` if the factory changed it too, differently. The layers are the new file's,
+/// since they're the firmware's; the current file's other fields (homeBase) are kept. With no old factory file to
+/// tell an edited cell from an untouched one, every cell the current file has is kept.
+pub fn factory_merge(old: Option<&Value>, current: &Value, new: &Value) -> FactoryMerge {
+    let (cur, fresh) = (cells(current), cells(new));
+    let before = old.map(cells);
+    let mut out = BTreeMap::new();
+    let mut not_taken = Vec::new();
+    for (cell, n) in &fresh {
+        let value = match (cur.get(cell), before.as_ref().map(|b| b.get(cell))) {
+            (None, _) => n,                      // a cell the current file doesn't have: a new layer or part
+            (Some(c), None) => c,                // no old factory file: keep what's there
+            (Some(c), Some(o)) if Some(c) == o => n, // untouched: the new default
+            (Some(c), Some(o)) => {
+                if o != Some(n) && c != n {
+                    not_taken.push(cell.clone());
+                }
+                c
+            }
+        };
+        out.insert(cell.clone(), value.clone());
+    }
+    let left_out: Vec<String> = cur.keys().filter(|c| !fresh.contains_key(*c)).cloned().collect();
+    let mut shape = new.clone();
+    if let (Some(doc), Some(cur)) = (shape.as_object_mut(), current.as_object()) {
+        for (k, v) in cur {
+            if k != "layers" && k != "version" {
+                doc.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let (doc, _) = with_cells(&shape, &out);
+    FactoryMerge { doc, not_taken, left_out }
+}
+
+/// The old layers overlay (layers-overlay.json) applied to a layers.json, for the migration: its cells set in it, a
+/// led `[h, s, "NAME"]` by its name, `[h, s]` by the colour name with that value. A cell that can't be written in
+/// layers.json's terms (a colour with no name, a layer it doesn't have) is left out and returned, with why.
+pub fn apply_overlay(doc: &Value, overlay: &Value, names: &Names) -> (Value, Vec<String>) {
+    let mut set = BTreeMap::new();
+    let mut left_out = Vec::new();
+    let empty = Map::new();
+    for (cell, value) in overlay.get("cells").and_then(|c| c.as_object()).unwrap_or(&empty) {
+        let named = match value {
+            Value::String(_) => Some(value.clone()),
+            Value::Array(a) if a.len() == 3 && a[2].is_string() => Some(a[2].clone()),
+            Value::Array(a) if a.len() == 2 => {
+                let part = |v: &Value| v.as_u64().filter(|n| *n <= 255).map(|n| n as u8);
+                match (part(&a[0]), part(&a[1])) {
+                    (Some(h), Some(s)) => names.name_of((h, s)).map(|n| Value::String(n.to_string())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match named {
+            Some(v) => {
+                set.insert(cell.clone(), v);
+            }
+            None => left_out.push(format!("{cell}: {value} has no colour name in {NAMES_FILE}")),
+        }
+    }
+    let (doc, missed) = with_cells(doc, &set);
+    left_out.extend(missed.into_iter().map(|c| format!("{c}: layers.json has no such cell")));
+    (doc, left_out)
+}
+
+/// The cells two layer files differ in, and the layers they're on, for "changed 7 cells on _NAV and _MOUSE".
+pub fn changed_cells(from: &Value, to: &Value) -> (Vec<String>, Vec<String>) {
+    let (a, b) = (cells(from), cells(to));
+    let mut changed: Vec<String> = b.iter().filter(|(k, v)| a.get(*k) != Some(*v)).map(|(k, _)| k.clone()).collect();
+    changed.extend(a.keys().filter(|k| !b.contains_key(*k)).cloned());
+    changed.sort();
+    changed.dedup();
+    let mut layers: Vec<String> = changed.iter().filter_map(|c| c.split('.').next()).map(str::to_string).collect();
+    layers.dedup();
+    (changed, layers)
+}
+
+/// The home base switch (layers-on-keyboard.md, "Home base and away"): at home base this Mac's layers.json is the
+/// firmware repo's; away it's a cache next to the config. From home-base.json, which the menu-bar app writes; without
+/// one, this Mac is the home base if the repo is in its default place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HomeBase {
+    pub home: bool,
+    pub repo: PathBuf,
+}
+
+impl HomeBase {
+    pub fn read(config_dir: &Path) -> HomeBase {
+        let default_repo = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO);
+        let file: Option<Value> = std::fs::read(config_dir.join(HOME_BASE_FILE)).ok().and_then(|d| serde_json::from_slice(&d).ok());
+        let repo = file.as_ref().and_then(|f| f.get("repo")).and_then(|r| r.as_str()).map(PathBuf::from).unwrap_or(default_repo);
+        let home = match file.as_ref().and_then(|f| f.get("homeBase")).and_then(|h| h.as_bool()) {
+            Some(h) => h,
+            None => repo.join(REPO_LAYERS).exists(),
+        };
+        HomeBase { home, repo }
+    }
+
+    /// This Mac's copy of layers.json: the repo's at home base, the cache next to the config away.
+    pub fn layers_path(&self, config_dir: &Path) -> PathBuf {
+        if self.home {
+            self.repo.join(REPO_LAYERS)
+        } else {
+            config_dir.join(LAYERS_FILE)
+        }
+    }
+
+    /// Turns the switch off: another Mac became the home base (`by`, its homeBase), so this one is away now. The repo
+    /// is left as it is.
+    pub fn hand_over(&mut self, config_dir: &Path, by: &Value) {
+        self.home = false;
+        let file = serde_json::json!({
+            "homeBase": false,
+            "repo": self.repo.to_string_lossy(),
+            "handedOverTo": by,
+            "handedOverAt": crate::sync::now(),
+        });
+        if let Err(e) = crate::sync::write_file(&config_dir.join(HOME_BASE_FILE), &serde_json::to_vec_pretty(&file).unwrap_or_default()) {
+            tracing::warn!("layers: couldn't write {HOME_BASE_FILE}: {e}");
+        }
+    }
+}
+
+/// The homeBase a layers.json names, if it names one with an id.
+pub fn home_base_of(doc: &Value) -> Option<&Value> {
+    doc.get("homeBase").filter(|h| h.get("id").and_then(|i| i.as_str()).is_some_and(|i| !i.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn layer(name: &str, key: &str, led: &str) -> Value {
+        json!({
+            "name": name,
+            "keys": KEY_ROWS.iter().map(|n| vec![key; *n]).collect::<Vec<_>>(),
+            "leds": LED_ROWS.iter().map(|n| vec![led; *n]).collect::<Vec<_>>(),
+            "dpad": vec![vec![led; 4]; 2],
+            "encoders": vec![vec![key; 2]; ENCODERS],
+        })
+    }
+
+    fn doc() -> Value {
+        json!({ "version": 1, "layers": [layer("_QWERTY", "KC_A", "CYAN"), { "name": "_APP", "host": true }, layer("_NAV", "_______", "___t___")] })
+    }
+
+    fn set(doc: &Value, pairs: &[(&str, &str)]) -> Value {
+        let cells = pairs.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        let (out, missed) = with_cells(doc, &cells);
+        assert!(missed.is_empty(), "{missed:?}");
+        out
+    }
+
+    #[test]
+    fn cells_round_trip() {
+        let d = doc();
+        let c = cells(&d);
+        // two layers of 74 keys, 58 leds, 8 dpad leds, 12 encoder turns, 18 encoder leds; none for _APP
+        assert_eq!(c.len(), 2 * (74 + 58 + 8 + 12 + 18));
+        assert_eq!(c["_QWERTY.keys.6.9"], json!("KC_A"));
+        assert_eq!(c["_NAV.encoderLeds.5.2"], json!("___t___"), "no encoderLeds: all transparent");
+        assert!(!c.keys().any(|k| k.starts_with("_APP.")));
+        let changed = set(&d, &[("_NAV.keys.0.1", "KC_B"), ("_NAV.encoderLeds.2.0", "GREEN")]);
+        assert_eq!(cells(&changed)["_NAV.keys.0.1"], json!("KC_B"));
+        assert_eq!(changed["layers"][2]["encoderLeds"][2][0], json!("GREEN"), "encoderLeds made, then set");
+        assert_eq!(changed["layers"][2]["encoderLeds"][2][1], json!("___t___"));
+        let (_, missed) = with_cells(&d, &BTreeMap::from([("_APP.keys.0.0".to_string(), json!("KC_A")), ("_GONE.keys.0.0".to_string(), json!("KC_A")), ("_NAV.keys.4.10".to_string(), json!("KC_A"))]));
+        assert_eq!(missed.len(), 3);
+    }
+
+    // gen-layers.py's canonical_json, on a small file
+    #[test]
+    fn format_is_gen_layers() {
+        let d = json!({
+            "version": 1,
+            "homeBase": { "id": "a1b2", "name": "ChrisPro" },
+            "layers": [ { "name": "_APP", "host": true }, { "name": "_X", "keys": [["KC_A", "LT(0,KC_N)"], ["KC_\"Q"]], "dpad": [["CYAN"]] } ]
+        });
+        let want = "{\n  \"version\": 1,\n  \"homeBase\": {\"name\": \"ChrisPro\", \"id\": \"a1b2\"},\n  \"layers\": [\n    {\n      \"name\": \"_APP\",\n      \"host\": true\n    },\n    {\n      \"name\": \"_X\",\n      \"keys\": [\n        [\"KC_A\", \"LT(0,KC_N)\"],\n        [\"KC_\\\"Q\"]\n      ],\n      \"dpad\": [\n        [\"CYAN\"]\n      ]\n    }\n  ]\n}\n";
+        assert_eq!(String::from_utf8(format(&d)).unwrap(), want);
+        assert_eq!(py_string("é"), "\"\\u00e9\"");
+    }
+
+    // the firmware repo's own layers.json comes back byte for byte (skipped on a Mac without the repo)
+    #[test]
+    fn format_matches_the_repo_file() {
+        let path = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO).join(REPO_LAYERS);
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(String::from_utf8(format(&v)).unwrap(), String::from_utf8(bytes).unwrap());
+    }
+
+    // layers-on-keyboard.md's table: untouched takes the new default; changed here and not in the factory keeps it;
+    // changed in both keeps the current and lists it; a layer the new firmware doesn't have is left out
+    #[test]
+    fn factory_merge_table() {
+        let old = doc();
+        let new = set(&old, &[("_QWERTY.keys.0.0", "KC_1"), ("_QWERTY.keys.0.2", "KC_3"), ("_QWERTY.keys.0.3", "KC_4")]);
+        let mut current = set(&old, &[("_QWERTY.keys.0.1", "KC_X"), ("_QWERTY.keys.0.2", "KC_Y"), ("_QWERTY.keys.0.3", "KC_4")]);
+        current["homeBase"] = json!({ "name": "ChrisPro", "id": "a1" });
+        current["layers"].as_array_mut().unwrap().push(layer("_GONE", "KC_Z", "RED"));
+        let m = factory_merge(Some(&old), &current, &new);
+        let c = cells(&m.doc);
+        assert_eq!(c["_QWERTY.keys.0.0"], json!("KC_1"), "untouched: the new default");
+        assert_eq!(c["_QWERTY.keys.0.1"], json!("KC_X"), "changed here only: kept");
+        assert_eq!(c["_QWERTY.keys.0.2"], json!("KC_Y"), "changed in both: the current file wins");
+        assert_eq!(c["_QWERTY.keys.0.3"], json!("KC_4"), "changed the same way in both");
+        assert_eq!(m.not_taken, vec!["_QWERTY.keys.0.2".to_string()]);
+        assert_eq!(m.left_out.len(), 74 + 58 + 8 + 12 + 18, "every _GONE cell");
+        assert!(!c.keys().any(|k| k.starts_with("_GONE.")));
+        assert_eq!(m.doc["homeBase"]["name"], json!("ChrisPro"), "the current file's homeBase is kept");
+        // the firmware reseeded an untouched file: nothing changes, nothing listed
+        let m = factory_merge(Some(&old), &new, &new);
+        assert_eq!((cells(&m.doc), m.not_taken.len()), (cells(&new), 0));
+        // no old factory file: every current cell kept
+        let m = factory_merge(None, &current, &new);
+        assert_eq!(cells(&m.doc)["_QWERTY.keys.0.0"], json!("KC_A"));
+    }
+
+    #[test]
+    fn overlay_applied_keeps_the_effective_layers() {
+        let names = Names::parse(&json!({ "colours": [ { "name": "___t___", "values": [255, 255] }, { "name": "GREEN", "values": [85, 255] }, { "name": "CYAN", "values": [128, 255] } ] }));
+        let overlay = json!({
+            "version": 1,
+            "defines": { "KC_TAB_R": "LGUI(LALT(KC_RIGHT))" },
+            "cells": {
+                "_QWERTY.encoders.0.0": "KC_TAB_R",
+                "_QWERTY.encoderLeds.0.0": [128, 255, "CYAN"],
+                "_QWERTY.encoderLeds.0.1": [85, 255],
+                "_QWERTY.leds.0.0": [1, 2],
+                "_APP.keys.0.0": "KC_A",
+            }
+        });
+        let (out, left_out) = apply_overlay(&doc(), &overlay, &names);
+        let c = cells(&out);
+        assert_eq!(c["_QWERTY.encoders.0.0"], json!("KC_TAB_R"));
+        assert_eq!(c["_QWERTY.encoderLeds.0.0"], json!("CYAN"));
+        assert_eq!(c["_QWERTY.encoderLeds.0.1"], json!("GREEN"), "[h, s] by the colour with that value");
+        assert_eq!(c["_QWERTY.leds.0.0"], json!("CYAN"), "a colour with no name stays as it was");
+        assert_eq!(left_out.len(), 2, "{left_out:?}");
+        let (changed, layers) = changed_cells(&doc(), &out);
+        assert_eq!(changed.len(), 3);
+        assert_eq!(layers, vec!["_QWERTY".to_string()]);
+    }
+}
