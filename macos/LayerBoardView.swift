@@ -84,6 +84,7 @@ enum BoardTarget: Equatable {
     case key(index: Int, led: Int?)
     case dpad(index: Int, led: Int?)
     case encoder(Int)
+    case pedal(Int) // the pedals' panel: each foot's left, toe, ball, right, left foot first
 }
 
 final class LayerBoardView: PixelBoardView {

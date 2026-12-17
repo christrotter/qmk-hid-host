@@ -15,6 +15,8 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
     /// The layer as compiled into the firmware (layers.json), for Use Factory.
     var factory: (String) -> BaseLayer? = { _ in nil }
     var keymap = KeymapNames()
+    /// The pedals' own keycodes, for a pedal's search and check in place of the keyboard's (BaseLayers.pedalKeymap).
+    var pedalKeymap = KeymapNames()
     var colours = LedColours(defines: [:])
     /// The popover closed.
     var onClose: () -> Void = {}
@@ -71,8 +73,11 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         switch target {
         case .key(let index, _), .dpad(let index, _): return [layer.keys[index]]
         case .encoder(let e): return layer.encoders[e]
+        case .pedal(let i): return [layer.pedalKeys[i]]
         }
     }
+
+    private var isPedal: Bool { if case .pedal? = current?.target { true } else { false } }
 
     /// The led cells a part has: a key's or dpad button's one, an encoder's three (its own, then each turn's).
     private func leds(_ layer: BaseLayer, _ target: BoardTarget) -> [String] {
@@ -80,6 +85,7 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         case .key(_, let led?): return [layer.leds[led]]
         case .dpad(_, let led?): return [layer.dpad[led]]
         case .encoder(let e): return layer.encoderLeds[e]
+        case .pedal(let i): return [layer.pedalLeds[i]]
         default: return []
         }
     }
@@ -91,6 +97,7 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
             case .key(_, let led?): l.leds[led] = value
             case .dpad(_, let led?): l.dpad[led] = value
             case .encoder(let e): l.encoderLeds[e][row] = value
+            case .pedal(let i): l.pedalLeds[i] = value
             default: break
             }
         }
@@ -103,6 +110,7 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
             switch target {
             case .key(let index, _), .dpad(let index, _): l.keys[index] = value
             case .encoder(let e): l.encoders[e][row] = value
+            case .pedal(let i): l.pedalKeys[i] = value
             }
         }
         refresh()
@@ -123,7 +131,9 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         let title = NSTextField(labelWithString: name)
         title.font = Theme.heading
         content.addArrangedSubview(title)
-        content.addArrangedSubview(secondary("On \(layer.title). Save Layers puts it on the keyboard, no flashing needed."))
+        content.addArrangedSubview(secondary(isPedal
+            ? "On \(layer.title), on the foot pedals. Save Layers puts it in the keyboard's layers, and the host sends the pedals theirs, no flashing needed."
+            : "On \(layer.title). Save Layers puts it on the keyboard, no flashing needed."))
         let cells = values(layer, target)
         let base = factory(layerName)
         let factoryCells = base.map { values($0, target) }
@@ -169,6 +179,8 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         for (row, current) in ledCells.enumerated() {
             let popup = ThemedPopUpButton()
             var names = colours.names
+            // the pedals' block has no base effect (the pedals' layer_block.c): transparent, off or a colour
+            if isPedal { names.removeAll { ["___b___", "___n___"].contains($0) } }
             if !names.contains(current) { names.insert(current, at: 0) }
             let help = encoder ? Self.encoderLedHelp : Self.ledHelp
             for n in names {
@@ -271,7 +283,7 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         _ = entry.view
         entry.candidates = candidates()
         let names = layerNames()
-        let keymap = self.keymap
+        let keymap = isPedal ? pedalKeymap : self.keymap
         entry.check = { text in layerCellProblem(text, layers: names, keymap: keymap) }
         entry.done = { [weak self] text in self?.setValue(text.trimmingCharacters(in: .whitespaces), row: row) }
         searchPopover = popover
@@ -293,7 +305,7 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
                 .map { KeycodeCandidate(keycode: "\($0.0)(\(layer))", title: "\($0.0)(\(layer))", detail: $0.1) }
             list.append(KeycodeCandidate(keycode: "LT(\(layer), kc)", title: "LT(\(layer), kc)", detail: "held: \(t); tapped: a key"))
         }
-        list += keymap.entries.map { KeycodeCandidate(keycode: $0.name, title: $0.name, detail: $0.detail) }
+        list += (isPedal ? pedalKeymap : keymap).entries.map { KeycodeCandidate(keycode: $0.name, title: $0.name, detail: $0.detail) }
         list += qmkKeycodeSections.flatMap { section in
             section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description) }
         }

@@ -93,6 +93,10 @@ struct BaseLayer: Equatable {
     var dpad: [String] // DPADMAP's order: each half's four, counter-clockwise from 12 o'clock, left then right
     var encoders: [[String]] // [ccw, cw] x 6: left top lower, left top upper, left ring, then the right's
     var encoderLeds: [[String]] // [own, ccw, cw] x 6, in encoders' order; layers.json's optional encoderLeds (firmware 5.17.0)
+    /// The foot pedals' cells (the pedals' layers-on-pedals.md: their layers are the keyboard's): each foot's left, toe,
+    /// ball, right, left foot first. layers.json's optional pedalKeys and pedalLeds; without them transparent.
+    var pedalKeys: [String] = Array(repeating: "_______", count: BaseLayers.pedalCount)
+    var pedalLeds: [String] = Array(repeating: "___t___", count: BaseLayers.pedalCount)
 
     var title: String { name.hasPrefix("_") ? String(name.dropFirst()) : name }
 }
@@ -126,7 +130,7 @@ final class BaseLayers {
     private var loaded: [String] = []
     private var savedFile: (path: String, modified: Date?)?
 
-    static let keyCount = 74, ledCount = 58, dpadCount = 8, encoderCount = 6, encoderLedCount = 3
+    static let keyCount = 74, ledCount = 58, dpadCount = 8, encoderCount = 6, encoderLedCount = 3, pedalCount = 8
     static let overlayName = "layers-overlay.json"
     static let factoryName = "layers-factory.json", namesName = "layer-names.json"
 
@@ -251,7 +255,12 @@ final class BaseLayers {
     /// The cells of a layer that differ from another, by name.
     static func differences(_ a: BaseLayer, _ b: BaseLayer) -> [String] {
         guard !a.host, !b.host else { return [] }
-        return cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key)
+        let pedals = (0..<pedalCount).flatMap { i -> [String] in
+            let at = "\(i / 4).\(i % 4)"
+            return (a.pedalKeys[i] != b.pedalKeys[i] ? ["\(a.name).pedalKeys.\(at)"] : [])
+                + (a.pedalLeds[i] != b.pedalLeds[i] ? ["\(a.name).pedalLeds.\(at)"] : [])
+        }
+        return cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals
     }
 
     private var overlayCells: [String: Any] { overlay["cells"] as? [String: Any] ?? [:] }
@@ -295,6 +304,7 @@ final class BaseLayers {
             case .key(let index, let led): return layer.keys[index] != factory.keys[index] || led.map { layer.leds[$0] != factory.leds[$0] } == true
             case .dpad(let index, let led): return layer.keys[index] != factory.keys[index] || led.map { layer.dpad[$0] != factory.dpad[$0] } == true
             case .encoder(let e): return layer.encoders[e] != factory.encoders[e] || layer.encoderLeds[e] != factory.encoderLeds[e]
+            case .pedal(let i): return layer.pedalKeys[i] != factory.pedalKeys[i] || layer.pedalLeds[i] != factory.pedalLeds[i]
             }
         }
     }
@@ -327,6 +337,13 @@ final class BaseLayers {
                 // optional in the file: kept if it was there, added once a colour isn't transparent
                 if list[i]["encoderLeds"] != nil || layer.encoderLeds.joined().contains(where: { $0 != "___t___" }) {
                     list[i]["encoderLeds"] = layer.encoderLeds
+                }
+                // the pedals' parts the same way: kept if there, added once a cell isn't transparent
+                if list[i]["pedalKeys"] != nil || layer.pedalKeys.contains(where: { $0 != "_______" }) {
+                    list[i]["pedalKeys"] = LayerFile.rows(layer.pedalKeys, [4, 4])
+                }
+                if list[i]["pedalLeds"] != nil || layer.pedalLeds.contains(where: { $0 != "___t___" }) {
+                    list[i]["pedalLeds"] = LayerFile.rows(layer.pedalLeds, [4, 4])
                 }
             }
             root["layers"] = list
@@ -394,6 +411,23 @@ final class BaseLayers {
         return Self.differences(layer, base).count
     }
 
+    /// The pedals' own keycodes (KC_KB_RECT and the like), for a pedal's keycode search: as the pedals told the host
+    /// (layers-status.json's pedals.keycodes), else from the pedals' keymap.h in the firmware repo. Never the keyboard's
+    /// custom keycodes, whose numbers mean something else on the pedals.
+    var pedalKeymap: KeymapNames {
+        let detail = "the pedals' own keycode"
+        if let configDir, let data = try? Data(contentsOf: configDir.appendingPathComponent("layers-status.json")),
+           let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let names = (status["pedals"] as? [String: Any])?["keycodes"] as? [String], !names.isEmpty {
+            return KeymapNames(entries: names.map { ($0, detail) })
+        }
+        guard let repo = FirmwareRepo.url,
+              let text = try? String(contentsOf: repo.appendingPathComponent("keyboards/handwired/arcpedals_mk2/keymaps/christrotter/keymap.h"), encoding: .utf8),
+              let line = text.split(separator: "\n").first(where: { $0.contains("define PEDAL_CUSTOM_KEYCODES") }) else { return KeymapNames() }
+        let names = line.matches(of: #/X\(([A-Za-z0-9_]+)\)/#).map { String($0.output.1) }
+        return KeymapNames(entries: names.map { ($0, detail) })
+    }
+
     /// The text that names this Mac's layers, for the board's note.
     var sourceNote: String {
         switch source {
@@ -427,8 +461,12 @@ final class BaseLayers {
             guard encoderLeds.count == encoderCount, encoderLeds.allSatisfy({ $0.count == encoderLedCount }) else {
                 throw BadFile(errorDescription: "\(name): encoderLeds should be \(encoderCount) [own, ccw, cw] triples")
             }
-            return BaseLayer(name: name, host: false, keys: try flat("keys", keyCount), leds: try flat("leds", ledCount),
-                             dpad: try flat("dpad", dpadCount), encoders: encoders, encoderLeds: encoderLeds)
+            var out = BaseLayer(name: name, host: false, keys: try flat("keys", keyCount), leds: try flat("leds", ledCount),
+                                dpad: try flat("dpad", dpadCount), encoders: encoders, encoderLeds: encoderLeds)
+            // optional: a layer without them has its pedals transparent
+            if layer["pedalKeys"] != nil { out.pedalKeys = try flat("pedalKeys", pedalCount) }
+            if layer["pedalLeds"] != nil { out.pedalLeds = try flat("pedalLeds", pedalCount) }
+            return out
         }
     }
 }

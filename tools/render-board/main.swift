@@ -85,6 +85,7 @@ func render(fixtures: URL, out: URL) {
                         case .key(let index, _): return index % 7 == 0
                         case .dpad(let index, _): return index == 66
                         case .encoder(let e): return e == 4
+                        case .pedal: return false
                         }
                     }
                 }
@@ -107,7 +108,22 @@ func render(fixtures: URL, out: URL) {
             pedals.layerColour = { Theme.qmkColour("TEAL") }
             png(pedals, size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-app-\(suffix)"))
             png(PedalBoardView(frame: .zero), size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-base-\(suffix)"))
-            count += 3
+            // a base layer's pedal cells (the fixture's layers.json predates them: the repo's _QWERTY and _MGMT cells),
+            // and on NAV, all transparent, the bottom layer's faint with two marked changed
+            var qwerty = bottom, mgmt = nav
+            qwerty.pedalKeys = ["MS_BTN1", "MS_WHLD", "MO(_MGMT)", "MS_WHLR", "MS_WHLL", "MS_WHLU", "MO(_MGMT)", "MS_BTN3"]
+            qwerty.pedalLeds = ["ORANGE", "RED", "CYAN", "PINK", "PINK", "GREEN", "{5, 5, 255}", "SPRING"]
+            mgmt.pedalKeys = ["_______", "KC_M", "_______", "_______", "_______", "_______", "_______", "_______"]
+            mgmt.pedalLeds = ["___t___", "BLUE", "___t___", "___t___", "___t___", "___t___", "___t___", "___t___"]
+            for (name, layer) in [("qwerty", qwerty), ("nav", mgmt)] {
+                let base = PedalBoardView(frame: .zero)
+                base.colours = colours
+                base.below = qwerty
+                base.shown = layer
+                if name == "nav" { base.changed = { target in target == .pedal(1) || target == .pedal(6) } }
+                png(base, size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-base-\(name)-\(suffix)"))
+            }
+            count += 5
         }
     }
     print("rendered \(count) images to \(out.path)")

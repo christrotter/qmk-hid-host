@@ -203,7 +203,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var shownLayer = UserDefaults.standard.string(forKey: layerKey) ?? appLayer
     private let layerPage = NSView()
     private let layerBoard = LayerBoardView()
-    private let layerPedals = PedalBoardView() // under the keyboard: the pedals' base layer, read only (phase 2b)
+    private let layerPedals = PedalBoardView() // under the keyboard: the layer's pedal cells (layers-on-pedals.md, phase 5)
     private let layerNote = NSTextField(wrappingLabelWithString: "")
     // editing base layers: each edited layer's draft until Save Layers writes layers-overlay.json
     private var layerDrafts: [String: BaseLayer] = [:]
@@ -537,11 +537,23 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             self.layerBoard.openPart = name
             self.layerEditor.open(layer: layer.name, target: target, name: name, at: rect, of: self.layerBoard)
         }
+        layerPedals.onEdit = { [weak self] target, name, rect in
+            guard let self, let layer = self.shownBaseLayer else { return }
+            if let why = self.cantEditLayers ?? self.cantEditPedals {
+                self.layerPedals.openSlot = nil
+                self.sayLayers(why, problem: true)
+                return
+            }
+            self.layerEditor.open(layer: layer.name, target: target, name: name, at: rect, of: self.layerPedals)
+        }
         layerEditor.layer = { [weak self] name in self?.layerDrafts[name] ?? self?.layers.layers.first { $0.name == name } }
         layerEditor.change = { [weak self] name, action, edit in self?.editLayer(name, action, edit) }
         layerEditor.layerNames = { [weak self] in self?.layers.layers.map(\.name) ?? [] }
         layerEditor.factory = { [weak self] name in self?.layers.factory.first { $0.name == name } }
-        layerEditor.onClose = { [weak self] in self?.layerBoard.openPart = nil }
+        layerEditor.onClose = { [weak self] in
+            self?.layerBoard.openPart = nil
+            self?.layerPedals.openSlot = nil
+        }
         layerSave.target = self
         layerSave.action = #selector(saveLayersClicked)
         layerSave.isPrimary = true
@@ -609,6 +621,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerBoard.shown = shown
             layerBoard.changed = layers.isChanged(shown, from: layers.factory.first { $0.name == name })
         }
+        if name == shownLayer || name == layerBoard.below?.name { showPedals() }
         updateLayerBar()
     }
 
@@ -660,6 +673,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             case "offline": text = HomeBase.isOn ? "Saved: \(fromFactory). On the keyboard when it connects." : "The keyboard's layers, as last seen."
             default: text = "Saved: \(fromFactory)."
             }
+            if let (pedals, bad) = pedalsLayerStatus() {
+                text += " " + pedals
+                problem = problem || bad
+            }
             if let notTaken = layerStatus["factory_not_taken"] as? [String], let first = notTaken.first {
                 text += " \(notTaken.count == 1 ? "1 change" : "\(notTaken.count) changes") in the new firmware's factory layout not taken, "
                     + "because you'd changed \(notTaken.count == 1 ? "that key" : "those keys") (\(first)\(notTaken.count > 1 ? ", …" : "")): Use Factory takes one."
@@ -690,6 +707,44 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             problem = true
         }
         return (text, problem)
+    }
+
+    /// The pedals' panel for the layer showing: its pedal cells as edited so far, the bottom layer's under them.
+    private func showPedals() {
+        guard let shown = shownBaseLayer else { return }
+        let bottom = layers.layers.first { !$0.host }
+        layerPedals.colours = layers.colours
+        layerPedals.below = bottom.map { layerDrafts[$0.name] ?? $0 }
+        layerPedals.shown = shown
+        layerPedals.changed = layers.isChanged(shown, from: layers.factory.first { $0.name == shown.name })
+    }
+
+    /// What the pedals are doing with their cells, from layers-status.json's pedals (the host's pedal_layers.rs); nil
+    /// with no pedals.
+    private func pedalsLayerStatus() -> (String, Bool)? {
+        guard let p = layerStatus["pedals"] as? [String: Any], let status = p["status"] as? String else { return nil }
+        let errors = p["errors"] as? [String] ?? []
+        var text: String, bad = false
+        switch status {
+        case "applied": text = p["other_foot"] as? String == "different" ? "The pedals: on the foot with the cable, the other foot next." : "The pedals: on both feet."
+        case "pending": text = "The pedals: once no pedal is down."
+        case "stale", "none", "other-keyboard", "other-firmware": text = "The pedals: the host is sending them their layers."
+        case "damaged": text = "The pedals couldn't read their layers; the host sends them once more."; bad = true
+        case "safe-start": text = "The pedals are in safe start: their built-in layers until they're plugged in again."; bad = true
+        case "unsupported": text = "The pedals' firmware is older than 1.5.0, so they run their built-in layers."; bad = true
+        default: return nil // offline: no pedals
+        }
+        if let first = errors.first {
+            text += " \(errors.count == 1 ? "1 pedal setting" : "\(errors.count) pedal settings") left transparent: \(first)"
+            bad = true
+        }
+        return (text, bad)
+    }
+
+    /// Why the pedals' cells can't be changed, or nil: with keyboard firmware older than 5.18.0 the layers are an
+    /// overlay, which has no pedal cells.
+    private var cantEditPedals: String? {
+        layers.source == .overlay ? "The pedals' layers need the keyboard's firmware 5.18.0 or later (its layers.json)." : nil
     }
 
     /// Why the base layers can't be changed on this Mac now, or nil: away without the keyboard, or while the keyboard's
@@ -936,6 +991,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if changed {
             layerEditor.keymap = layers.keymap
             layerEditor.colours = layers.colours
+            layerEditor.pedalKeymap = layers.pedalKeymap
         }
         if changed || !names.contains(shownLayer) { showLayer(names.contains(shownLayer) ? shownLayer : Self.appLayer) }
         if changed { refreshList() }
@@ -962,8 +1018,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerBoard.below = layerDrafts[layerBoard.below?.name ?? ""] ?? layerBoard.below
         layerBoard.shown = layerDrafts[layer.name] ?? layer
         layerBoard.changed = layers.isChanged(layerBoard.shown!, from: layers.factory.first { $0.name == layer.name })
+        showPedals()
         let below = layerBoard.below.flatMap { $0.name == layer.name ? nil : $0.title }
-        layerNote.stringValue = "\(layer.title): \(layers.sourceNote), changes from the factory layout marked with a dot. Click a key, dpad or encoder to change it."
+        layerNote.stringValue = "\(layer.title): \(layers.sourceNote), changes from the factory layout marked with a dot. Click a key, dpad, encoder or pedal to change it."
             + (below.map { " Faint labels are transparent keys, showing \($0)'s." } ?? "")
         updateLayerBar()
     }

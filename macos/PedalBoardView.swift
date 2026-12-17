@@ -33,9 +33,12 @@ struct BoardSlotState {
 ///
 /// - an app profile (`state` set): its slots, clickable, with the profile's leds and the indicators in its colour;
 ///   pointing at one shows what it does, a click (or Return) asks `onSelect` to open its popover.
-/// - otherwise the pedals' base layer, `_QWERTY`'s pedal cells (arcpedals_mk2 1.3.0: the pedals' layers are the
-///   keyboard's, their cells in its layers.json), fixed here and read only until the base layer editor takes them on
-///   (layers-on-pedals.md, phase 5): a click (or Return) opens a popover saying what the pedal does, `inspect`.
+/// - a base layer (`shown` set): that layer's pedal cells in layers.json (the pedals' layers are the keyboard's,
+///   layers-on-pedals.md), a transparent one showing the bottom layer's (`below`) faint, changed ones marked with a dot
+///   (`changed`), the indicators in the layer's colour; a click (or Return) asks `onEdit` to open the cell's editor
+///   (LayerEditController), as the keyboard's board does.
+/// - neither: `_QWERTY`'s pedal cells as the firmware was first built with them, read only, `inspect` saying what one
+///   does (the render tool's fixture).
 final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegate {
     var state: ((String) -> BoardSlotState)? { didSet { rebuild() } }
     var onSelect: ((String, NSRect) -> Void)?
@@ -45,6 +48,14 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
     var screenTitle: (() -> String)?
     /// The control whose editor is open, outlined until it closes.
     var openSlot: String? { didSet { needsDisplay = true } }
+    /// Base layer mode: the layer shown, as edited so far, and the bottom layer, which a transparent pedal shows.
+    var shown: BaseLayer? { didSet { rebuild() } }
+    var below: BaseLayer? { didSet { rebuild() } }
+    var colours = LedColours(defines: [:]) { didSet { needsDisplay = true } }
+    /// Base layer mode: whether a pedal differs from the factory layer, for its dot.
+    var changed: ((BoardTarget) -> Bool)? { didSet { needsDisplay = true } }
+    /// Base layer mode: a pedal clicked, with its name and where it is, to open its editor.
+    var onEdit: ((BoardTarget, String, NSRect) -> Void)?
     private var hover: String? { didSet { if hover != oldValue { needsDisplay = true } } }
     /// The control the keyboard moves between (BoardFocus.swift), outlined while the board has the focus.
     private var focused: Int? { didSet { if focused != oldValue { needsDisplay = true } } }
@@ -134,14 +145,15 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
             let label = screenTitle?() ?? "APP"
             title = label == "APP" ? "APP" : "APP: \(label)"
         } else {
-            title = "QWERTY"
+            title = shown?.title ?? "QWERTY"
         }
         drawTitleBar(NSRect(x: origin.x, y: origin.y, width: Self.size.width * scale, height: Self.titleBar * scale),
                      device: "ARCPEDALS MK2", title: title)
-        let indicators = appMode ? (layerColour?() ?? .white) : Self.baseIndicators
+        let indicators = appMode ? (layerColour?() ?? .white) : shownColour ?? Self.baseIndicators
         for foot in 0..<2 { drawFoot(foot, indicators: indicators) }
         for (i, control) in controls.enumerated() {
             drawControl(control, index: i, hovered: control.slot == hover || control.slot == openSlot)
+            if !appMode, shown != nil, changed?(.pedal(i)) == true { drawChangedDot(control) }
         }
         if let focused, focused < controls.count, hasFocus {
             let outline = box(controls[focused].hit.insetBy(dx: -8, dy: -8), foot: controls[focused].foot, radius: 16)
@@ -198,10 +210,26 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
         var faint = false
     }
 
+    /// The base layer's own colour (`LAYER_<name>_COLOUR`), which the indicators show.
+    private var shownColour: NSColor? {
+        guard let shown, case .hsv(let colour)? = colours.colour("LAYER_\(shown.title)_COLOUR") else { return nil }
+        return colour
+    }
+
+    private func led(_ name: String) -> NSColor? {
+        if case .hsv(let colour)? = colours.colour(name) { return colour }
+        return nil
+    }
+
     private func look(_ control: Control, index: Int) -> Look {
         if let state = state?(control.slot) {
             if state.set || state.led != nil { return Look(label: state.label, led: state.led, set: state.set) }
             return Look(label: state.label, faint: true)
+        }
+        if let layer = shown, index < layer.pedalKeys.count {
+            let own = keyLabel(layer.pedalKeys[index]), colour = led(layer.pedalLeds[index])
+            if own.isEmpty, let below, below.name != layer.name { return Look(label: keyLabel(below.pedalKeys[index]), led: colour, faint: true) }
+            return Look(label: own, led: colour)
         }
         let base = editorSlots.first { $0.name == control.slot }?.base ?? ""
         return Look(label: base, led: Theme.qmkColour(Self.baseLeds[index]))
@@ -260,6 +288,18 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
         NSGraphicsContext.restoreGraphicsState()
     }
 
+    /// A dot in the pedal's top corner: changed from the factory layer, as the keyboard's board marks a key.
+    private func drawChangedDot(_ control: Control) {
+        let r = frame(control), d: CGFloat = 8
+        let dot = NSRect(x: r.maxX - d * 1.6, y: r.minY + d * 0.6, width: d, height: d)
+        (control.side ? Theme.accent : cap.accent).setFill()
+        let p = Theme.isPixel ? NSBezierPath(rect: dot) : NSBezierPath(ovalIn: dot)
+        p.fill()
+        Theme.line.setStroke()
+        p.lineWidth = 1
+        p.stroke()
+    }
+
     // MARK: pointing
 
     private func title(_ slot: String) -> String { editorSlots.first { $0.name == slot }?.title ?? slot }
@@ -289,7 +329,14 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
     /// A control's popover: its editor in an app profile (`onSelect`), what it does on the base layer.
     private func open(_ i: Int) {
         let c = controls[i]
-        if appMode { onSelect?(c.slot, frame(c)) } else { inspect(c, index: i) }
+        if appMode {
+            onSelect?(c.slot, frame(c))
+        } else if shown != nil, let onEdit {
+            openSlot = c.slot
+            onEdit(.pedal(i), title(c.slot), frame(c))
+        } else {
+            inspect(c, index: i)
+        }
     }
 
     private var popover: NSPopover?
@@ -351,6 +398,15 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
         guard let i = control(at: point) else { return "" }
         let c = controls[i]
+        if state == nil, let layer = shown, i < layer.pedalKeys.count {
+            let own = layer.pedalKeys[i]
+            var lines = [title(c.slot)]
+            lines.append(own == "_______" && below != nil && below?.name != layer.name
+                ? "\(own) (transparent: \(below!.pedalKeys[i]) from \(below!.title))" : own)
+            lines.append("led: \(layer.pedalLeds[i])")
+            if changed?(.pedal(i)) == true { lines.append("changed from the factory layout") }
+            return lines.joined(separator: "\n")
+        }
         guard let state = state?(c.slot) else {
             let base = editorSlots.first { $0.name == c.slot }?.base ?? ""
             return "\(title(c.slot)): \(base)\nThe pedals' base layer (QWERTY); click for more"

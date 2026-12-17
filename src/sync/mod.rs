@@ -170,6 +170,13 @@ struct LayersSync {
 // the keyboard's layout id and the pedals'
 type PedalsKey = (u32, u32, u32, u32);
 
+// the pedals' own keycodes by name, in their numbers' order
+fn pedal_keycode_names(keycodes: Option<&CustomKeycodes>) -> Vec<String> {
+    let mut named: Vec<(&String, &u16)> = keycodes.map(|k| k.iter().collect()).unwrap_or_default();
+    named.sort_by_key(|(_, v)| **v);
+    named.into_iter().map(|(n, _)| n.clone()).collect()
+}
+
 struct PedalsSync {
     client: PedalLayersClient,
     keycodes: Option<(u32, CustomKeycodes)>, // the pedals' own keycodes, and the pedals' layout id they were asked under
@@ -1130,6 +1137,8 @@ impl Worker {
             "block": format!("{:08x}", info.crc),
             "other_foot": (["unknown", "same", "different"][info.other_foot.min(2) as usize]),
             "pending": info.pending,
+            // the pedals' own keycodes, for the app's keycode search on a pedal
+            "keycodes": pedal_keycode_names(p.keycodes.as_ref().map(|k| &k.1)),
         });
         Ok(())
     }
