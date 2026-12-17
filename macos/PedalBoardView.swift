@@ -104,6 +104,10 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
     /// The board's width over its height, for a constraint.
     static var aspect: CGFloat { size.width / size.height }
 
+    /// The keyboard's grid on screen: the pedals' panel is `widthShare` of its width over a photo of a different width,
+    /// so a grid pixel here is as many of the photo's pixels as make the same size.
+    override var artPixel: CGFloat { Self.artPixel * Self.size.width / (Self.widthShare * LayerBoardView.renderWidth) }
+
     override var scale: CGFloat { max(0.05, min(bounds.width / Self.size.width, bounds.height / Self.size.height)) }
     private var origin: NSPoint {
         NSPoint(x: ((bounds.width - Self.size.width * scale) / 2).rounded(), y: ((bounds.height - Self.size.height * scale) / 2).rounded())

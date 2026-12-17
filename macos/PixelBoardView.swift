@@ -20,6 +20,8 @@ class PixelBoardView: NSView {
     /// text, recorded as it's drawn (`text`), goes over it at full resolution so it stays readable. The System look draws
     /// it smooth.
     static let artPixel: CGFloat = 6
+    /// This view's grid, in its own render pixels: `artPixel` unless its render pixels are a different size on screen.
+    var artPixel: CGFloat { Self.artPixel }
     /// While the pixel grid is drawn: the bitmap's base transform, and the text waiting to go over it.
     private var recording: CGAffineTransform?
     private var recorded: [(CGAffineTransform, () -> Void)] = []
@@ -36,7 +38,7 @@ class PixelBoardView: NSView {
         guard Theme.isPixel, let view = NSGraphicsContext.current else { return drawBoard() }
         // view points per art pixel, a whole number of the screen's pixels so every block is the same size
         let backing = window?.backingScaleFactor ?? 2
-        let px = max(1, (Self.artPixel * scale * backing).rounded()) / backing
+        let px = max(1, (artPixel * scale * backing).rounded()) / backing
         let w = Int((bounds.width / px).rounded(.up)), h = Int((bounds.height / px).rounded(.up))
         guard w > 0, h > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
               let bitmap = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,

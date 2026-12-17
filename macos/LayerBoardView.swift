@@ -159,6 +159,9 @@ final class LayerBoardView: PixelBoardView {
     required init?(coder: NSCoder) { fatalError() }
 
 
+    /// The board's width in its render pixels.
+    static var renderWidth: CGFloat { 2 * (BoardGeometry.outerEdge - BoardGeometry.innerEdge) + gap }
+
     /// The board's width over its height, for a constraint.
     static var aspect: CGFloat {
         (2 * (BoardGeometry.outerEdge - BoardGeometry.innerEdge) + gap) / (BoardGeometry.bottom - BoardGeometry.top + titleBar)

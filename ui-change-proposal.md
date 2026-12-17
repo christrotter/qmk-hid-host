@@ -186,6 +186,8 @@ Geometry stays in `BoardGeometry` for now. Re-measure against the render (`docs/
 
 **Step 2 done 2026-12-17:** `PedalBoardView` replaces `BoardView`: the mk2 from `PedalGeometry` (the annotated photo's pixels, as measured for the mockups), each foot cut off below the posts, under the keyboard at 0.6 of its width in the profile editor and on the base layer page. App mode: the profile's slots, its leds, the indicators in its colour, the title bar as the keyboard's. Base layer: the pedals' `_SCROLL` (labels from `editorSlots`, leds from `keymap.c`'s ledmap, indicators SPRINGGREEN), read only, whatever keyboard layer is shown; selectable as in app mode (hover, Tab, arrows), a click or Return opens a popover with what it does and its led (the user's fix, 2026-12-17). The renders add `pedals-base-*`. The trackball and ring are left out (retired). Not done: the photo isn't in `docs/board/` (it was pasted into the conversation, never saved); save it there for re-measuring.
 
+**Step 3 done 2026-12-17:** the same grid on both panels: `PixelBoardView.artPixel` is per view, and the pedals' is the photo's pixels that make the keyboard's grid on screen (7.4, from `widthShare` and the two render widths). The render tool draws at 1x, where both already rounded to 3 points, so its images don't change; on a 2x screen the pedals' grid went from 3 to 4 screen pixels, the keyboard's.
+
 ### Phase 2b: pedal base layers (pedal firmware, host, app)
 
 Base layers edit the pedals too, which needs the pedals to run their layers from a JSON file instead of `keymap.c`, as the mk22 did in 5.18.0 (`layers-on-keyboard.md`).
