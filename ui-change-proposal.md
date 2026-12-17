@@ -179,7 +179,7 @@ Geometry stays in `BoardGeometry` for now. Re-measure against the render (`docs/
   - on the right foot, the trackball and its 24-LED ring.
 - The pedals use the same pixel renderer, so they match the keyboard.
 - In an app profile: every pedal clickable as today, with its LED bar, the indicators and the ring in the profile's colour.
-- In a base layer: shown read-only until phase 2b.
+- In a base layer: shown read-only until phase 2b (now editable, below).
 - Add a top-down render or photo of each foot to `docs/board/` to measure from. The annotated right-foot photo is the start.
 
 **Step 1 done 2026-12-17:** the shared parts moved out of `LayerBoardView` into `PixelBoardView` (the pixel grid, the text over it, the caps, led bars, notches, legends, the title bar, the shell colours); the keyboard's render is pixel for pixel the same.
@@ -209,6 +209,8 @@ This is a firmware design first: it gets its own doc in the pedals' folder befor
 **Design written 2026-12-17:** the pedals' `layers-on-pedals.md`. The user's answers: the pedals' layers become the keyboard's (as app profiles are shared), a `pedals` part on each layer of the keyboard's `layers.json`, the pedals following the keyboard's layer state (a new `_LAYER_STATE` from the mk22, relayed); the host compiles the pedal cells into an EEPROM block (QMK's user datablock) sent over a new `_PEDAL_LAYERS` (`0x13`), `_IDENT` byte 14; the indicators the layer's colour; home base writes the repo's file (the same file); safe start the USB foot's right pedal. Then: layer keys on a pedal change the keyboard's layer (the cycle goes), the automouse stays keyboard-only (the pedals' `_MOUSE` dropped), one generator. No open questions.
 
 **Phase 1 of the design built 2026-12-17:** the pedal parts (`pedalKeys`, `pedalLeds`) in the mk22's `layers.json`, read, written, merged and kept out of `layers.bin` by the host and kept by the app's formatter (deployed); the pedals' layers generated from them (pedals 1.3.0, the keyboard's seven layers on their own layer state until phase 2); mk22 5.18.2 for the factory file it carries. Neither firmware flashed yet.
+
+**Phase 2b done 2026-12-17,** all six phases of `layers-on-pedals.md`, checked on the board and both feet: the pedals follow the keyboard's layer state (pedals 1.4.0, mk22 5.19.0), take a layer block in eeprom over `_PEDAL_LAYERS` (pedals 1.5.0), the host builds and writes it from `layers.json` (`src/pedal_layers.rs`), and the base layer page edits the pedals through the key popover (`BoardTarget.pedal`), saved with the keyboard's cells. The user's guide is the mk22's `configuring-the-keyboard.md`.
 
 ### Phase 3: device definitions (app, then host)
 
