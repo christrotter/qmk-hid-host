@@ -1,21 +1,18 @@
 import AppKit
 
-/// The arcpedals mk2, measured off the right foot's photo (its annotated top view, ui-change-proposal.md phase 2), in
-/// that photo's pixels; the left foot is its mirror. Only the toe end is shown: the plate and rails go on down to the
-/// heel, cut off at `bottom`.
+/// The arcpedals mk2, from its definition (`devices/arcpedals_mk2.json`, Devices.swift): measured off the right foot's
+/// photo (its annotated top view, ui-change-proposal.md phase 2), in that photo's pixels; the left foot is its mirror.
+/// Only the toe end is shown: the plate and rails go on down to the heel, cut off at `bottom`. The buttons are the
+/// definition's `parts`; this is the rest.
 enum PedalGeometry {
+    static var device: DeviceDefinition { Devices.pedals }
+    private static var shell: DeviceDefinition.Case { device.case }
     /// The part of the photo shown, per foot.
-    static let left: CGFloat = 130, right: CGFloat = 1040, top: CGFloat = 95, bottom: CGFloat = 905
-    static let plate = NSRect(x: 335, y: 215, width: 480, height: 1230)
+    static let left = device.extent[0], top = device.extent[1], right = device.extent[2], bottom = device.extent[3]
+    static let plate = DeviceDefinition.rect(shell.plate)
     /// The rails either side of the plate, the indicator posts on them.
-    static let rails = [NSRect(x: 160, y: 120, width: 195, height: 1320), NSRect(x: 815, y: 120, width: 195, height: 1320)]
-    static let posts = [NSRect(x: 205, y: 252, width: 100, height: 70), NSRect(x: 195, y: 715, width: 112, height: 78),
-                        NSRect(x: 845, y: 252, width: 100, height: 66), NSRect(x: 855, y: 712, width: 112, height: 80)]
-    /// The main button (TOE) and the secondary (BALL), on the plate.
-    static let toe = NSRect(x: 400, y: 375, width: 172, height: 122)
-    static let ball = NSRect(x: 400, y: 565, width: 205, height: 172)
-    /// The side buttons, on the rails' inner faces, the photo's left one and its right.
-    static let sides = [NSRect(x: 336, y: 528, width: 30, height: 200), NSRect(x: 800, y: 524, width: 30, height: 200)]
+    static let rails = (shell.rails ?? []).map { DeviceDefinition.rect($0) }
+    static let posts = (shell.indicators?.posts ?? []).map { DeviceDefinition.rect($0) }
 }
 
 /// What a board control shows: set by the profile, its LED colour, and a line per action for its tooltip.
@@ -68,24 +65,11 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
         let side: Bool
     }
 
-    /// Per foot left, toe, ball, right, in editorSlots' order (Tab's).
-    private let controls: [Control] = (0..<2).flatMap { foot -> [Control] in
-        let prefix = foot == 0 ? "PEDAL_L" : "PEDAL_R"
-        let g = PedalGeometry.self
-        // the photo's left side button is the foot's left on the right foot; mirrored, the left foot's right
-        let (photoLeft, photoRight) = (g.sides[0], g.sides[1])
-        func side(_ button: NSRect, rail: NSRect) -> NSRect {
-            button.midX < g.plate.midX ? NSRect(x: rail.minX, y: button.minY, width: button.maxX - rail.minX, height: button.height)
-                : NSRect(x: button.minX, y: button.minY, width: rail.maxX - button.minX, height: button.height)
-        }
-        let leftButton = foot == 1 ? photoLeft : photoRight, rightButton = foot == 1 ? photoRight : photoLeft
-        func rail(_ button: NSRect) -> NSRect { button.midX < g.plate.midX ? g.rails[0] : g.rails[1] }
-        return [
-            Control(slot: "\(prefix)_LEFT", foot: foot, button: leftButton, hit: side(leftButton, rail: rail(leftButton)), side: true),
-            Control(slot: "\(prefix)_TOE", foot: foot, button: g.toe, hit: g.toe, side: false),
-            Control(slot: "\(prefix)_BALL", foot: foot, button: g.ball, hit: g.ball, side: false),
-            Control(slot: "\(prefix)_RIGHT", foot: foot, button: rightButton, hit: side(rightButton, rail: rail(rightButton)), side: true),
-        ]
+    /// The definition's pedals, in its order: per foot left, toe, ball, right, editorSlots' order (Tab's), each at its
+    /// cell's index (layers.json's pedal parts).
+    private let controls: [Control] = PedalGeometry.device.parts.compactMap { p in
+        guard let slot = p.slot else { return nil }
+        return Control(slot: slot, foot: p.left ? 0 : 1, button: p.rectangle, hit: p.hitRect, side: p.kind == "side")
     }
 
     /// The base layer's leds (`_QWERTY`'s `pedalLeds`), per control, and its indicators' colour (the layer's,
@@ -105,8 +89,8 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
 
     // MARK: layout: the photo's pixels to the view
 
-    private static let gap: CGFloat = 140 // between the feet
-    private static let titleBar: CGFloat = 64
+    private static var gap: CGFloat { PedalGeometry.device.gap } // between the feet
+    private static var titleBar: CGFloat { PedalGeometry.device.titleBar }
     private static var footWidth: CGFloat { PedalGeometry.right - PedalGeometry.left }
     private static var size: NSSize {
         NSSize(width: 2 * footWidth + gap, height: PedalGeometry.bottom - PedalGeometry.top + titleBar)
@@ -148,7 +132,7 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
             title = shown?.title ?? "QWERTY"
         }
         drawTitleBar(NSRect(x: origin.x, y: origin.y, width: Self.size.width * scale, height: Self.titleBar * scale),
-                     device: "ARCPEDALS MK2", title: title)
+                     device: PedalGeometry.device.title, title: title)
         let indicators = appMode ? (layerColour?() ?? .white) : shownColour ?? Self.baseIndicators
         for foot in 0..<2 { drawFoot(foot, indicators: indicators) }
         for (i, control) in controls.enumerated() {
@@ -184,7 +168,7 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
         plate.fill()
         // the wells the toe and ball buttons sit in
         colours.well.setFill()
-        for button in [g.toe, g.ball] { box(button.insetBy(dx: -14, dy: -14), foot: foot, radius: 34).fill() }
+        for button in controls.filter({ !$0.side && $0.foot == foot }).map(\.button) { box(button.insetBy(dx: -14, dy: -14), foot: foot, radius: 34).fill() }
         // the indicator posts, each with its led glowing along its top
         for post in g.posts {
             let p = box(post, foot: foot, radius: 22)

@@ -68,9 +68,6 @@ let editorSlots: [Slot] = {
     return slots
 }()
 
-/// The slot a key in the keymap's LAYOUT is, by its index there.
-let slotForLayoutIndex: [Int: String] = Dictionary(uniqueKeysWithValues: editorSlots.compactMap { s in s.layoutIndex.map { ($0, s.name) } })
-
 /// What a pedal can do besides a shortcut: mouse keys, and modifiers held while the pedal is down.
 let pedalKeycodes: [(String, String)] = [
     ("Left click", "MS_BTN1"), ("Right click", "MS_BTN2"), ("Middle click", "MS_BTN3"),

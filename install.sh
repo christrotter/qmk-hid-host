@@ -202,6 +202,9 @@ bundle="$work/app.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 # the 8-bit look's font (VT323, SIL OFL, its licence beside it); Theme.swift registers it at launch
 cp "$REPO"/macos/Resources/* "$bundle/Contents/Resources/"
+# the board's device definitions (macos/Devices.swift; a copy in the config folder's devices/ wins)
+mkdir -p "$bundle/Contents/Resources/devices"
+cp "$REPO"/devices/*.json "$bundle/Contents/Resources/devices/"
 # built for MACOS_MIN, not swiftc's default (the SDK's version): developer tools newer than the Mac's macOS made an app
 # that macOS refused to open ("you can't use this app on this version of macOS")
 target="$(uname -m)-apple-macos$MACOS_MIN"

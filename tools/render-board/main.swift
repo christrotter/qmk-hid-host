@@ -50,6 +50,9 @@ func render(fixtures: URL, out: URL) {
         CTFontManagerRegisterFontsForURL(font.absoluteURL as CFURL, .process, nil)
     }
     guard NSFont(name: "VT323", size: 12) != nil else { fail("VT323 didn't load: the 8-bit renders would use the fallback font") }
+    // the repo's device definitions, never the config folder's copy
+    Devices.useConfigFolder = false
+    Devices.folder = URL(string: "../../devices/", relativeTo: URL(fileURLWithPath: #filePath))?.absoluteURL
     let layers: [BaseLayer]
     let colours: LedColours
     do {

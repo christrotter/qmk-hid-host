@@ -215,6 +215,8 @@ This is a firmware design first: it gets its own doc in the pedals' folder befor
 ### Phase 3: device definitions (app, then host)
 
 - **3a:** move the mk22's `BoardGeometry` and index maths, and the mk2's pedal geometry, into `devices/*.json`. `DeviceBoardView` draws from them. The check: the phase 2 render, pixel for pixel.
+
+  **Step 1 done 2026-12-17:** `devices/arcboard_mk22.json` (80 parts, one per line: kind, side, slot, name, LAYOUT, led and encoder indexes, centre, size, rotation; a ring's radii and arc; then the case: frame, neck, surround, housing, palm rest, wing, fins, fin tray, display, trackball, dpad cap) and `devices/arcpedals_mk2.json` (8 pedals: kind main / secondary / side, cell, led, button and hit rects; the plate, rails, indicator posts and their leds), generated once from the code they replace. `macos/Devices.swift` reads them (the config folder's `devices/` first, then the bundle's, which `install.sh` fills; a definition that can't be read draws as a title bar saying so). `BoardGeometry` and `PedalGeometry` are now views of them, and `buildParts` and the pedals' controls are the definitions' parts, so `slotForLayoutIndex` went. The render tool reads the repo's `devices/`. All 28 renders the same pixel for pixel. Step 2 is the one view.
 - **3b:** derive `editorSlots`' device part from the definitions. Keep the Rust tables as they are, but test them against the definitions, so the three can't drift. Making the host read the definitions at runtime waits for a device that needs it.
 
 ### Phase 4: choosing devices (app, host, maybe firmware)

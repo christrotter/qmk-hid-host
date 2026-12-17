@@ -1,72 +1,47 @@
 import AppKit
 
-/// Where everything is on the board, true to life: measured off a top-down render of the right half
-/// (docs/board/mk22-right-top-view.png, in its pixels, about 6 to the mm), the left half its mirror. Indexes are
-/// LAYOUT's (keymap order), LEDMAP's and the encoders' (left top lower, left top upper, left ring, then the right's).
+/// Where everything on the keyboard is, true to life, from its definition (`devices/arcboard_mk22.json`, Devices.swift):
+/// measured off a top-down render of the right half (docs/board/mk22-right-top-view.png, in its pixels, about 6 to the
+/// mm), the left half its mirror. The parts a person presses are the definition's `parts`; this is the rest.
 enum BoardGeometry {
-    /// A key, thumb key, paddle or dpad direction, in the right half's render pixels.
+    /// A key, thumb key, paddle, dpad direction, encoder or fin, in the right half's render pixels.
     struct Element {
         let centre: NSPoint
         let size: NSSize
         let rotation: CGFloat // degrees, clockwise on screen
     }
 
-    static let keySize = NSSize(width: 98, height: 98)
-    // the keywell, columns inner (LAYOUT 6, the Y column) to outer, rows top (the number row) to bottom: it curves, the
-    // outer columns lower
-    static let columns: [[(CGFloat, CGFloat)]] = [
-        [(577, 262), (577, 376), (577, 494), (577, 614)],
-        [(693, 260), (693, 376), (693, 498), (693, 617)],
-        [(809, 267), (809, 380), (809, 501), (809, 621)],
-        [(924, 271), (924, 384), (924, 504), (921, 623)],
-        [(1055, 291), (1046, 405), (1037, 523), (1034, 641)],
-        [(1171, 310), (1164, 426), (1156, 544), (1149, 662)],
-    ]
-    // thumb key 1 (LAYOUT's first of the half's thumb row: Space on the right, Backspace on the left), then round the
-    // trackball; every thumb cap is 1.5U (the readme's FKcaps XDA), the keys' width by one and a half of their length. On
-    // the board thumb 1 stands in front of thumb 2, so it's drawn over it
-    static let thumbSize = NSSize(width: 98, height: 153)
-    static let thumbs: [Element] = [((700, 768), -12), ((618, 835), -12), ((535, 935), -18), ((424, 966), -15), ((326, 848), -15)]
-        .map { Element(centre: NSPoint(x: $0.0.0, y: $0.0.1), size: thumbSize, rotation: $0.1) }
-    // under the keywell's bottom edge, inner to outer
-    static let paddles: [Element] = [800, 900, 1000].map {
-        Element(centre: NSPoint(x: $0, y: 706), size: NSSize(width: 90, height: 38), rotation: 0)
-    }
-    static let dpadCentre = NSPoint(x: 460, y: 716)
-    static let dpadReach: CGFloat = 50 // centre to each direction's
-    static let dpadButton: CGFloat = 46
+    static var device: DeviceDefinition { Devices.keyboard }
+    private static var shell: DeviceDefinition.Case { device.case }
+
+    static let dpadCentre = shell.dpad?.centre ?? .zero
     // the dpad's round cap sitting on the trackball: the four directions are its quarters, the press its centre
-    static let dpadCap: CGFloat = 76, dpadPress: CGFloat = 24 // radii
-    static let trackball = (centre: NSPoint(x: 470, y: 772), radius: CGFloat(88))
-    // the top encoders are wheels standing on their edge, seen from above. On the board they stand about 25 px further out,
-    // over the inner key column; here they keep clear of it, and overlap the screen's edge instead
-    static let topUpper = Element(centre: NSPoint(x: 502, y: 262), size: NSSize(width: 58, height: 160), rotation: 0)
-    static let topLower = Element(centre: NSPoint(x: 496, y: 444), size: NSSize(width: 54, height: 150), rotation: 0)
-    static let ring = (centre: NSPoint(x: 445, y: 815), outer: CGFloat(325), inner: CGFloat(267), from: CGFloat(36), to: CGFloat(228))
+    static let dpadCap: CGFloat = shell.dpad?.radius ?? 0, dpadPress: CGFloat = shell.dpad?.press ?? 0 // radii
+    static let trackball = (centre: shell.trackball?.centre ?? .zero, radius: shell.trackball?.radius ?? 0)
+    /// The ring encoder's arc (both halves have the same, mirrored): the first ring part's.
+    static let ring: (centre: NSPoint, outer: CGFloat, inner: CGFloat, from: CGFloat, to: CGFloat) = {
+        guard let r = device.parts.first(where: { $0.kind == "ring" }), let radii = r.radii, let arc = r.arc else { return (.zero, 0, 0, 0, 0) }
+        return (r.centre, radii[1], radii[0], arc[0], arc[1])
+    }()
     // the screen's glass, blacked out (the board doesn't show what's on it)
-    static let display = NSRect(x: 303, y: 350, width: 182, height: 230)
+    static let display = DeviceDefinition.rect(shell.display)
     // the keywell's frame: the well the keys sit in
-    static let frame: [NSPoint] = [(560, 150), (1240, 196), (1280, 232), (1276, 748), (1240, 762), (1000, 762), (560, 706)]
-        .map { NSPoint(x: $0.0, y: $0.1) }
+    static let frame = DeviceDefinition.points(shell.frame)
     // the shell, as three bodies drawn as one: the neck holding the fins, the screen and the top encoders; the keywell's
     // surround; and the housing round the ring. The render has no shell, so these follow the photos round its parts.
-    static let neck: [NSPoint] = [(165, 70), (260, 38), (420, 40), (560, 110), (610, 150), (610, 560), (520, 640), (260, 640),
-                                  (215, 470), (170, 260)].map { NSPoint(x: $0.0, y: $0.1) }
-    static let surround: [NSPoint] = [(560, 118), (1300, 150), (1330, 180), (1345, 770), (1300, 800), (1000, 800), (760, 760),
-                                      (560, 730)].map { NSPoint(x: $0.0, y: $0.1) }
-    static let housing = (centre: NSPoint(x: 445, y: 815), radius: CGFloat(345))
+    static let neck = DeviceDefinition.points(shell.neck)
+    static let surround = DeviceDefinition.points(shell.surround)
+    static let housing = (centre: shell.housing?.centre ?? .zero, radius: shell.housing?.radius ?? 0)
     // under the shell, cut off by the board's edges: the palm rest over the thumbs' outer side, the wing along the outer edge
-    static let palmRest: [NSPoint] = [(736, 690), (1012, 690), (1020, 800), (1267, 814), (1336, 830), (1336, 1600), (605, 1600),
-                                      (694, 1200)].map { NSPoint(x: $0.0, y: $0.1) }
-    static let wing: [NSPoint] = [(1300, 112), (1545, 124), (1650, 650), (1650, 900), (1430, 920), (1330, 795)]
-        .map { NSPoint(x: $0.0, y: $0.1) }
+    static let palmRest = DeviceDefinition.points(shell.palmRest)
+    static let wing = DeviceDefinition.points(shell.wing)
     // the indicator fins, back to front (the front one, nearest the screen, is the layer fin), on their tray
-    static let fins: [Element] = [((300, 88), 240), ((325, 150), 225), ((348, 210), 210), ((370, 270), 195)]
-        .map { Element(centre: NSPoint(x: $0.0.0, y: $0.0.1), size: NSSize(width: $0.1, height: 46), rotation: 9) }
-    static let finTray: [NSPoint] = [(180, 52), (420, 70), (480, 120), (460, 320), (270, 310), (200, 200)]
-        .map { NSPoint(x: $0.0, y: $0.1) }
+    static let fins: [Element] = (shell.fins ?? []).map {
+        Element(centre: NSPoint(x: $0.at[0], y: $0.at[1]), size: NSSize(width: $0.size[0], height: $0.size[1]), rotation: $0.rot)
+    }
+    static let finTray = DeviceDefinition.points(shell.finTray)
     /// The half's extent in render pixels, what the board shows of it: its inner edge is the housing's.
-    static let innerEdge: CGFloat = 92, outerEdge: CGFloat = 1380, top: CGFloat = 32, bottom: CGFloat = 1172
+    static let innerEdge = device.extent[0], top = device.extent[1], outerEdge = device.extent[2], bottom = device.extent[3]
 }
 
 /// The whole board, both halves true to life (BoardGeometry), two ways:
@@ -168,58 +143,34 @@ final class LayerBoardView: PixelBoardView {
         (2 * (BoardGeometry.outerEdge - BoardGeometry.innerEdge) + gap) / (BoardGeometry.bottom - BoardGeometry.top + titleBar)
     }
 
+    /// The definition's parts, in its order, which is the drawing order: the rings first, so the keys and the dpads they
+    /// surround are drawn over them and found first, and thumb 1 after thumb 2, as it stands in front of it.
     private func buildParts() {
-        typealias E = BoardGeometry.Element
-        for left in [true, false] {
-            let side = left ? "Left" : "Right"
-            let prefix = left ? "L" : "R"
-            for row in 0..<4 {
-                for column in 0..<6 {
-                    // the left half's LAYOUT columns run outer to inner, the right's inner to outer
-                    let index = row * 12 + (left ? column : 6 + column)
-                    let inner = left ? 5 - column : column
-                    let (x, y) = BoardGeometry.columns[inner][row]
-                    parts.append(Part(kind: .key(index: index, led: index), left: left,
-                                      element: E(centre: NSPoint(x: x, y: y), size: BoardGeometry.keySize, rotation: 0),
-                                      name: "\(side) row \(row + 1), column \(column + 1)", slot: slotForLayoutIndex[index]))
-                }
+        let directions = ["up", "right", "down", "left", "press"]
+        parts = BoardGeometry.device.parts.compactMap { p in
+            let kind: Part.Kind
+            switch p.kind {
+            case "key", "thumb", "paddle":
+                guard let index = p.layout else { return nil }
+                kind = .key(index: index, led: p.led)
+            case "dpad":
+                guard let index = p.layout, let direction = directions.firstIndex(of: p.direction ?? "") else { return nil }
+                kind = .dpad(index: index, led: p.led, direction: direction)
+            case "wheel":
+                guard let encoder = p.encoder else { return nil }
+                kind = .wheel(encoder: encoder)
+            case "ring":
+                guard let encoder = p.encoder else { return nil }
+                kind = .ring(encoder: encoder)
+            default:
+                return nil
             }
-            // thumb 1 last, so it's drawn over thumb 2 and found first, as it stands in front of it
-            for (i, thumb) in BoardGeometry.thumbs.enumerated().reversed() {
-                let index = 48 + (left ? 0 : 5) + i
-                parts.append(Part(kind: .key(index: index, led: index), left: left, element: thumb, name: "\(side) thumb \(i + 1)",
-                                  slot: slotForLayoutIndex[index]))
-            }
-            // the right half's LAYOUT paddles run inner to outer, the left's outer to inner
-            for i in 0..<3 {
-                let paddle = BoardGeometry.paddles[left ? 2 - i : i]
-                parts.append(Part(kind: .key(index: 58 + (left ? 0 : 3) + i, led: nil), left: left, element: paddle,
-                                  name: "\(side) paddle \(i + 1)", slot: slotForLayoutIndex[58 + (left ? 0 : 3) + i]))
-            }
-            // LAYOUT's dpad order is up, right, down, left, press; DPADMAP's leds go counter-clockwise from 12 o'clock
-            let c = BoardGeometry.dpadCentre, r = BoardGeometry.dpadReach, b = BoardGeometry.dpadButton
-            let names = ["up", "right", "down", "left", "press"]
-            let leds = [0, 3, 2, 1, nil] as [Int?]
-            for direction in 0..<5 {
-                // the offsets are on screen, not mirrored: the left half's right is still to the right
-                let (dx, dy): (CGFloat, CGFloat) = [(0, -r), (r, 0), (0, r), (-r, 0), (0, 0)][direction]
-                parts.append(Part(kind: .dpad(index: 64 + (left ? 0 : 5) + direction, led: leds[direction].map { $0 + (left ? 0 : 4) },
-                                              direction: direction),
-                                  left: left, element: E(centre: NSPoint(x: c.x + dx, y: c.y + dy), size: NSSize(width: b, height: b), rotation: 0),
-                                  name: "\(side) dpad \(names[direction])", slot: slotForLayoutIndex[64 + (left ? 0 : 5) + direction]))
-            }
-            let base = left ? 0 : 3
-            parts.append(Part(kind: .wheel(encoder: base), left: left, element: BoardGeometry.topLower, name: "\(side) top encoder, lower",
-                              slot: "\(prefix)_TOP_LOWER"))
-            parts.append(Part(kind: .wheel(encoder: base + 1), left: left, element: BoardGeometry.topUpper, name: "\(side) top encoder, upper",
-                              slot: "\(prefix)_TOP_UPPER"))
             let ring = BoardGeometry.ring
-            parts.append(Part(kind: .ring(encoder: base + 2), left: left,
-                              element: E(centre: ring.centre, size: NSSize(width: 2 * ring.outer, height: 2 * ring.outer), rotation: 0),
-                              name: "\(side) ring encoder", slot: "\(prefix)_RING"))
+            let element = p.kind == "ring"
+                ? BoardGeometry.Element(centre: p.centre, size: NSSize(width: 2 * ring.outer, height: 2 * ring.outer), rotation: 0)
+                : BoardGeometry.Element(centre: p.centre, size: p.extent, rotation: p.rot ?? 0)
+            return Part(kind: kind, left: p.left, element: element, name: p.name, slot: p.slot)
         }
-        // the rings first, so the keys and the dpads they surround are drawn over them and found first
-        parts = parts.filter(isRing) + parts.filter { !isRing($0) }
     }
 
     private func isRing(_ part: Part) -> Bool {
@@ -229,8 +180,8 @@ final class LayerBoardView: PixelBoardView {
 
     // MARK: layout: render pixels to the view
 
-    private static let gap: CGFloat = 70 // between the halves, in render pixels
-    private static let titleBar: CGFloat = 64 // the title bar along the top, in render pixels
+    private static var gap: CGFloat { BoardGeometry.device.gap } // between the halves, in render pixels
+    private static var titleBar: CGFloat { BoardGeometry.device.titleBar } // the title bar along the top, in render pixels
     private var gap: CGFloat { Self.gap }
     private var halfWidth: CGFloat { BoardGeometry.outerEdge - BoardGeometry.innerEdge }
     override var scale: CGFloat {
@@ -435,7 +386,7 @@ final class LayerBoardView: PixelBoardView {
     /// The bar across the top: the board, then the layer (or the profile) shown.
     private func drawTitleBar() {
         drawTitleBar(NSRect(x: origin.x, y: origin.y, width: (2 * halfWidth + gap) * scale, height: Self.titleBar * scale),
-                     device: "ARCBOARD MK22", title: title)
+                     device: BoardGeometry.device.title, title: title)
     }
 
     private func drawCap(_ part: Part, look: Look, outline: NSBezierPath, hovered: Bool) {

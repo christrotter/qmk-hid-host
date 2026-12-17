@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "id": "arcpedals_mk2",
+  "name": "ArcPedals mk2",
+  "kind": "pedals",
+  "title": "ARCPEDALS MK2",
+  "measured": "the right foot's annotated top-view photo (ui-change-proposal.md phase 2), in its pixels; only the toe end is shown",
+  "mirror": "left",
+  "extent": [130, 95, 1040, 905],
+  "gap": 140,
+  "titleBar": 64,
+  "parts": [
+    {"kind": "side", "side": "left", "cell": 0, "led": 0, "slot": "PEDAL_L_LEFT", "name": "Left foot, left", "rect": [800, 524, 30, 200], "hit": [800, 524, 210, 200]},
+    {"kind": "main", "side": "left", "cell": 1, "led": 1, "slot": "PEDAL_L_TOE", "name": "Left foot, toe", "rect": [400, 375, 172, 122]},
+    {"kind": "secondary", "side": "left", "cell": 2, "led": 2, "slot": "PEDAL_L_BALL", "name": "Left foot, ball", "rect": [400, 565, 205, 172]},
+    {"kind": "side", "side": "left", "cell": 3, "led": 3, "slot": "PEDAL_L_RIGHT", "name": "Left foot, right", "rect": [336, 528, 30, 200], "hit": [160, 528, 206, 200]},
+    {"kind": "side", "side": "right", "cell": 4, "led": 0, "slot": "PEDAL_R_LEFT", "name": "Right foot, left", "rect": [336, 528, 30, 200], "hit": [160, 528, 206, 200]},
+    {"kind": "main", "side": "right", "cell": 5, "led": 1, "slot": "PEDAL_R_TOE", "name": "Right foot, toe", "rect": [400, 375, 172, 122]},
+    {"kind": "secondary", "side": "right", "cell": 6, "led": 2, "slot": "PEDAL_R_BALL", "name": "Right foot, ball", "rect": [400, 565, 205, 172]},
+    {"kind": "side", "side": "right", "cell": 7, "led": 3, "slot": "PEDAL_R_RIGHT", "name": "Right foot, right", "rect": [800, 524, 30, 200], "hit": [800, 524, 210, 200]}
+  ],
+  "case": {
+    "plate": [335, 215, 480, 1230],
+    "rails": [[160, 120, 195, 1320], [815, 120, 195, 1320]],
+    "indicators": {"leds": [4, 5, 6, 7], "posts": [[205, 252, 100, 70], [195, 715, 112, 78], [845, 252, 100, 66], [855, 712, 112, 80]]}
+  }
+}
