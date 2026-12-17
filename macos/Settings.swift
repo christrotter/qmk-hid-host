@@ -1,6 +1,7 @@
 import AppKit
 
-/// The Settings tab (Settings…, ⌘,): the look, whether 8-bit takes the keyboard's colour palette, and light / dark.
+/// The Settings tab (Settings…, ⌘,): the look, whether 8-bit takes the keyboard's colour palette, light / dark, the
+/// firmware repo and home base, and the keyboard and pedals the board draws.
 /// New app-wide settings go here, not in the menu.
 final class SettingsWindow: NSObject, TabPage {
     private(set) lazy var view: NSView = build()
@@ -17,6 +18,8 @@ final class SettingsWindow: NSObject, TabPage {
     private let chooseRepo = ThemedButton(title: "Choose…", target: nil, action: nil)
     private let homeBase = NSButton(checkboxWithTitle: "Home base: I make firmware changes on this Mac", target: nil, action: nil)
     private let homeNote = NSTextField(wrappingLabelWithString: "")
+    private let keyboardDevice = ThemedPopUpButton(), pedalDevice = ThemedPopUpButton()
+    private let deviceNote = NSTextField(wrappingLabelWithString: "")
 
     func willShow() { refresh() }
     /// The switch moved: the window dims Build & Flash away from home base.
@@ -50,6 +53,13 @@ final class SettingsWindow: NSObject, TabPage {
         homeBase.action = #selector(homeBaseChanged)
         homeBase.toolTip = "At home base, layer changes go into the repo's layers.json; away, they go to the keyboard, and Build & Flash is off"
         homeNote.preferredMaxLayoutWidth = 460
+        for popup in [keyboardDevice, pedalDevice] {
+            popup.target = self
+            popup.action = #selector(deviceChanged(_:))
+        }
+        keyboardDevice.toolTip = "The keyboard the Keyboard tab draws; Automatic is the one last connected"
+        pedalDevice.toolTip = "The foot pedals drawn under it; None hides them, and a profile's pedal slots are kept as they are"
+        deviceNote.preferredMaxLayoutWidth = 460
         let grid = NSGridView(views: [
             [label("Look"), look],
             [NSGridCell.emptyContentView, match],
@@ -59,7 +69,11 @@ final class SettingsWindow: NSObject, TabPage {
             [NSGridCell.emptyContentView, repoNote],
             [NSGridCell.emptyContentView, homeBase],
             [NSGridCell.emptyContentView, homeNote],
+            [label("Keyboard"), keyboardDevice],
+            [label("Pedals"), pedalDevice],
+            [NSGridCell.emptyContentView, deviceNote],
         ])
+        grid.row(at: 8).topPadding = 8 // Keyboard, after the home base rows
         grid.row(at: 4).topPadding = 8
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
@@ -119,6 +133,36 @@ final class SettingsWindow: NSObject, TabPage {
         }
         homeNote.textColor = Theme.secondaryText
         homeNote.font = paletteNote.font
+        fillDevices(keyboardDevice, kind: "keyboard", none: false)
+        fillDevices(pedalDevice, kind: "pedals", none: true)
+        deviceNote.stringValue = "Automatic follows the keyboard and pedals connected, and keeps the last ones seen. "
+            + "Definitions are the app's devices/*.json; one in the config folder's devices/ is used instead."
+        deviceNote.textColor = Theme.secondaryText
+        deviceNote.font = paletteNote.font
+    }
+
+    /// A kind's choices: Automatic (naming what it is now), each definition found, and None for the pedals.
+    private func fillDevices(_ popup: NSPopUpButton, kind: String, none: Bool) {
+        popup.removeAllItems()
+        let definitions = Devices.available(kind)
+        func add(_ title: String, _ value: String) {
+            popup.addItem(withTitle: title)
+            popup.lastItem?.representedObject = value
+        }
+        let auto = Devices.automaticId(kind)
+        let autoName = definitions.first { $0.id == auto }?.name ?? auto
+        let seen = Devices.detected(kind) == nil ? "default" : "last connected"
+        add("Automatic: \(autoName) (\(seen))", Devices.automatic)
+        for d in definitions { add(d.name, d.id) }
+        if none { add("None", Devices.none) }
+        let choice = Devices.choice(kind)
+        popup.selectItem(at: max(0, popup.itemArray.firstIndex { $0.representedObject as? String == choice } ?? 0))
+    }
+
+    @objc private func deviceChanged(_ sender: NSPopUpButton) {
+        guard let value = sender.selectedItem?.representedObject as? String else { return }
+        Devices.setChoice(sender === keyboardDevice ? "keyboard" : "pedals", value)
+        refresh()
     }
 
     @objc private func chooseRepoClicked() {

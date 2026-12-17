@@ -259,6 +259,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         observers.append(NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
             self?.applyTheme()
         })
+        observers.append(NotificationCenter.default.addObserver(forName: Devices.didChange, object: nil, queue: .main) { [weak self] _ in
+            self?.devicesChanged()
+        })
     }
 
     private var dirtyNames: [String] { forms.filter { $0.value.isDirty }.map(\.key).sorted() }
@@ -579,20 +582,42 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerBoard.topAnchor.constraint(equalTo: layerNote.bottomAnchor, constant: 8),
             layerBoard.centerXAnchor.constraint(equalTo: layerPage.centerXAnchor),
             layerBoard.widthAnchor.constraint(lessThanOrEqualTo: layerPage.widthAnchor, constant: -20),
-            layerBoard.heightAnchor.constraint(equalTo: layerBoard.widthAnchor, multiplier: 1 / layerBoard.aspect),
+            layerBoardShape,
             // the pedals under it, at their share of its width
             layerPedals.topAnchor.constraint(equalTo: layerBoard.bottomAnchor, constant: 12),
             layerPedals.centerXAnchor.constraint(equalTo: layerPage.centerXAnchor),
             layerPedals.widthAnchor.constraint(equalTo: layerBoard.widthAnchor, multiplier: DeviceBoardView.pedalShare),
-            layerPedals.heightAnchor.constraint(equalTo: layerPedals.widthAnchor, multiplier: 1 / layerPedals.aspect),
+            layerPedalsShape,
             layerPedals.bottomAnchor.constraint(lessThanOrEqualTo: layerPage.bottomAnchor, constant: -10),
         ])
         let fill = layerBoard.widthAnchor.constraint(equalTo: layerPage.widthAnchor, constant: -20)
         fill.priority = .init(240) // below the split's holding priorities, as the profile editor's board
         fill.isActive = true
+        layerPedals.isHidden = !Devices.hasPedals
         layerPage.isHidden = true
         layerBar.isHidden = true
         updateLayerBar()
+    }
+
+    /// The boards' shapes, each its device's: set again when Settings picks another.
+    private lazy var layerBoardShape = layerBoard.heightAnchor.constraint(equalTo: layerBoard.widthAnchor, multiplier: 1 / layerBoard.aspect)
+    private lazy var layerPedalsShape = layerPedals.heightAnchor.constraint(equalTo: layerPedals.widthAnchor, multiplier: 1 / layerPedals.aspect)
+
+    /// Another keyboard or pedals (Settings, or another device seen): the layer page's boards take them, and the
+    /// profiles' editors are made again, but not one with unsaved edits, which keeps its slots until it's saved or
+    /// discarded (a profile's other slots are kept either way).
+    private func devicesChanged() {
+        layerBoard.device = Devices.keyboard
+        layerPedals.device = Devices.pedals
+        layerPedals.isHidden = !Devices.hasPedals
+        for (old, board) in [(layerBoardShape, layerBoard), (layerPedalsShape, layerPedals)] {
+            old.isActive = false
+            let shape = board.heightAnchor.constraint(equalTo: board.widthAnchor, multiplier: 1 / board.aspect)
+            shape.isActive = true
+            if board === layerBoard { layerBoardShape = shape } else { layerPedalsShape = shape }
+        }
+        for (name, form) in forms where !form.isDirty { forms[name] = nil }
+        if shownBaseLayer == nil { select(selectedName, force: true, reveal: false) }
     }
 
     /// The base layer showing, as edited so far; nil on APP.

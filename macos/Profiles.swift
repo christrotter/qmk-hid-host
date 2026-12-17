@@ -14,25 +14,11 @@ struct Slot {
     var led = true        // the firmware shows a profile's colour on it (5.10.0 for the keys and thumbs): all but the paddles and dpad presses
 }
 
-/// Every control a profile can set (app-profiles.md, "Formats"), from the device definitions (devices/*.json): the
-/// keyboard's keys by their place in the keymap's LAYOUT (its keywell row by row across the board, the thumbs, the
-/// paddles, the dpads), its encoders in ENCODER_CCW_CW's order, then the pedals by cell. The host's names are the same
-/// (`key_slot`, `ENCODERS` and `PEDAL_SLOTS` in src/profiles/mod.rs, tested against the definitions).
-let editorSlots: [Slot] = {
-    func slots(_ device: DeviceDefinition) -> [Slot] {
-        let pedals = device.kind == "pedals"
-        let parts = device.parts.filter { $0.slot != nil }
-        let keys = parts.filter { $0.layout != nil }.sorted { $0.layout! < $1.layout! }
-        let encoders = parts.filter { $0.encoder != nil }.sorted { $0.encoder! < $1.encoder! }
-        let cells = parts.filter { $0.cell != nil }.sorted { $0.cell! < $1.cell! }
-        return (keys + encoders + cells).map { p in
-            // the firmware shows a profile's colour on a part with a led, and on the encoders (their own ring of leds)
-            Slot(name: p.slot!, title: p.name, base: p.base ?? "", encoder: p.encoder != nil, pedal: pedals, layoutIndex: p.layout,
-                 led: p.led != nil || p.encoder != nil)
-        }
-    }
-    return slots(Devices.keyboard) + slots(Devices.pedals)
-}()
+/// Every control a profile can set (app-profiles.md, "Formats") on the devices shown, from their definitions
+/// (devices/*.json, Devices.slots): the keyboard's keys by their place in the keymap's LAYOUT, its encoders, then the
+/// pedals by cell, unless Settings says None for them. The host's names are the same (`key_slot`, `ENCODERS` and
+/// `PEDAL_SLOTS` in src/profiles/mod.rs, tested against the definitions).
+var editorSlots: [Slot] { Devices.slots }
 
 /// What a pedal can do besides a shortcut: mouse keys, and modifiers held while the pedal is down.
 let pedalKeycodes: [(String, String)] = [

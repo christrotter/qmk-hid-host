@@ -322,7 +322,10 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     // view until 2026-12-12): the popover borrows them and gives them back when it closes
     private let keyboardBoard = DeviceBoardView(device: Devices.keyboard)
     private let board = DeviceBoardView(device: Devices.pedals) // the pedals
-    private lazy var boards = NSStackView(views: [keyboardBoard, board])
+    private lazy var boards = NSStackView(views: [keyboardBoard, board, elsewhere])
+    /// The profile's slots on no device shown (another keyboard's, or the pedals' while Settings says None): kept as
+    /// they are, and listed here.
+    private let elsewhere = NSTextField(wrappingLabelWithString: "")
     /// The keyboard's bottom layer (QWERTY, from the firmware repo's layers.json): what a key does without a profile.
     var bottomLayer: BaseLayer? {
         get { keyboardBoard.below }
@@ -523,6 +526,15 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         board.widthAnchor.constraint(equalTo: keyboardBoard.widthAnchor, multiplier: DeviceBoardView.pedalShare).isActive = true
         board.layerColour = { [weak self] in self?.keyboardBoard.layerColour?() }
         board.screenTitle = { [weak self] in self?.keyboardBoard.screenTitle?() ?? "APP" }
+        board.isHidden = !Devices.hasPedals
+        let shown = Set(editorSlots.map(\.name))
+        let away = (original["slots"] as? [String: Any] ?? [:]).keys.filter { !shown.contains($0) }.sorted()
+        elsewhere.stringValue = away.isEmpty ? "" : "Not on this device, kept as they are: \(away.joined(separator: ", "))"
+            + (Devices.hasPedals ? "" : " (the pedals are set to None in Settings)")
+        elsewhere.textColor = Theme.secondaryText
+        elsewhere.font = Theme.small
+        elsewhere.preferredMaxLayoutWidth = 600
+        elsewhere.isHidden = away.isEmpty
         for slot in editorSlots where slot.name.hasSuffix("_RING") {
             let field = NSTextField()
             field.placeholderString = Self.ringDefault
@@ -983,7 +995,9 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         let url = urlField.stringValue.trimmingCharacters(in: .whitespaces)
         profile["shortcutsUrl"] = url.isEmpty ? nil : url
         var slots = original["slots"] as? [String: [String: Any]] ?? [:]
-        for slot in editorSlots { slots.removeValue(forKey: slot.name) } // slots the editor doesn't show are kept
+        // only the slots this form shows are replaced: the rest (a device not shown, slots this editor doesn't know) are kept
+        let own = Set(rows.map(\.slot.name)).union(stillLeds.keys).union(ringNames.keys)
+        for name in own { slots.removeValue(forKey: name) }
         for row in rows {
             var spec = slots[row.slot.name] ?? [:]
             spec[row.direction ?? "keycode"] = row.selection

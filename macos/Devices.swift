@@ -92,11 +92,111 @@ struct DeviceDefinition: Decodable {
 enum Devices {
     /// Where the bundled definitions are; the render tool points it at the repo's `devices/`.
     static var folder: URL? = Bundle.main.resourceURL?.appendingPathComponent("devices")
-    /// Whether the config folder's copy wins (not for the render tool, which draws the repo's).
+    /// Whether the config folder's copies, the Settings choice and the devices seen count (not for the render tool,
+    /// which draws the repo's definitions, the defaults).
     static var useConfigFolder = true
 
-    static let keyboard = load("arcboard_mk22")
-    static let pedals = load("arcpedals_mk2")
+    /// Posted when the keyboard or the pedals shown change: a choice in Settings, or another device seen.
+    static let didChange = Notification.Name("DevicesDidChange")
+
+    /// The definitions drawn by default, before any device is seen.
+    static let defaults = ["keyboard": "arcboard_mk22", "pedals": "arcpedals_mk2"]
+    /// A choice in Settings: follow what's connected, or one definition by id; `none` (the pedals only) shows none.
+    static let automatic = "auto", none = "none"
+
+    /// The keyboard shown, and the pedals (`hasPedals` false when Settings says None).
+    private(set) static var keyboard = resolve("keyboard") ?? .missing(defaults["keyboard"]!)
+    private(set) static var pedals = resolve("pedals") ?? .missing(defaults["pedals"]!)
+    private(set) static var hasPedals = choice("pedals") != none
+    /// Every slot a profile can set on the devices shown (editorSlots).
+    private(set) static var slots = buildSlots()
+
+    /// Every definition found, the config folder's winning over the bundle's with the same id, by name.
+    static var available: [DeviceDefinition] {
+        var found: [String: DeviceDefinition] = [:]
+        let folders = [folder, useConfigFolder ? HomeBase.configDir.appendingPathComponent("devices") : nil].compactMap { $0 }
+        for dir in folders {
+            let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            for url in files where url.pathExtension == "json" {
+                if let d = try? JSONDecoder().decode(DeviceDefinition.self, from: Data(contentsOf: url)), d.format == 1, d.extent.count == 4 {
+                    found[d.id] = d
+                }
+            }
+        }
+        return found.values.sorted { $0.name < $1.name }
+    }
+
+    static func available(_ kind: String) -> [DeviceDefinition] { available.filter { $0.kind == kind } }
+
+    /// Settings' choice for a kind: `automatic`, a definition's id, or `none`.
+    static func choice(_ kind: String) -> String {
+        guard useConfigFolder else { return automatic }
+        return UserDefaults.standard.string(forKey: "device.\(kind)") ?? automatic
+    }
+
+    static func setChoice(_ kind: String, _ value: String) {
+        UserDefaults.standard.set(value, forKey: "device.\(kind)")
+        refresh()
+    }
+
+    /// The device of a kind last seen connected, by id: what Automatic shows, plugged in or not.
+    static func detected(_ kind: String) -> String? {
+        useConfigFolder ? UserDefaults.standard.string(forKey: "device.\(kind).seen") : nil
+    }
+
+    /// The host's devices connected now (their names, as the host's log has them: its config's names, which are the
+    /// definitions' ids): one with a definition is remembered as its kind's, for Automatic.
+    static func seen(_ names: [String]) {
+        guard useConfigFolder else { return }
+        var changed = false
+        for definition in available where names.contains(definition.id) && detected(definition.kind) != definition.id {
+            UserDefaults.standard.set(definition.id, forKey: "device.\(definition.kind).seen")
+            changed = true
+        }
+        if changed { refresh() }
+    }
+
+    /// What Automatic is for a kind now: the device last seen, else the default.
+    static func automaticId(_ kind: String) -> String { detected(kind) ?? defaults[kind] ?? "" }
+
+    private static func resolve(_ kind: String) -> DeviceDefinition? {
+        var id = choice(kind)
+        if id == automatic || id == none { id = automaticId(kind) }
+        let definition = load(id)
+        // a definition gone (a copy taken out of the config folder) falls back to the default
+        if definition.kind == kind { return definition }
+        let fallback = load(defaults[kind] ?? "")
+        return fallback.kind == kind ? fallback : nil
+    }
+
+    /// Picks the devices again; posts `didChange` when the ones shown changed.
+    static func refresh() {
+        let k = resolve("keyboard") ?? keyboard, p = resolve("pedals") ?? pedals, has = choice("pedals") != none
+        guard k.id != keyboard.id || p.id != pedals.id || has != hasPedals else { return }
+        keyboard = k
+        pedals = p
+        hasPedals = has
+        slots = buildSlots()
+        NotificationCenter.default.post(name: didChange, object: nil)
+    }
+
+    /// The keyboard's keys by their place in the keymap's LAYOUT (its keywell row by row across the board, the thumbs,
+    /// the paddles, the dpads), its encoders in ENCODER_CCW_CW's order, then the pedals by cell.
+    private static func buildSlots() -> [Slot] {
+        func slots(_ device: DeviceDefinition) -> [Slot] {
+            let pedals = device.kind == "pedals"
+            let parts = device.parts.filter { $0.slot != nil }
+            let keys = parts.filter { $0.layout != nil }.sorted { $0.layout! < $1.layout! }
+            let encoders = parts.filter { $0.encoder != nil }.sorted { $0.encoder! < $1.encoder! }
+            let cells = parts.filter { $0.cell != nil }.sorted { $0.cell! < $1.cell! }
+            return (keys + encoders + cells).map { p in
+                // the firmware shows a profile's colour on a part with a led, and on the encoders (their own ring of leds)
+                Slot(name: p.slot!, title: p.name, base: p.base ?? "", encoder: p.encoder != nil, pedal: pedals, layoutIndex: p.layout,
+                     led: p.led != nil || p.encoder != nil)
+            }
+        }
+        return slots(keyboard) + (hasPedals ? slots(pedals) : [])
+    }
 
     /// The config folder's copy, else the bundled one; a definition that can't be read draws as missing.
     static func load(_ id: String) -> DeviceDefinition {

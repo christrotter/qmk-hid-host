@@ -39,7 +39,17 @@ enum BoardTarget: Equatable {
 /// The layer's name (or the profile's label) is in the title bar across the top. Pointing at anything shows what it does.
 /// In an 8-bit look it's drawn on a pixel grid (PixelBoardView), its text sharp over it.
 final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
-    let device: DeviceDefinition
+    /// The device drawn; another (Settings, Devices.didChange) lays the board out again.
+    var device: DeviceDefinition {
+        didSet {
+            keyboardCase = device.kind == "keyboard" ? KeyboardCase(device) : nil
+            pedalCase = device.kind == "pedals" ? PedalCase(device) : nil
+            parts = Self.parts(of: device, ring: keyboardCase?.ring)
+            focused = nil
+            hover = nil
+            needsDisplay = true
+        }
+    }
 
     var shown: BaseLayer? { didSet { rebuild() } }
     var below: BaseLayer? { didSet { rebuild() } } // what a transparent part shows
@@ -83,8 +93,8 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     var parts: [Part] = []
     /// The mk22's case and the mk2's, as the definition has them.
-    let keyboardCase: KeyboardCase?
-    let pedalCase: PedalCase?
+    private(set) var keyboardCase: KeyboardCase?
+    private(set) var pedalCase: PedalCase?
     var isPedals: Bool { device.kind == "pedals" }
     // the tooltip follows the part pointed at: the parts overlap (the ring round the thumbs), so one rect each won't do
     private var hover: Int? { didSet { if hover != oldValue { rebuild() } } }

@@ -69,6 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         supervisor.onChange = { [weak self] in
             self?.updateIcon()
             self?.hostPage.refresh()
+            // a keyboard or pedals with a definition: the board's Automatic follows it
+            if let self { Devices.seen(self.supervisor.connectedDevices) }
         }
         sync.onChange = { [weak self] in self?.updateIcon() }
         firmware.onChange = { [weak self] in self?.updateIcon() }
