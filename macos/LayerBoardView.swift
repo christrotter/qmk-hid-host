@@ -70,13 +70,14 @@ enum BoardGeometry {
 }
 
 /// The whole board, both halves true to life (BoardGeometry), two ways:
-/// - a base layer (`shown`): each key with its keycode as a short label and its led colour as the fill, the dpads with
-///   their leds, the encoders' two turns. A transparent key shows the bottom layer's (`below`), faint. With `onEdit`
+/// - a base layer (`shown`): each key a dark cap with its keycode as a short label and its led as a bar along the top,
+///   the dpads with their leds as arrows, the encoders lit in their colour with their two turns. A transparent key shows the bottom layer's (`below`), faint. With `onEdit`
 ///   set, a click (or Return on the focused part) opens a part for editing (LayerEditor.swift).
 /// - an app profile (`slotState` set): every key, dpad and encoder as the profile has it, faint with what it does
 ///   without one (the bottom layer's key) when the profile doesn't set it; a click opens one (`onSelect`).
 /// Each half's screen is blacked out; the layer's name (or the profile's label) is in the title bar across the top.
-/// Pointing at anything shows what it does.
+/// Pointing at anything shows what it does. In an 8-bit look it's drawn on a pixel grid (`draw`), its text sharp over it.
+///
 /// A part of a base layer, as layers.json has it: a key (LAYOUT index, and its LEDMAP index if it has a led), a dpad
 /// button (its DPADMAP index for the led), or an encoder (0-5, ENCODER_CCW_CW's order).
 enum BoardTarget: Equatable {
@@ -298,16 +299,68 @@ final class LayerBoardView: NSView {
 
     // MARK: drawing
 
+    /// In an 8-bit look the board is drawn on a pixel grid: everything but the text into a bitmap of one pixel per
+    /// `artPixel` render pixels (about 1 mm), without antialiasing, then scaled up without smoothing; the text, recorded
+    /// as it's drawn (`text`), goes over it at full resolution so it stays readable. The System look draws it smooth.
+    private static let artPixel: CGFloat = 6
+    /// While the pixel grid is drawn: the bitmap's base transform, and the text waiting to go over it.
+    private var recording: CGAffineTransform?
+    private var recorded: [(CGAffineTransform, () -> Void)] = []
+
+    /// Draws text now, or on the pixel grid, records it with where it is (the current transform, in the view's terms)
+    /// for after the bitmap.
+    private func text(_ draw: @escaping () -> Void) {
+        guard let base = recording, let context = NSGraphicsContext.current?.cgContext else { return draw() }
+        recorded.append((context.ctm.concatenating(base.inverted()), draw))
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard shown != nil || appMode else { return }
+        guard Theme.isPixel, let view = NSGraphicsContext.current else { return drawBoard() }
+        // view points per art pixel, a whole number of the screen's pixels so every block is the same size
+        let backing = window?.backingScaleFactor ?? 2
+        let px = max(1, (Self.artPixel * scale * backing).rounded()) / backing
+        let w = Int((bounds.width / px).rounded(.up)), h = Int((bounds.height / px).rounded(.up))
+        guard w > 0, h > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let bitmap = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return drawBoard() }
+        // the bitmap in the view's terms: flipped, one art pixel to px points
+        bitmap.translateBy(x: 0, y: CGFloat(h))
+        bitmap.scaleBy(x: 1 / px, y: -1 / px)
+        let art = NSGraphicsContext(cgContext: bitmap, flipped: true)
+        art.shouldAntialias = false
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = art
+        recording = bitmap.ctm
+        recorded = []
+        drawBoard()
+        recording = nil
+        NSGraphicsContext.restoreGraphicsState()
+        guard let image = bitmap.makeImage() else { return }
+        let context = view.cgContext
+        context.saveGState()
+        context.interpolationQuality = .none
+        // the view is flipped and the image isn't
+        context.translateBy(x: 0, y: CGFloat(h) * px)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w) * px, height: CGFloat(h) * px))
+        context.restoreGState()
+        for (transform, draw) in recorded {
+            context.saveGState()
+            context.concatenate(transform)
+            draw()
+            context.restoreGState()
+        }
+        recorded = []
+    }
+
+    private func drawBoard() {
         drawTitleBar()
         drawCase()
         for (i, part) in parts.enumerated() { draw(part, hovered: i == hover || (part.slot != nil && part.slot == openSlot && interactive)
                                                        || (part.name == openPart && !appMode)) }
-        // the rings' labels last, over the keys round them
-        for part in parts where isRing(part) { drawRingLabel(part) }
         if let focused, hasFocus {
-            let outline = isRing(parts[focused]) ? NSBezierPath(rect: anchor(parts[focused]).insetBy(dx: -3, dy: -3)) : path(parts[focused])
+            let outline = path(parts[focused])
             Theme.accent.setStroke()
             outline.lineWidth = 3
             outline.stroke()
@@ -445,7 +498,7 @@ final class LayerBoardView: NSView {
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: Theme.text]
         let text = "ARCBOARD MK22  ·  \(title.uppercased())" as NSString
         let height = text.size(withAttributes: attributes).height
-        text.draw(at: NSPoint(x: bar.minX + 16 * scale, y: bar.midY - height / 2), withAttributes: attributes)
+        self.text { text.draw(at: NSPoint(x: bar.minX + 16 * self.scale, y: bar.midY - height / 2), withAttributes: attributes) }
     }
 
     /// A key's cap, as on the board: dark, its led showing through as a bar along the top edge, the legend under it.
@@ -551,7 +604,7 @@ final class LayerBoardView: NSView {
         (hovered ? cap.hover : marked ? cap.accent : (colour.blended(withFraction: 0.5, of: .black) ?? Theme.line)).setStroke()
         outline.lineWidth = hovered || marked ? 2.5 : 1
         outline.stroke()
-        guard case .wheel = part.kind else { return } // the ring's label is drawRingLabel's, after everything
+        guard case .wheel = part.kind else { return } // the ring has no label: what it does is in its tooltip
         // along the wheel, read bottom to top
         let ink = Theme.readable(on: colour)
         NSGraphicsContext.saveGraphicsState()
@@ -622,30 +675,6 @@ final class LayerBoardView: NSView {
         }
     }
 
-    /// A ring's two turns, in a box over the bottom of the ring.
-    private func drawRingLabel(_ part: Part) {
-        let look = appearance(of: part)
-        let ring = BoardGeometry.ring
-        let c = place(ring.centre, left: part.left)
-        let mid = (ring.outer + ring.inner) / 2 * scale
-        let font = Theme.isPixel ? (NSFont(name: "VT323", size: 15) ?? .monospacedSystemFont(ofSize: 11, weight: .regular))
-            : NSFont.systemFont(ofSize: 11, weight: .medium)
-        let ink = look.led != nil || look.set ? Theme.readable(on: look.led ?? Theme.overridden) : look.faint ? Theme.faintText : Theme.text
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
-        let text = look.label as NSString
-        let size = text.size(withAttributes: attributes)
-        let box = NSRect(x: c.x - size.width / 2 - 6, y: c.y + mid - size.height / 2 - 3, width: size.width + 12, height: size.height + 6)
-        let path = NSBezierPath(roundedRect: box, xRadius: Theme.isPixel ? 0 : 5, yRadius: Theme.isPixel ? 0 : 5)
-        (look.led ?? (look.set ? Theme.overridden : Theme.panelBackground)).setFill()
-        path.fill()
-        let open = appMode && part.slot == openSlot
-        (open ? Theme.highlight : Theme.line).setStroke()
-        path.lineWidth = open ? 2.5 : 1
-        path.stroke()
-        text.draw(at: NSPoint(x: box.minX + 6, y: box.minY + 3), withAttributes: attributes)
-    }
-
-    /// Centred, wrapping, shrunk to fit; size in the current coordinates.
     private func drawText(_ text: String, in rect: NSRect, colour: NSColor, size: CGFloat) {
         guard !text.isEmpty else { return }
         let style = NSMutableParagraphStyle()
@@ -665,8 +694,8 @@ final class LayerBoardView: NSView {
             pointSize *= 0.9
         } while pointSize > minimum
         let y = rect.minY + max(0, (rect.height - bounds.height) / 2)
-        (text as NSString).draw(with: NSRect(x: rect.minX, y: y, width: rect.width, height: min(bounds.height, rect.height)),
-                                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attributes)
+        let box = NSRect(x: rect.minX, y: y, width: rect.width, height: min(bounds.height, rect.height))
+        self.text { (text as NSString).draw(with: box, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attributes) }
     }
 
     // MARK: what a part shows
@@ -699,7 +728,7 @@ final class LayerBoardView: NSView {
             if own.isEmpty, below?.name != layer.name, let under = belowLabel(part) { return Look(label: under, led: led, faint: true) }
             return Look(label: own, led: led)
         case .ring:
-            return Look(label: "ring encoder", led: led) // its turns are in the tooltip
+            return Look(label: "", led: led) // unlabelled: its turns are in the tooltip
         case .wheel(let encoder):
             let turns = layer.encoders[encoder].map(keyLabel)
             if turns.allSatisfy(\.isEmpty), below?.name != layer.name, let under = belowLabel(part) { return Look(label: under, led: led, faint: true) }
@@ -730,7 +759,11 @@ final class LayerBoardView: NSView {
     private func help(_ part: Part) -> String {
         var lines = [part.name]
         if appMode {
-            if let slot = part.slot, let state = slotState?(slot), !state.summary.isEmpty { lines.append(state.summary) }
+            if let slot = part.slot, let state = slotState?(slot) {
+                // a ring's name, which a profile can give it ("volume"), is shown only here
+                if isRing(part), state.named { lines[0] += ": \(state.label)" }
+                if !state.summary.isEmpty { lines.append(state.summary) }
+            }
             return lines.joined(separator: "\n")
         }
         guard let layer = shown else { return part.name }
@@ -767,6 +800,7 @@ final class LayerBoardView: NSView {
 
     /// Where a part is in the view, for its popover.
     private func anchor(_ part: Part) -> NSRect {
+        // a ring's popover opens from the middle of its bottom
         guard isRing(part) else { return path(part).bounds }
         let ring = BoardGeometry.ring
         let c = place(ring.centre, left: part.left)
