@@ -55,14 +55,14 @@ let editorSlots: [Slot] = {
         Slot(name: "R_TOP_LOWER", title: "Right top encoder, lower", base: "Chrome tabs", encoder: true),
         Slot(name: "R_TOP_UPPER", title: "Right top encoder, upper", base: "page down / up", encoder: true),
         Slot(name: "R_RING", title: "Right ring", base: "app switcher", encoder: true),
-        // the pedals' base layer (arcpedals_mk2 keymap.c, _SCROLL); host's PEDAL_SLOTS in src/profiles/mod.rs
+        // the pedals' base layer (_QWERTY's pedal cells in the mk22's layers.json, arcpedals_mk2 1.3.0); host's PEDAL_SLOTS in src/profiles/mod.rs
         Slot(name: "PEDAL_L_LEFT", title: "Left foot, left", base: "left click", encoder: false, pedal: true),
         Slot(name: "PEDAL_L_TOE", title: "Left foot, toe", base: "scroll down", encoder: false, pedal: true),
-        Slot(name: "PEDAL_L_BALL", title: "Left foot, ball", base: "next pedal layer", encoder: false, pedal: true),
+        Slot(name: "PEDAL_L_BALL", title: "Left foot, ball", base: "hold MGMT", encoder: false, pedal: true),
         Slot(name: "PEDAL_L_RIGHT", title: "Left foot, right", base: "scroll right", encoder: false, pedal: true),
         Slot(name: "PEDAL_R_LEFT", title: "Right foot, left", base: "scroll left", encoder: false, pedal: true),
         Slot(name: "PEDAL_R_TOE", title: "Right foot, toe", base: "scroll up", encoder: false, pedal: true),
-        Slot(name: "PEDAL_R_BALL", title: "Right foot, ball", base: "next pedal layer", encoder: false, pedal: true),
+        Slot(name: "PEDAL_R_BALL", title: "Right foot, ball", base: "hold MGMT", encoder: false, pedal: true),
         Slot(name: "PEDAL_R_RIGHT", title: "Right foot, right", base: "middle click", encoder: false, pedal: true),
     ]
     return slots

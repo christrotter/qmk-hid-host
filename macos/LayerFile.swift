@@ -5,8 +5,8 @@ import Foundation
 // its own against the repo's file.
 
 enum LayerFile {
-    /// A layer's parts in the file's order.
-    static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds"]
+    /// A layer's parts in the file's order; the last two the foot pedals' (the pedals' layers-on-pedals.md), optional.
+    static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds"]
 
     /// A string as Python's json.dumps writes it (ensure_ascii).
     static func pyString(_ s: String) -> String {

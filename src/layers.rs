@@ -191,7 +191,9 @@ pub fn compile_layers(
     custom: &CustomKeycodes,
     source_crc: u32,
 ) -> Compiled {
-    let cells = crate::layer_file::cells(doc);
+    // the pedals' cells are for the pedals' own block (the pedals' layers-on-pedals.md), never the keyboard's file
+    let mut cells = crate::layer_file::cells(doc);
+    cells.retain(|cell, _| !crate::layer_file::is_pedal_cell(cell));
     let factory = factory.map(crate::layer_file::cells).unwrap_or_default();
     let quiet = |cell: &str, value: &Value| factory.get(cell) == Some(value);
     let colours = names.colour_map();
@@ -410,7 +412,11 @@ mod tests {
             "dpad": [row(4, "___t___"), row(4, "CYAN")],
             "encoders": vec![row(2, "_______"); ENCODERS],
         });
-        let doc = json!({ "version": 1, "layers": [layer("_QWERTY"), { "name": "_APP", "host": true }, layer("_NAV"), layer("_GONE")] });
+        let mut qwerty = layer("_QWERTY");
+        // the pedals' cells are the pedals' (layers-on-pedals.md): left out of the keyboard's file, unreported
+        qwerty["pedalKeys"] = json!([row(4, "MS_BTN1"), row(4, "MS_BTN2")]);
+        qwerty["pedalLeds"] = json!([row(4, "CYAN"), row(4, "CYAN")]);
+        let doc = json!({ "version": 1, "layers": [qwerty, { "name": "_APP", "host": true }, layer("_NAV"), layer("_GONE")] });
         let c = compile_layers(&doc, None, &names, &keyboard(), &CustomKeycodes::new(), 0xA1B2_C3D4);
         let per_layer = 74 + 58 + 8 + 12 + 18;
         assert_eq!(c.entries, 2 * per_layer);

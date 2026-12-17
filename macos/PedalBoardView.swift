@@ -33,8 +33,9 @@ struct BoardSlotState {
 ///
 /// - an app profile (`state` set): its slots, clickable, with the profile's leds and the indicators in its colour;
 ///   pointing at one shows what it does, a click (or Return) asks `onSelect` to open its popover.
-/// - otherwise the pedals' base layer, `_SCROLL` (the pedals' `keymap.c`), read only until the pedals run their layers
-///   from a file (phase 2b): a click (or Return) opens a popover saying what the pedal does, `inspect`.
+/// - otherwise the pedals' base layer, `_QWERTY`'s pedal cells (arcpedals_mk2 1.3.0: the pedals' layers are the
+///   keyboard's, their cells in its layers.json), fixed here and read only until the base layer editor takes them on
+///   (layers-on-pedals.md, phase 5): a click (or Return) opens a popover saying what the pedal does, `inspect`.
 final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegate {
     var state: ((String) -> BoardSlotState)? { didSet { rebuild() } }
     var onSelect: ((String, NSRect) -> Void)?
@@ -76,10 +77,10 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
         ]
     }
 
-    /// The base layer's leds (`_SCROLL` in the pedals' keymap.c `ledmaps`), per control, and its indicators' colour
-    /// (`LAYER_SCROLL`, SPRING: QMK's SPRINGGREEN). Fixed here until the pedals' layers come from a file (phase 2b).
+    /// The base layer's leds (`_QWERTY`'s `pedalLeds`), per control, and its indicators' colour (the layer's,
+    /// `LAYER_QWERTY_COLOUR`: BACKGROUND_SILVER, 25, 25). Fixed here until phase 5 reads them from layers.json.
     private static let baseLeds = ["ORANGE", "RED", "CYAN", "PINK", "PINK", "GREEN", "WHITE", "SPRINGGREEN"]
-    private static let baseIndicators = "SPRINGGREEN"
+    private static let baseIndicators = NSColor(hue: 25 / 255, saturation: 25 / 255, brightness: 1, alpha: 1)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -133,11 +134,11 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
             let label = screenTitle?() ?? "APP"
             title = label == "APP" ? "APP" : "APP: \(label)"
         } else {
-            title = "SCROLL"
+            title = "QWERTY"
         }
         drawTitleBar(NSRect(x: origin.x, y: origin.y, width: Self.size.width * scale, height: Self.titleBar * scale),
                      device: "ARCPEDALS MK2", title: title)
-        let indicators = appMode ? (layerColour?() ?? .white) : (Theme.qmkColour(Self.baseIndicators) ?? .white)
+        let indicators = appMode ? (layerColour?() ?? .white) : Self.baseIndicators
         for foot in 0..<2 { drawFoot(foot, indicators: indicators) }
         for (i, control) in controls.enumerated() {
             drawControl(control, index: i, hovered: control.slot == hover || control.slot == openSlot)
@@ -301,7 +302,7 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
             (title(control.slot), Theme.text),
             ("Does: \(base)", Theme.text),
             ("LED: \(Self.baseLeds[index].lowercased())", Theme.text),
-            ("The pedals' base layer (SCROLL) is in their firmware's keymap.c; editing it here needs the pedals to read their layers from a file (planned).", Theme.secondaryText),
+            ("The pedals' base layer: _QWERTY's pedal cells in layers.json, built into the pedals' firmware. Editing them here comes with the pedals reading their layers from the host (planned).", Theme.secondaryText),
         ]
         let content = NSStackView(views: lines.map { text, colour in
             let label = NSTextField(wrappingLabelWithString: text)
@@ -352,7 +353,7 @@ final class PedalBoardView: PixelBoardView, NSViewToolTipOwner, NSPopoverDelegat
         let c = controls[i]
         guard let state = state?(c.slot) else {
             let base = editorSlots.first { $0.name == c.slot }?.base ?? ""
-            return "\(title(c.slot)): \(base)\nThe pedals' base layer (SCROLL); click for more"
+            return "\(title(c.slot)): \(base)\nThe pedals' base layer (QWERTY); click for more"
         }
         return state.summary.isEmpty ? title(c.slot) : "\(title(c.slot))\n\(state.summary)"
     }

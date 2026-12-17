@@ -27,15 +27,30 @@ const TRANSPARENT_KEY: &str = "_______";
 const TRANSPARENT_LED: &str = "___t___";
 const SPECIAL_LEDS: [&str; 3] = ["___t___", "___o___", "___b___"];
 
+/// The foot pedals' parts of a layer (the pedals' layers-on-pedals.md: their layers are the keyboard's): a row per
+/// foot, left then right, each left, toe, ball, right, as the PEDAL_* slots number them. Optional: a layer without
+/// one has its pedals transparent, and unlike encoderLeds they aren't filled in, so a merge doesn't spread empty ones
+/// onto every layer. The keyboard's own layers.bin leaves them out (layers.rs).
+pub const PEDAL_PARTS: [&str; 2] = ["pedalKeys", "pedalLeds"];
+pub const PEDAL_FEET: usize = 2;
+pub const PEDALS_PER_FOOT: usize = 4;
+
 // a layer's parts in layers.json's order (gen-layers.py's canonical_json), each with its rows' lengths
-fn parts() -> [(&'static str, Vec<usize>); 5] {
+fn parts() -> [(&'static str, Vec<usize>); 7] {
     [
         ("keys", KEY_ROWS.to_vec()),
         ("leds", LED_ROWS.to_vec()),
         ("dpad", vec![DPAD_HALF; 2]),
         ("encoders", vec![2; ENCODERS]),
         ("encoderLeds", vec![ENCODER_LEDS; ENCODERS]),
+        ("pedalKeys", vec![PEDALS_PER_FOOT; PEDAL_FEET]),
+        ("pedalLeds", vec![PEDALS_PER_FOOT; PEDAL_FEET]),
     ]
+}
+
+/// Whether a cell (`layer.part.row.column`) is one of the pedals'.
+pub fn is_pedal_cell(cell: &str) -> bool {
+    cell.split('.').nth(1).is_some_and(|part| PEDAL_PARTS.contains(&part))
 }
 
 fn is_host(layer: &Value) -> bool {
@@ -51,7 +66,8 @@ fn layer_name(layer: &Value) -> &str {
 }
 
 /// Every cell of every layer the keyboard fills itself (not a host layer like `_APP`), as `layer.part.row.column`,
-/// the overlay's names for them. A layer without `encoderLeds` has them all `___t___`, as gen-layers.py fills them.
+/// the overlay's names for them. A layer without `encoderLeds` has them all `___t___`, as gen-layers.py fills them; a
+/// layer without a pedal part has no cells for it.
 pub fn cells(doc: &Value) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for layer in layer_list(doc) {
@@ -61,6 +77,9 @@ pub fn cells(doc: &Value) -> BTreeMap<String, Value> {
         let name = layer_name(layer);
         for (part, rows) in parts() {
             let have = layer.get(part).and_then(|p| p.as_array());
+            if have.is_none() && PEDAL_PARTS.contains(&part) {
+                continue;
+            }
             for (r, n) in rows.iter().enumerate() {
                 for c in 0..*n {
                     let value = have.and_then(|p| p.get(r)).and_then(|row| row.get(c)).cloned();
@@ -78,7 +97,7 @@ pub fn cells(doc: &Value) -> BTreeMap<String, Value> {
 }
 
 fn empty_part(part: &str, rows: &[usize]) -> Value {
-    let fill = if part == "keys" || part == "encoders" { TRANSPARENT_KEY } else { TRANSPARENT_LED };
+    let fill = if part == "keys" || part == "encoders" || part == "pedalKeys" { TRANSPARENT_KEY } else { TRANSPARENT_LED };
     Value::Array(rows.iter().map(|n| Value::Array(vec![Value::String(fill.to_string()); *n])).collect())
 }
 
@@ -420,6 +439,29 @@ mod tests {
         assert_eq!(changed["layers"][2]["encoderLeds"][2][1], json!("___t___"));
         let (_, missed) = with_cells(&d, &BTreeMap::from([("_APP.keys.0.0".to_string(), json!("KC_A")), ("_GONE.keys.0.0".to_string(), json!("KC_A")), ("_NAV.keys.4.10".to_string(), json!("KC_A"))]));
         assert_eq!(missed.len(), 3);
+    }
+
+    // the pedals' parts: none without them, made by a set, kept by format, after encoderLeds
+    #[test]
+    fn pedal_parts() {
+        let d = doc();
+        assert!(!cells(&d).keys().any(|k| is_pedal_cell(k)), "no pedal part, no pedal cells");
+        let changed = set(&d, &[("_QWERTY.pedalKeys.1.2", "MO(_MGMT)"), ("_QWERTY.pedalLeds.0.0", "ORANGE")]);
+        let q = &changed["layers"][0];
+        assert_eq!(q["pedalKeys"], json!([["_______", "_______", "_______", "_______"], ["_______", "_______", "MO(_MGMT)", "_______"]]));
+        assert_eq!(q["pedalLeds"][0][0], json!("ORANGE"));
+        assert_eq!(q["pedalLeds"][1][3], json!("___t___"));
+        assert!(changed["layers"][2].get("pedalKeys").is_none(), "only the layer set gets one");
+        let c = cells(&changed);
+        assert_eq!(c.keys().filter(|k| is_pedal_cell(k)).count(), 16);
+        assert!(is_pedal_cell("_QWERTY.pedalLeds.0.0") && !is_pedal_cell("_QWERTY.leds.0.0"));
+        let (_, missed) = with_cells(&d, &BTreeMap::from([("_QWERTY.pedalKeys.2.0".to_string(), json!("KC_A")), ("_QWERTY.pedalKeys.0.4".to_string(), json!("KC_A"))]));
+        assert_eq!(missed.len(), 2, "a third foot, a fifth pedal");
+        let text = String::from_utf8(format(&changed)).unwrap();
+        let (e, k) = (text.find("\"encoders\"").unwrap(), text.find("\"pedalKeys\"").unwrap());
+        assert!(e < k && k < text.find("\"pedalLeds\"").unwrap(), "after the keyboard's parts");
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(cells(&back), c, "format keeps them");
     }
 
     // gen-layers.py's canonical_json, on a small file

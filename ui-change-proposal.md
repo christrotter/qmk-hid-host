@@ -208,6 +208,8 @@ This is a firmware design first: it gets its own doc in the pedals' folder befor
 
 **Design written 2026-12-17:** the pedals' `layers-on-pedals.md`. The user's answers: the pedals' layers become the keyboard's (as app profiles are shared), a `pedals` part on each layer of the keyboard's `layers.json`, the pedals following the keyboard's layer state (a new `_LAYER_STATE` from the mk22, relayed); the host compiles the pedal cells into an EEPROM block (QMK's user datablock) sent over a new `_PEDAL_LAYERS` (`0x13`), `_IDENT` byte 14; the indicators the layer's colour; home base writes the repo's file (the same file); safe start the USB foot's right pedal. Then: layer keys on a pedal change the keyboard's layer (the cycle goes), the automouse stays keyboard-only (the pedals' `_MOUSE` dropped), one generator. No open questions.
 
+**Phase 1 of the design built 2026-12-17:** the pedal parts (`pedalKeys`, `pedalLeds`) in the mk22's `layers.json`, read, written, merged and kept out of `layers.bin` by the host and kept by the app's formatter (deployed); the pedals' layers generated from them (pedals 1.3.0, the keyboard's seven layers on their own layer state until phase 2); mk22 5.18.2 for the factory file it carries. Neither firmware flashed yet.
+
 ### Phase 3: device definitions (app, then host)
 
 - **3a:** move the mk22's `BoardGeometry` and index maths, and the mk2's pedal geometry, into `devices/*.json`. `DeviceBoardView` draws from them. The check: the phase 2 render, pixel for pixel.
