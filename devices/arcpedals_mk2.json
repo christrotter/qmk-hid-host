@@ -10,14 +10,14 @@
   "gap": 140,
   "titleBar": 64,
   "parts": [
-    {"kind": "side", "side": "left", "cell": 0, "led": 0, "slot": "PEDAL_L_LEFT", "name": "Left foot, left", "rect": [800, 524, 30, 200], "hit": [800, 524, 210, 200]},
-    {"kind": "main", "side": "left", "cell": 1, "led": 1, "slot": "PEDAL_L_TOE", "name": "Left foot, toe", "rect": [400, 375, 172, 122]},
-    {"kind": "secondary", "side": "left", "cell": 2, "led": 2, "slot": "PEDAL_L_BALL", "name": "Left foot, ball", "rect": [400, 565, 205, 172]},
-    {"kind": "side", "side": "left", "cell": 3, "led": 3, "slot": "PEDAL_L_RIGHT", "name": "Left foot, right", "rect": [336, 528, 30, 200], "hit": [160, 528, 206, 200]},
-    {"kind": "side", "side": "right", "cell": 4, "led": 0, "slot": "PEDAL_R_LEFT", "name": "Right foot, left", "rect": [336, 528, 30, 200], "hit": [160, 528, 206, 200]},
-    {"kind": "main", "side": "right", "cell": 5, "led": 1, "slot": "PEDAL_R_TOE", "name": "Right foot, toe", "rect": [400, 375, 172, 122]},
-    {"kind": "secondary", "side": "right", "cell": 6, "led": 2, "slot": "PEDAL_R_BALL", "name": "Right foot, ball", "rect": [400, 565, 205, 172]},
-    {"kind": "side", "side": "right", "cell": 7, "led": 3, "slot": "PEDAL_R_RIGHT", "name": "Right foot, right", "rect": [800, 524, 30, 200], "hit": [800, 524, 210, 200]}
+    {"kind": "side", "side": "left", "cell": 0, "led": 0, "slot": "PEDAL_L_LEFT", "name": "Left foot, left", "base": "left click", "rect": [800, 524, 30, 200], "hit": [800, 524, 210, 200]},
+    {"kind": "main", "side": "left", "cell": 1, "led": 1, "slot": "PEDAL_L_TOE", "name": "Left foot, toe", "base": "scroll down", "rect": [400, 375, 172, 122]},
+    {"kind": "secondary", "side": "left", "cell": 2, "led": 2, "slot": "PEDAL_L_BALL", "name": "Left foot, ball", "base": "hold MGMT", "rect": [400, 565, 205, 172]},
+    {"kind": "side", "side": "left", "cell": 3, "led": 3, "slot": "PEDAL_L_RIGHT", "name": "Left foot, right", "base": "scroll right", "rect": [336, 528, 30, 200], "hit": [160, 528, 206, 200]},
+    {"kind": "side", "side": "right", "cell": 4, "led": 0, "slot": "PEDAL_R_LEFT", "name": "Right foot, left", "base": "scroll left", "rect": [336, 528, 30, 200], "hit": [160, 528, 206, 200]},
+    {"kind": "main", "side": "right", "cell": 5, "led": 1, "slot": "PEDAL_R_TOE", "name": "Right foot, toe", "base": "scroll up", "rect": [400, 375, 172, 122]},
+    {"kind": "secondary", "side": "right", "cell": 6, "led": 2, "slot": "PEDAL_R_BALL", "name": "Right foot, ball", "base": "hold MGMT", "rect": [400, 565, 205, 172]},
+    {"kind": "side", "side": "right", "cell": 7, "led": 3, "slot": "PEDAL_R_RIGHT", "name": "Right foot, right", "base": "middle click", "rect": [800, 524, 30, 200], "hit": [800, 524, 210, 200]}
   ],
   "case": {
     "plate": [335, 215, 480, 1230],

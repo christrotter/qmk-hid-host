@@ -14,58 +14,24 @@ struct Slot {
     var led = true        // the firmware shows a profile's colour on it (5.10.0 for the keys and thumbs): all but the paddles and dpad presses
 }
 
-/// Every control a profile can set (app-profiles.md, "Formats"): every key, by its place in the keymap's LAYOUT, the
-/// dpads, the encoders and the pedals. The host's names are the same (`key_slot` and `ENCODERS` in src/profiles/mod.rs).
+/// Every control a profile can set (app-profiles.md, "Formats"), from the device definitions (devices/*.json): the
+/// keyboard's keys by their place in the keymap's LAYOUT (its keywell row by row across the board, the thumbs, the
+/// paddles, the dpads), its encoders in ENCODER_CCW_CW's order, then the pedals by cell. The host's names are the same
+/// (`key_slot`, `ENCODERS` and `PEDAL_SLOTS` in src/profiles/mod.rs, tested against the definitions).
 let editorSlots: [Slot] = {
-    var slots: [Slot] = []
-    func side(_ left: Bool) -> String { left ? "Left" : "Right" }
-    // the keywell: L_R1_C1..R_R4_C6, rows top to bottom, columns left to right across the board
-    for row in 1...4 {
-        for col in 1...12 {
-            let left = col <= 6
-            let c = left ? col : col - 6
-            slots.append(Slot(name: "\(left ? "L" : "R")_R\(row)_C\(c)", title: "\(side(left)) row \(row), column \(c)", base: "",
-                              encoder: false, layoutIndex: (row - 1) * 12 + col - 1))
+    func slots(_ device: DeviceDefinition) -> [Slot] {
+        let pedals = device.kind == "pedals"
+        let parts = device.parts.filter { $0.slot != nil }
+        let keys = parts.filter { $0.layout != nil }.sorted { $0.layout! < $1.layout! }
+        let encoders = parts.filter { $0.encoder != nil }.sorted { $0.encoder! < $1.encoder! }
+        let cells = parts.filter { $0.cell != nil }.sorted { $0.cell! < $1.cell! }
+        return (keys + encoders + cells).map { p in
+            // the firmware shows a profile's colour on a part with a led, and on the encoders (their own ring of leds)
+            Slot(name: p.slot!, title: p.name, base: p.base ?? "", encoder: p.encoder != nil, pedal: pedals, layoutIndex: p.layout,
+                 led: p.led != nil || p.encoder != nil)
         }
     }
-    for (left, first) in [(true, 48), (false, 53)] {
-        for n in 1...5 {
-            slots.append(Slot(name: "\(left ? "L" : "R")_THUMB_\(n)", title: "\(side(left)) thumb \(n)", base: "", encoder: false,
-                              layoutIndex: first + n - 1))
-        }
-    }
-    for (left, first) in [(true, 58), (false, 61)] {
-        for n in 1...3 {
-            slots.append(Slot(name: "\(left ? "L" : "R")_PADDLE_\(n)", title: "\(side(left)) paddle \(n)", base: "", encoder: false,
-                              layoutIndex: first + n - 1, led: false))
-        }
-    }
-    // the dpads, in LAYOUT's order (up, right, down, left, press); the left's bases as the first editor described them
-    let leftBases = ["Superwhisper", "Esc", "oneshot shift", "Spotlight", "nothing"]
-    for (left, first) in [(true, 64), (false, 69)] {
-        for (i, direction) in ["up", "right", "down", "left", "press"].enumerated() {
-            slots.append(Slot(name: "\(left ? "L" : "R")_DPAD_\(direction.uppercased())", title: "\(side(left)) dpad \(direction)",
-                              base: left ? leftBases[i] : "", encoder: false, layoutIndex: first + i, led: direction != "press"))
-        }
-    }
-    slots += [
-        Slot(name: "L_TOP_LOWER", title: "Left top encoder, lower", base: "app switcher", encoder: true),
-        Slot(name: "L_TOP_UPPER", title: "Left top encoder, upper", base: "previous / next track", encoder: true),
-        Slot(name: "L_RING", title: "Left ring", base: "volume", encoder: true),
-        Slot(name: "R_TOP_LOWER", title: "Right top encoder, lower", base: "Chrome tabs", encoder: true),
-        Slot(name: "R_TOP_UPPER", title: "Right top encoder, upper", base: "page down / up", encoder: true),
-        Slot(name: "R_RING", title: "Right ring", base: "app switcher", encoder: true),
-        // the pedals' base layer (_QWERTY's pedal cells in the mk22's layers.json, arcpedals_mk2 1.3.0); host's PEDAL_SLOTS in src/profiles/mod.rs
-        Slot(name: "PEDAL_L_LEFT", title: "Left foot, left", base: "left click", encoder: false, pedal: true),
-        Slot(name: "PEDAL_L_TOE", title: "Left foot, toe", base: "scroll down", encoder: false, pedal: true),
-        Slot(name: "PEDAL_L_BALL", title: "Left foot, ball", base: "hold MGMT", encoder: false, pedal: true),
-        Slot(name: "PEDAL_L_RIGHT", title: "Left foot, right", base: "scroll right", encoder: false, pedal: true),
-        Slot(name: "PEDAL_R_LEFT", title: "Right foot, left", base: "scroll left", encoder: false, pedal: true),
-        Slot(name: "PEDAL_R_TOE", title: "Right foot, toe", base: "scroll up", encoder: false, pedal: true),
-        Slot(name: "PEDAL_R_BALL", title: "Right foot, ball", base: "hold MGMT", encoder: false, pedal: true),
-        Slot(name: "PEDAL_R_RIGHT", title: "Right foot, right", base: "middle click", encoder: false, pedal: true),
-    ]
-    return slots
+    return slots(Devices.keyboard) + slots(Devices.pedals)
 }()
 
 /// What a pedal can do besides a shortcut: mouse keys, and modifiers held while the pedal is down.

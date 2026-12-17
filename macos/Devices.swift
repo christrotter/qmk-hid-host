@@ -10,7 +10,8 @@ struct DeviceDefinition: Decodable {
         let kind: String        // keyboard: key, thumb, paddle, dpad, wheel, ring; pedals: main, secondary, side
         let side: String        // left or right
         let slot: String?       // the profile slot it is (app-profiles.md), if a profile can set it
-        let name: String        // for its tooltip and accessibility
+        let name: String        // for its tooltip, accessibility and the profile editor
+        var base: String?       // what it does without a profile, where the board can't say (an encoder, the fixed dpad, a pedal)
         var layout: Int?        // its index in the keymap's LAYOUT (layers.json's keys)
         var led: Int?           // its index in the half's LEDMAP, DPADMAP (a dpad direction) or the foot's leds
         var encoder: Int?       // a wheel's or ring's index in ENCODER_CCW_CW's order

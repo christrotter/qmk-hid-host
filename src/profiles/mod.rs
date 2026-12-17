@@ -630,3 +630,111 @@ mod dist_tests {
         assert!(p.profiles.iter().all(|p| p.entries.len() == if p.name == "Fusion" { 9 } else { 1 }));
     }
 }
+
+// The device definitions (devices/*.json, the menu-bar app's board and its slot list, `editorSlots`) against this
+// file's slot tables, so the three can't drift; and, on a Mac with the firmware repo, against each board's keyboard.json
+// (ui-change-proposal.md phase 3b)
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn definition(text: &str) -> Vec<Value> {
+        let doc: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(doc["format"], 1);
+        doc["parts"].as_array().unwrap().clone()
+    }
+
+    fn keyboard_json(board: &str) -> Option<Value> {
+        let path = std::env::var_os("HOME").map(std::path::PathBuf::from)?.join(format!("git/qmk_firmware/keyboards/handwired/{board}/keyboard.json"));
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    fn int(part: &Value, key: &str) -> Option<usize> { part[key].as_u64().map(|n| n as usize) }
+
+    /// A LAYOUT index's slot name, as key_slot's doc gives the reading order.
+    fn layout_name(index: usize) -> String {
+        let side = |left: bool| if left { "L" } else { "R" };
+        match index {
+            0..=47 => {
+                let (row, col) = (index / 12 + 1, index % 12 + 1);
+                if col <= 6 { format!("L_R{row}_C{col}") } else { format!("R_R{row}_C{}", col - 6) }
+            }
+            48..=57 => format!("{}_THUMB_{}", side(index < 53), (index - 48) % 5 + 1),
+            58..=63 => format!("{}_PADDLE_{}", side(index < 61), (index - 58) % 3 + 1),
+            64..=73 => format!("{}_DPAD_{}", side(index < 69), ["UP", "RIGHT", "DOWN", "LEFT", "PRESS"][(index - 64) % 5]),
+            _ => panic!("no LAYOUT index {index}"),
+        }
+    }
+
+    #[test]
+    fn keyboard_definition_matches_the_slot_tables() {
+        let parts = definition(include_str!("../../devices/arcboard_mk22.json"));
+        let layout = keyboard_json("arcboard_mk22").map(|kb| kb["layouts"]["LAYOUT"]["layout"].as_array().unwrap().clone());
+        let mut seen = std::collections::BTreeSet::new();
+        for part in &parts {
+            let slot = part["slot"].as_str().unwrap();
+            assert!(seen.insert(slot.to_string()), "{slot} twice");
+            let left = part["side"] == "left";
+            match part["kind"].as_str().unwrap() {
+                kind @ ("key" | "thumb" | "paddle" | "dpad") => {
+                    let index = int(part, "layout").unwrap();
+                    assert_eq!(slot, layout_name(index), "LAYOUT {index}");
+                    assert_eq!(slot.starts_with("L_"), left, "{slot}'s side");
+                    let at = key_slot(slot).unwrap_or_else(|| panic!("{slot}: not a host slot"));
+                    if let Some(layout) = &layout {
+                        let m = &layout[index]["matrix"];
+                        assert_eq!(at as u64, m[0].as_u64().unwrap() * 6 + m[1].as_u64().unwrap(), "{slot}: keyboard.json's matrix");
+                    }
+                    // the keys and thumbs are LEDMAP's first 58, in LAYOUT's order; the paddles have none; the dpads'
+                    // are DPADMAP's, counter-clockwise from 12 o'clock, left half first, the press without one
+                    let led = int(part, "led");
+                    let want = match kind {
+                        "key" | "thumb" => Some(index),
+                        "paddle" => None,
+                        _ => [Some(0), Some(3), Some(2), Some(1), None][(index - 64) % 5].map(|l| l + if left { 0 } else { 4 }),
+                    };
+                    assert_eq!(led, want, "{slot}'s led");
+                    if kind == "dpad" {
+                        assert_eq!(part["direction"].as_str().unwrap().to_uppercase(), slot.rsplit('_').next().unwrap(), "{slot}");
+                    }
+                }
+                "wheel" | "ring" => {
+                    let encoder = int(part, "encoder").unwrap();
+                    assert_eq!(ENCODERS.get(encoder), Some(&slot), "encoder {encoder}");
+                    assert_eq!(slot.ends_with("_RING"), part["kind"] == "ring", "{slot}");
+                }
+                other => panic!("{slot}: kind {other}"),
+            }
+        }
+        // every slot the host knows for the keyboard is on the board
+        let host: std::collections::BTreeSet<String> = (0..74).map(layout_name).chain(ENCODERS.iter().map(|e| e.to_string())).collect();
+        assert_eq!(seen, host);
+        if let Some(layout) = &layout {
+            assert_eq!(layout.len(), 74, "keyboard.json's LAYOUT");
+        }
+    }
+
+    #[test]
+    fn pedal_definition_matches_the_slot_tables() {
+        let parts = definition(include_str!("../../devices/arcpedals_mk2.json"));
+        let kb = keyboard_json("arcpedals_mk2");
+        assert_eq!(parts.len(), PEDAL_SLOTS.len());
+        for part in &parts {
+            let slot = part["slot"].as_str().unwrap();
+            let cell = int(part, "cell").unwrap();
+            assert_eq!(PEDAL_SLOTS.iter().find(|(n, _)| *n == slot).map(|(_, s)| *s), Some(0xE0 + cell as u8), "{slot}");
+            let (foot, pedal) = (cell / 4, cell % 4);
+            assert_eq!(part["side"] == "left", foot == 0, "{slot}'s side");
+            assert_eq!(int(part, "led"), Some(pedal), "{slot}'s led");
+            let kind = ["side", "main", "secondary", "side"][pedal];
+            assert_eq!(part["kind"], kind, "{slot}'s kind");
+            if let Some(kb) = &kb {
+                // LAYOUT is matrix row (the foot) by column (left, toe, ball, right); each half's leds start with its pedals'
+                assert_eq!(kb["layouts"]["LAYOUT"]["layout"][cell]["matrix"], serde_json::json!([foot, pedal]), "{slot}");
+                let first = if foot == 0 { 0 } else { kb["rgb_matrix"]["split_count"][0].as_u64().unwrap() as usize };
+                assert_eq!(kb["rgb_matrix"]["layout"][first + pedal]["matrix"], serde_json::json!([foot, pedal]), "{slot}'s led");
+            }
+        }
+    }
+}
