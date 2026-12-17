@@ -35,6 +35,8 @@ enum BoardGeometry {
     static let dpadCentre = NSPoint(x: 460, y: 716)
     static let dpadReach: CGFloat = 50 // centre to each direction's
     static let dpadButton: CGFloat = 46
+    // the dpad's round cap sitting on the trackball: the four directions are its quarters, the press its centre
+    static let dpadCap: CGFloat = 76, dpadPress: CGFloat = 24 // radii
     static let trackball = (centre: NSPoint(x: 470, y: 772), radius: CGFloat(88))
     // the top encoders are wheels standing on their edge, seen from above. On the board they stand about 25 px further out,
     // over the inner key column; here they keep clear of it, and overlap the screen's edge instead
@@ -253,6 +255,7 @@ final class LayerBoardView: NSView {
     /// A part's outline in the view.
     private func path(_ part: Part) -> NSBezierPath {
         if case .ring = part.kind { return ringPath(left: part.left) }
+        if case .dpad(_, _, let direction) = part.kind { return dpadPath(direction: direction, left: part.left) }
         let e = part.element
         let rect = NSRect(x: -e.size.width / 2, y: -e.size.height / 2, width: e.size.width, height: e.size.height)
         let radius: CGFloat
@@ -262,6 +265,20 @@ final class LayerBoardView: NSView {
         }
         let p = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
         p.transform(using: transform(e, left: part.left))
+        return p
+    }
+
+    /// A dpad direction's quarter of the cap (on screen: the left half's right is still to the right), or the press's centre.
+    private func dpadPath(direction: Int, left: Bool) -> NSBezierPath {
+        let c = place(BoardGeometry.dpadCentre, left: left)
+        let outer = BoardGeometry.dpadCap * scale, inner = BoardGeometry.dpadPress * scale
+        guard direction < 4 else { return NSBezierPath(ovalIn: NSRect(x: c.x - inner, y: c.y - inner, width: 2 * inner, height: 2 * inner)) }
+        // flipped view: 0 points right, 90 down; up, right, down, left, a hair apart
+        let middle: CGFloat = [270, 0, 90, 180][direction], half: CGFloat = 43
+        let p = NSBezierPath()
+        p.appendArc(withCenter: c, radius: outer, startAngle: middle - half, endAngle: middle + half, clockwise: false)
+        p.appendArc(withCenter: c, radius: inner + 2, startAngle: middle + half, endAngle: middle - half, clockwise: true)
+        p.close()
         return p
     }
 
@@ -378,11 +395,25 @@ final class LayerBoardView: NSView {
             let c = place(ball.centre, left: left)
             let r = ball.radius * scale
             let trackball = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
-            Theme.panelBackground.setFill()
+            // the ball, silver, with a highlight low on its outer side (the dpad's cap covers its top)
+            let silver = shell.blended(withFraction: 0.35, of: .white) ?? shell
+            silver.setFill()
             trackball.fill()
-            Theme.line.setStroke()
-            trackball.setLineDash([3, 3], count: 2, phase: 0)
+            let shine = NSPoint(x: c.x + (left ? 1 : -1) * 0.3 * r, y: c.y + 0.45 * r), sr = 0.28 * r
+            (silver.blended(withFraction: 0.4, of: .white) ?? silver).setFill()
+            NSBezierPath(ovalIn: NSRect(x: shine.x - sr, y: shine.y - sr, width: 2 * sr, height: 2 * sr)).fill()
+            shellEdge.setStroke()
+            trackball.lineWidth = 1
             trackball.stroke()
+
+            // the dpad's cap on the ball; its directions and press are parts, drawn over it
+            let dc = place(BoardGeometry.dpadCentre, left: left), dr = BoardGeometry.dpadCap * scale
+            let dpad = NSBezierPath(ovalIn: NSRect(x: dc.x - dr, y: dc.y - dr, width: 2 * dr, height: 2 * dr))
+            cap.body.setFill()
+            dpad.fill()
+            cap.edge.setStroke()
+            dpad.lineWidth = 1
+            dpad.stroke()
         }
     }
 
@@ -532,24 +563,47 @@ final class LayerBoardView: NSView {
         NSGraphicsContext.restoreGraphicsState()
     }
 
+    /// A dpad direction: its led as an arrow on the cap, pointing its way; the press a raised button in the middle. What
+    /// each does is in the tooltip: there's no room for a label. An app profile's set direction is outlined in the accent.
+    private func drawDpad(_ part: Part, direction: Int, look: Look, outline: NSBezierPath, hovered: Bool) {
+        let cap = self.cap
+        let marked = appMode && (look.set || look.led != nil)
+        if direction == 4 {
+            cap.face.setFill()
+            outline.fill()
+        } else {
+            let c = place(BoardGeometry.dpadCentre, left: part.left)
+            let (dx, dy): (CGFloat, CGFloat) = [(0, -1), (1, 0), (0, 1), (-1, 0)][direction]
+            let tip = 64 * scale, base = 40 * scale, side = 18 * scale
+            let arrow = NSBezierPath()
+            arrow.move(to: NSPoint(x: c.x + dx * tip, y: c.y + dy * tip))
+            arrow.line(to: NSPoint(x: c.x + dx * base - dy * side, y: c.y + dy * base + dx * side))
+            arrow.line(to: NSPoint(x: c.x + dx * base + dy * side, y: c.y + dy * base - dx * side))
+            arrow.close()
+            let faint = look.faint || (appMode && !marked)
+            (look.led ?? (faint ? cap.faint : cap.legend).withAlphaComponent(look.led == nil ? 0.35 : 1)).setFill()
+            arrow.fill()
+        }
+        guard hovered || marked || direction == 4 else { return }
+        (hovered ? cap.hover : marked ? cap.accent : cap.edge).setStroke()
+        outline.lineWidth = hovered || marked ? 2 : 1
+        outline.stroke()
+    }
+
     private func draw(_ part: Part, hovered: Bool) {
         let outline = path(part)
         let look = appearance(of: part)
-        let isKey: Bool
-        if case .key = part.kind { isKey = true } else { isKey = false }
-        let fill = look.led ?? (look.set ? Theme.overridden : Theme.panelBackground)
-        if isKey {
+        let onCap: Bool // a key or the dpad: a dark cap
+        switch part.kind {
+        case .key:
+            onCap = true
             drawCap(part, look: look, outline: outline, hovered: hovered)
-        } else if case .wheel(let encoder) = part.kind {
+        case .wheel(let encoder), .ring(let encoder):
+            onCap = false
             drawEncoder(part, encoder: encoder, look: look, outline: outline, hovered: hovered)
-        } else if case .ring(let encoder) = part.kind {
-            drawEncoder(part, encoder: encoder, look: look, outline: outline, hovered: hovered)
-        } else {
-            fill.setFill()
-            outline.fill()
-            (hovered ? Theme.highlight : Theme.line).setStroke()
-            outline.lineWidth = hovered ? 2.5 : 1
-            outline.stroke()
+        case .dpad(_, _, let direction):
+            onCap = true
+            drawDpad(part, direction: direction, look: look, outline: outline, hovered: hovered)
         }
         if !appMode, changed?(target(part)) == true {
             // a dot in the part's top corner: changed from the factory layer
@@ -557,29 +611,12 @@ final class LayerBoardView: NSView {
             (transform(part.element, left: part.left) as NSAffineTransform).concat()
             let e = part.element, r = 4 / scale
             let dot = NSRect(x: e.size.width / 2 - 3 * r, y: -e.size.height / 2 + r, width: 2 * r, height: 2 * r)
-            (isKey ? cap.accent : Theme.accent).setFill() // a light look's accent is lost on a dark cap
+            (onCap ? cap.accent : Theme.accent).setFill() // a light look's accent is lost on a dark cap
             (Theme.isPixel ? NSBezierPath(rect: dot) : NSBezierPath(ovalIn: dot)).fill()
             Theme.line.setStroke()
             let ring = Theme.isPixel ? NSBezierPath(rect: dot) : NSBezierPath(ovalIn: dot)
             ring.lineWidth = 1 / scale
             ring.stroke()
-            NSGraphicsContext.restoreGraphicsState()
-        }
-
-        let ink = look.led != nil || look.set ? Theme.readable(on: fill) : look.faint ? Theme.faintText : Theme.text
-        switch part.kind {
-        case .ring:
-            break // drawRingLabel, after everything
-        case .key:
-            break // drawCap
-        case .wheel:
-            break // drawEncoder
-        default:
-            NSGraphicsContext.saveGraphicsState()
-            (transform(part.element, left: part.left) as NSAffineTransform).concat()
-            let e = part.element
-            drawText(look.label, in: NSRect(x: -e.size.width / 2 + 3, y: -e.size.height / 2 + 3, width: e.size.width - 6, height: e.size.height - 6),
-                     colour: ink, size: 11 / scale)
             NSGraphicsContext.restoreGraphicsState()
         }
     }
