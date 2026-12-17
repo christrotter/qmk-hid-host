@@ -3,7 +3,6 @@ import AppKit
 /// Where everything is on the board, true to life: measured off a top-down render of the right half
 /// (docs/board/mk22-right-top-view.png, in its pixels, about 6 to the mm), the left half its mirror. Indexes are
 /// LAYOUT's (keymap order), LEDMAP's and the encoders' (left top lower, left top upper, left ring, then the right's).
-/// One departure from the render, for readability: every thumb key is the size of thumb keys 1, 2 and 5.
 enum BoardGeometry {
     /// A key, thumb key, paddle or dpad direction, in the right half's render pixels.
     struct Element {
@@ -24,8 +23,9 @@ enum BoardGeometry {
         [(1171, 310), (1164, 426), (1156, 544), (1149, 662)],
     ]
     // thumb key 1 (LAYOUT's first of the half's thumb row: Space on the right, Backspace on the left), then round the
-    // trackball; all one size
-    static let thumbSize = NSSize(width: 82, height: 128)
+    // trackball; every thumb cap is 1.5U (the readme's FKcaps XDA), the keys' width by one and a half of their length. On
+    // the board thumb 1 stands in front of thumb 2, so it's drawn over it
+    static let thumbSize = NSSize(width: 98, height: 153)
     static let thumbs: [Element] = [((700, 768), -12), ((618, 835), -12), ((535, 935), -18), ((424, 966), -15), ((326, 848), -15)]
         .map { Element(centre: NSPoint(x: $0.0.0, y: $0.0.1), size: thumbSize, rotation: $0.1) }
     // under the keywell's bottom edge, inner to outer
@@ -180,7 +180,8 @@ final class LayerBoardView: NSView {
                                       name: "\(side) row \(row + 1), column \(column + 1)", slot: slotForLayoutIndex[index]))
                 }
             }
-            for (i, thumb) in BoardGeometry.thumbs.enumerated() {
+            // thumb 1 last, so it's drawn over thumb 2 and found first, as it stands in front of it
+            for (i, thumb) in BoardGeometry.thumbs.enumerated().reversed() {
                 let index = 48 + (left ? 0 : 5) + i
                 parts.append(Part(kind: .key(index: index, led: index), left: left, element: thumb, name: "\(side) thumb \(i + 1)",
                                   slot: slotForLayoutIndex[index]))
