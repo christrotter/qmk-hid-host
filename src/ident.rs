@@ -53,9 +53,17 @@ pub const WLED: usize = 11;
 #[allow(dead_code)]
 pub const WLED_SLEEP: usize = 12;
 pub const FLASH_RUN: usize = 13;
+/// the pedals' layers: 1 follows the keyboard's _LAYER_STATE (pedals 1.4.0); the pedals' layers-on-pedals.md
+pub const PEDAL_LAYERS: usize = 14;
+/// the keyboard's layer state, _LAYER_STATE, and the pedals' layer keys (keyboard 5.19.0)
+#[allow(dead_code)]
+pub const LAYER_STATE: usize = 15;
+
+/// _LAYER_STATE (0x14): the keyboard's layer state, which the relay passes to the pedals
+pub const LAYER_STATE_TYPE: u8 = 0x14;
 
 // each feature's name in the log and firmware-status.json, and the keyboard firmware it first came in
-const FEATURES: [(&str, &str); 14] = [
+const FEATURES: [(&str, &str); 16] = [
     ("profiles", "3.0.0"),
     ("keycodes", "3.0.0"),
     ("files", "3.4.0"),
@@ -70,6 +78,8 @@ const FEATURES: [(&str, &str); 14] = [
     ("wled", "5.1.0"),
     ("wled-sleep", "3.1.0"),
     ("flash-run", "5.16.0"),
+    ("pedal-layers", "5.19.0 with the pedals' 1.4.0"),
+    ("layer-state", "5.19.0"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,7 +139,8 @@ impl Ident {
 
 /// The feature a packet from the host is for, by its type and subtype; None for anything else (the heartbeat, packets
 /// the relay passes from one device to another), which goes to every device. Only types the relay never forwards are
-/// mapped, so a device's own packet passed on by the relay is never taken for a request.
+/// mapped, so a device's own packet passed on by the relay is never taken for a request; the one exception is the
+/// keyboard's _LAYER_STATE, which the relay passes on and which goes only to a device that follows it (the pedals).
 pub fn feature_of(data: &[u8]) -> Option<usize> {
     if data.len() < 4 {
         return None;
@@ -146,6 +157,7 @@ pub fn feature_of(data: &[u8]) -> Option<usize> {
         (crate::firmware::FIRMWARE_TYPE, crate::providers::flash_run::SUB_FLASH_RUN) => Some(FLASH_RUN),
         (crate::providers::meeting::MEETING_TYPE, _) => Some(MEETING),
         (crate::providers::time::CLOCK_TYPE, _) => Some(CLOCK),
+        (LAYER_STATE_TYPE, _) => Some(PEDAL_LAYERS),
         _ => None,
     }
 }
@@ -372,6 +384,17 @@ mod tests {
         assert!(!idents.wants("pedals", &commit), "the keycode request is the keyboard's");
         assert!(idents.wants("pedals", &[0x06; 32]), "the heartbeat goes to everyone");
         assert!(idents.wants("an-old-device", &meeting), "a device that didn't answer gets everything");
+
+        // the keyboard's layer state, relayed: only to pedals that follow it
+        let mut state = vec![0u8; 32];
+        state[0..3].copy_from_slice(&[0xF0, 0x22, LAYER_STATE_TYPE]);
+        assert!(!idents.wants("keyboard", &state), "not back to the keyboard");
+        assert!(!idents.wants("pedals", &state), "pedals 1.2.0 don't follow it");
+        let mut following = PEDALS.to_vec();
+        following.extend([0, 1, 0]);
+        idents.set("pedals", Ident::parse(&reply([1, 4, 0], 0x01, &following)));
+        assert!(idents.wants("pedals", &state));
+        assert!(Ident::parse(&reply([1, 4, 0], 0x01, &following)).unwrap().summary().ends_with("fw-info 1 pedal-layers 1"));
 
         idents.forget("keyboard");
         assert!(matches!(idents.support(LAYERS), Support::Missing(_)));
