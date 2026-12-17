@@ -1,0 +1,54 @@
+{
+  "comment": "LAYER_<name>_COLOUR from the keymap's keymap.h, as [h, s] (2026-12-17): the fins' colours, which layer-names.json doesn't carry yet",
+  "colours": [
+    {
+      "name": "LAYER_QWERTY_COLOUR",
+      "values": [
+        25,
+        25
+      ]
+    },
+    {
+      "name": "LAYER_APP_COLOUR",
+      "values": [
+        0,
+        0
+      ]
+    },
+    {
+      "name": "LAYER_MOUSE_COLOUR",
+      "values": [
+        21,
+        255
+      ]
+    },
+    {
+      "name": "LAYER_SYMBOLS_COLOUR",
+      "values": [
+        234,
+        128
+      ]
+    },
+    {
+      "name": "LAYER_NAV_COLOUR",
+      "values": [
+        64,
+        255
+      ]
+    },
+    {
+      "name": "LAYER_RECT_COLOUR",
+      "values": [
+        0,
+        255
+      ]
+    },
+    {
+      "name": "LAYER_MGMT_COLOUR",
+      "values": [
+        0,
+        255
+      ]
+    }
+  ]
+}

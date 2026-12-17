@@ -8,8 +8,9 @@ import AppKit
 //   render-board compare <baseline dir> <current dir> <diff dir>
 //                                                      per PNG: same, or how many pixels differ, with a diff image
 //
-// The fixtures (layers.json and layer-names.json, copied from the firmware repo and the keyboard) and the clock are
-// fixed, so a difference is the code's, not the data's. It never reads the config folder or the app's settings.
+// The fixtures (layers.json and layer-names.json, copied from the firmware repo and the keyboard, and the keymap's layer
+// colours in layer-colours.json) are fixed, so a
+// difference is the code's, not the data's. It never reads the config folder or the app's settings.
 
 let arguments = CommandLine.arguments
 func fail(_ message: String) -> Never {
@@ -53,16 +54,15 @@ func render(fixtures: URL, out: URL) {
     let colours: LedColours
     do {
         layers = try BaseLayers.parse(Data(contentsOf: fixtures.appendingPathComponent("layers.json")))
-        let names = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtures.appendingPathComponent("layer-names.json"))) as? [String: Any]
-        colours = LedColours(names: names ?? [:])
+        var names = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtures.appendingPathComponent("layer-names.json"))) as? [String: Any] ?? [:]
+        // the layer colours, which the keyboard's layer-names.json doesn't carry (yet)
+        let extra = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtures.appendingPathComponent("layer-colours.json"))) as? [String: Any]
+        names["colours"] = (names["colours"] as? [[String: Any]] ?? []) + (extra?["colours"] as? [[String: Any]] ?? [])
+        colours = LedColours(names: names)
     } catch { fail("fixtures: \(error.localizedDescription)") }
     let shown = layers.filter { !$0.host }
     guard let bottom = shown.first, let nav = shown.first(where: { $0.name == "_NAV" }) else { fail("fixtures: no _QWERTY or _NAV") }
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-    var components = DateComponents()
-    (components.year, components.month, components.day, components.hour, components.minute) = (2026, 12, 17, 10, 42)
-    let fixed = Calendar.current.date(from: components)!
-    LayerBoardView.now = { fixed }
 
     let width: CGFloat = 1400
     let boardSize = NSSize(width: width, height: (width / LayerBoardView.aspect).rounded())
@@ -85,6 +85,7 @@ func render(fixtures: URL, out: URL) {
             app.colours = colours
             app.below = bottom
             app.screenTitle = { "CHROME" }
+            app.layerColour = { Theme.qmkColour("TEAL") }
             app.slotState = fixtureState
             png(app, size: boardSize, appearance: appearance, to: out.appendingPathComponent("board-app-\(suffix)"))
             let pedals = BoardView(frame: .zero)

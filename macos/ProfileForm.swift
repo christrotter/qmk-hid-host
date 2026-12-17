@@ -495,7 +495,12 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             guard let self else { return }
             self.openSlot(slot, at: rect, of: self.keyboardBoard)
         }
-        // the keyboard's screens show the profile's label in place of the layer's name, as the keyboard does
+        // the layer fin shows the profile's colour, as the keyboard does
+        keyboardBoard.layerColour = { [weak self] in
+            guard let self, self.colour.indexOfSelectedItem > 0 else { return nil }
+            return Theme.qmkColour(self.colour.titleOfSelectedItem)
+        }
+        // the title bar shows the profile's label, as the keyboard's layer cell does
         keyboardBoard.screenTitle = { [weak self] in
             let label = self?.labelField.stringValue.trimmingCharacters(in: .whitespaces) ?? ""
             return label.isEmpty ? "APP" : label

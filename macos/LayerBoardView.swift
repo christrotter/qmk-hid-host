@@ -3,8 +3,7 @@ import AppKit
 /// Where everything is on the board, true to life: measured off a top-down render of the right half
 /// (docs/board/mk22-right-top-view.png, in its pixels, about 6 to the mm), the left half its mirror. Indexes are
 /// LAYOUT's (keymap order), LEDMAP's and the encoders' (left top lower, left top upper, left ring, then the right's).
-/// Two departures from the render, for readability: the screen is drawn larger (into where the indicator fins are,
-/// which aren't drawn), and every thumb key is the size of thumb keys 1, 2 and 5.
+/// One departure from the render, for readability: every thumb key is the size of thumb keys 1, 2 and 5.
 enum BoardGeometry {
     /// A key, thumb key, paddle or dpad direction, in the right half's render pixels.
     struct Element {
@@ -37,17 +36,35 @@ enum BoardGeometry {
     static let dpadReach: CGFloat = 50 // centre to each direction's
     static let dpadButton: CGFloat = 46
     static let trackball = (centre: NSPoint(x: 470, y: 772), radius: CGFloat(88))
-    // the top encoders are wheels standing on their edge, seen from above
+    // the top encoders are wheels standing on their edge, seen from above. On the board they stand about 25 px further out,
+    // over the inner key column; here they keep clear of it, and overlap the screen's edge instead
     static let topUpper = Element(centre: NSPoint(x: 502, y: 262), size: NSSize(width: 58, height: 160), rotation: 0)
     static let topLower = Element(centre: NSPoint(x: 496, y: 444), size: NSSize(width: 54, height: 150), rotation: 0)
     static let ring = (centre: NSPoint(x: 445, y: 815), outer: CGFloat(325), inner: CGFloat(267), from: CGFloat(36), to: CGFloat(228))
-    // the screen, 240 x 280 portrait; on the board it's 182 x 230 at (303, 350)
-    static let display = NSRect(x: 185, y: 110, width: 276, height: 322)
-    // the keywell's frame
+    // the screen's glass, blacked out (the board doesn't show what's on it)
+    static let display = NSRect(x: 303, y: 350, width: 182, height: 230)
+    // the keywell's frame: the well the keys sit in
     static let frame: [NSPoint] = [(560, 150), (1240, 196), (1280, 232), (1276, 748), (1240, 762), (1000, 762), (560, 706)]
         .map { NSPoint(x: $0.0, y: $0.1) }
-    /// The half's extent in render pixels: its inner edge is the ring's.
-    static let innerEdge: CGFloat = 112, outerEdge: CGFloat = 1290, top: CGFloat = 100, bottom: CGFloat = 1150
+    // the shell, as three bodies drawn as one: the neck holding the fins, the screen and the top encoders; the keywell's
+    // surround; and the housing round the ring. The render has no shell, so these follow the photos round its parts.
+    static let neck: [NSPoint] = [(165, 70), (260, 38), (420, 40), (560, 110), (610, 150), (610, 560), (520, 640), (260, 640),
+                                  (215, 470), (170, 260)].map { NSPoint(x: $0.0, y: $0.1) }
+    static let surround: [NSPoint] = [(560, 118), (1300, 150), (1330, 180), (1345, 770), (1300, 800), (1000, 800), (760, 760),
+                                      (560, 730)].map { NSPoint(x: $0.0, y: $0.1) }
+    static let housing = (centre: NSPoint(x: 445, y: 815), radius: CGFloat(345))
+    // under the shell, cut off by the board's edges: the palm rest over the thumbs' outer side, the wing along the outer edge
+    static let palmRest: [NSPoint] = [(736, 690), (1012, 690), (1020, 800), (1267, 814), (1336, 830), (1336, 1600), (605, 1600),
+                                      (694, 1200)].map { NSPoint(x: $0.0, y: $0.1) }
+    static let wing: [NSPoint] = [(1300, 112), (1545, 124), (1650, 650), (1650, 900), (1430, 920), (1330, 795)]
+        .map { NSPoint(x: $0.0, y: $0.1) }
+    // the indicator fins, back to front (the front one, nearest the screen, is the layer fin), on their tray
+    static let fins: [Element] = [((300, 88), 240), ((325, 150), 225), ((348, 210), 210), ((370, 270), 195)]
+        .map { Element(centre: NSPoint(x: $0.0.0, y: $0.0.1), size: NSSize(width: $0.1, height: 46), rotation: 9) }
+    static let finTray: [NSPoint] = [(180, 52), (420, 70), (480, 120), (460, 320), (270, 310), (200, 200)]
+        .map { NSPoint(x: $0.0, y: $0.1) }
+    /// The half's extent in render pixels, what the board shows of it: its inner edge is the housing's.
+    static let innerEdge: CGFloat = 92, outerEdge: CGFloat = 1380, top: CGFloat = 32, bottom: CGFloat = 1172
 }
 
 /// The whole board, both halves true to life (BoardGeometry), two ways:
@@ -56,7 +73,7 @@ enum BoardGeometry {
 ///   set, a click (or Return on the focused part) opens a part for editing (LayerEditor.swift).
 /// - an app profile (`slotState` set): every key, dpad and encoder as the profile has it, faint with what it does
 ///   without one (the bottom layer's key) when the profile doesn't set it; a click opens one (`onSelect`).
-/// Each half's screen is drawn as the keyboard draws it, with the layer's name (or the profile's label) in its top row.
+/// Each half's screen is blacked out; the layer's name (or the profile's label) is in the title bar across the top.
 /// Pointing at anything shows what it does.
 /// A part of a base layer, as layers.json has it: a key (LAYOUT index, and its LEDMAP index if it has a led), a dpad
 /// button (its DPADMAP index for the led), or an encoder (0-5, ENCODER_CCW_CW's order).
@@ -73,7 +90,9 @@ final class LayerBoardView: NSView {
     /// App mode: a profile slot's state (label, led, whether it's set).
     var slotState: ((String) -> BoardView.ControlState)? { didSet { rebuild() } }
     var onSelect: ((String, NSRect) -> Void)?
-    /// App mode: what the screens' top row shows (the profile's label, or APP).
+    /// App mode: the profile's colour, for the layer fin; nil for none (the firmware's `LAYER_APP_COLOUR`, white).
+    var layerColour: (() -> NSColor?)? { didSet { needsDisplay = true } }
+    /// App mode: the profile's label for the title bar, or APP without one.
     var screenTitle: (() -> String)?
     /// The control whose editor is open, outlined until it closes.
     var openSlot: String? { didSet { needsDisplay = true } }
@@ -83,8 +102,6 @@ final class LayerBoardView: NSView {
     var changed: ((BoardTarget) -> Bool)? { didSet { needsDisplay = true } }
     /// The base layer part whose editor is open (its name), outlined until it closes.
     var openPart: String? { didSet { needsDisplay = true } }
-    /// The time the slave's screen shows; tools/render-board fixes it so its renders compare.
-    static var now: () -> Date = Date.init
     /// App mode: the part the keyboard moves between (BoardFocus.swift), outlined while the board has the focus.
     private var focused: Int? { didSet { if focused != oldValue { needsDisplay = true } } }
 
@@ -142,7 +159,7 @@ final class LayerBoardView: NSView {
 
     /// The board's width over its height, for a constraint.
     static var aspect: CGFloat {
-        (2 * (BoardGeometry.outerEdge - BoardGeometry.innerEdge) + gap) / (BoardGeometry.bottom - BoardGeometry.top)
+        (2 * (BoardGeometry.outerEdge - BoardGeometry.innerEdge) + gap) / (BoardGeometry.bottom - BoardGeometry.top + titleBar)
     }
 
     private func buildParts() {
@@ -206,14 +223,15 @@ final class LayerBoardView: NSView {
     // MARK: layout: render pixels to the view
 
     private static let gap: CGFloat = 70 // between the halves, in render pixels
+    private static let titleBar: CGFloat = 64 // the title bar along the top, in render pixels
     private var gap: CGFloat { Self.gap }
     private var halfWidth: CGFloat { BoardGeometry.outerEdge - BoardGeometry.innerEdge }
     private var scale: CGFloat {
-        let w = 2 * halfWidth + gap, h = BoardGeometry.bottom - BoardGeometry.top
+        let w = 2 * halfWidth + gap, h = BoardGeometry.bottom - BoardGeometry.top + Self.titleBar
         return max(0.1, min(bounds.width / w, bounds.height / h))
     }
     private var origin: NSPoint {
-        let w = (2 * halfWidth + gap) * scale, h = (BoardGeometry.bottom - BoardGeometry.top) * scale
+        let w = (2 * halfWidth + gap) * scale, h = (BoardGeometry.bottom - BoardGeometry.top + Self.titleBar) * scale
         return NSPoint(x: ((bounds.width - w) / 2).rounded(), y: ((bounds.height - h) / 2).rounded())
     }
 
@@ -221,7 +239,7 @@ final class LayerBoardView: NSView {
     private func place(_ p: NSPoint, left: Bool) -> NSPoint {
         let u = p.x - BoardGeometry.innerEdge
         let x = left ? halfWidth - u : halfWidth + gap + u
-        return NSPoint(x: origin.x + x * scale, y: origin.y + (p.y - BoardGeometry.top) * scale)
+        return NSPoint(x: origin.x + x * scale, y: origin.y + (Self.titleBar + p.y - BoardGeometry.top) * scale)
     }
 
     private func transform(_ element: BoardGeometry.Element, left: Bool) -> AffineTransform {
@@ -264,6 +282,7 @@ final class LayerBoardView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard shown != nil || appMode else { return }
+        drawTitleBar()
         drawCase()
         for (i, part) in parts.enumerated() { draw(part, hovered: i == hover || (part.slot != nil && part.slot == openSlot && interactive)
                                                        || (part.name == openPart && !appMode)) }
@@ -277,26 +296,83 @@ final class LayerBoardView: NSView {
         }
     }
 
-    /// The parts that aren't controls: the keywell's frame, the screen and the trackball.
+    /// The parts that aren't controls: the palm rest and wing, the shell, the keywell's frame, the screen and the trackball.
     private func drawCase() {
-        for left in [true, false] {
-            let frame = NSBezierPath()
-            for (i, p) in BoardGeometry.frame.enumerated() {
-                let q = place(p, left: left)
-                if i == 0 { frame.move(to: q) } else { frame.line(to: q) }
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let background = Theme.windowBackground, ink = Theme.text
+        let shell = background.blended(withFraction: dark ? 0.28 : 0.35, of: ink) ?? Theme.sidebarBackground
+        let shellEdge = shell.blended(withFraction: 0.45, of: ink) ?? Theme.line
+        let well = shell.blended(withFraction: 0.45, of: .black) ?? Theme.panelBackground
+        let under = background.blended(withFraction: dark ? 0.5 : 0.85, of: .black) ?? .black // the palm rest and wing: black
+        func polygon(_ points: [NSPoint], left: Bool) -> NSBezierPath {
+            let p = NSBezierPath()
+            for (i, point) in points.enumerated() {
+                let q = place(point, left: left)
+                if i == 0 { p.move(to: q) } else { p.line(to: q) }
             }
-            frame.close()
-            Theme.sidebarBackground.setFill()
-            frame.fill()
-            Theme.line.setStroke()
-            frame.lineWidth = 1
-            frame.stroke()
+            p.close()
+            return p
+        }
+        for left in [true, false] {
+            // each half shows only its own part: the palm rest, wing and housing are cut off at its edges
+            NSGraphicsContext.saveGraphicsState()
+            let inner = place(NSPoint(x: BoardGeometry.innerEdge, y: BoardGeometry.top), left: left)
+            let outer = place(NSPoint(x: BoardGeometry.outerEdge, y: BoardGeometry.bottom), left: left)
+            NSBezierPath(rect: NSRect(x: min(inner.x, outer.x), y: inner.y, width: abs(outer.x - inner.x), height: outer.y - inner.y)).addClip()
+
+            for points in [BoardGeometry.palmRest, BoardGeometry.wing] {
+                let p = polygon(points, left: left)
+                under.setFill()
+                p.fill()
+                under.blended(withFraction: 0.3, of: shellEdge)?.setStroke()
+                p.lineWidth = 1
+                p.stroke()
+            }
+            let h = BoardGeometry.housing
+            let hc = place(h.centre, left: left)
+            let bodies = [polygon(BoardGeometry.neck, left: left), polygon(BoardGeometry.surround, left: left),
+                          NSBezierPath(ovalIn: NSRect(x: hc.x - h.radius * scale, y: hc.y - h.radius * scale, width: 2 * h.radius * scale,
+                                                      height: 2 * h.radius * scale))]
+            // every body's outline first, then every fill over them, so only the outline of the whole shows
+            shellEdge.setStroke()
+            for body in bodies {
+                body.lineWidth = 3
+                body.stroke()
+            }
+            shell.setFill()
+            bodies.forEach { $0.fill() }
+            // the keywell and the bowl inside the ring, darker
+            well.setFill()
+            polygon(BoardGeometry.frame, left: left).fill()
+            let ring = BoardGeometry.ring, rc = place(ring.centre, left: left), bowl = ring.inner * scale
+            NSBezierPath(ovalIn: NSRect(x: rc.x - bowl, y: rc.y - bowl, width: 2 * bowl, height: 2 * bowl)).fill()
+
+            // the fins: the front one in the layer's colour, as the firmware's layer fin; the others light only for a held
+            // shift, cmd or the automouse, so they're unlit here
+            polygon(BoardGeometry.finTray, left: left).fill()
+            let unlit = shell.blended(withFraction: 0.35, of: .white) ?? shell
+            for (i, fin) in BoardGeometry.fins.enumerated() {
+                let colour = i == BoardGeometry.fins.count - 1 ? finColour : unlit
+                let p = NSBezierPath(roundedRect: NSRect(x: -fin.size.width / 2, y: -fin.size.height / 2, width: fin.size.width,
+                                                         height: fin.size.height), xRadius: 22, yRadius: 22)
+                p.transform(using: transform(fin, left: left))
+                colour.setFill()
+                p.fill()
+                (colour.blended(withFraction: 0.5, of: .black) ?? shellEdge).setStroke()
+                p.lineWidth = 1
+                p.stroke()
+            }
+            NSGraphicsContext.restoreGraphicsState()
 
             let d = BoardGeometry.display
             let a = place(d.origin, left: left), b = place(NSPoint(x: d.maxX, y: d.maxY), left: left)
             let screen = NSRect(x: min(a.x, b.x), y: a.y, width: abs(b.x - a.x), height: b.y - a.y)
-            // either half can be the master; the right is drawn as it (its trackball tracks faster on the usb side)
-            drawScreen(in: screen, master: !left)
+            let glass = NSBezierPath(roundedRect: screen, xRadius: 0.18 * screen.width, yRadius: 0.18 * screen.width)
+            NSColor.black.setFill() // the glass is black whatever the look
+            glass.fill()
+            Theme.line.setStroke()
+            glass.lineWidth = 1
+            glass.stroke()
 
             let ball = BoardGeometry.trackball
             let c = place(ball.centre, left: left)
@@ -310,72 +386,34 @@ final class LayerBoardView: NSView {
         }
     }
 
+    /// The layer fin's colour: the layer's `LAYER_<name>_COLOUR`, or in app mode the profile's (white without one).
+    private var finColour: NSColor {
+        if appMode { return layerColour?() ?? .white }
+        if let layer = shown, case .hsv(let colour)? = colours.colour("LAYER_\(layer.title)_COLOUR") { return colour }
+        return .white
+    }
+
     private var title: String {
-        if appMode { return screenTitle?() ?? "APP" }
+        if appMode {
+            let label = screenTitle?() ?? "APP"
+            return label == "APP" ? "APP" : "APP: \(label)"
+        }
         return shown?.title ?? ""
     }
 
-    /// The keyboard's screen (ui.c's main screen, 240 x 280): the layer's name in VT323 54 along the top, MOUSE LOCK |
-    /// DRAGSCROLL, the sparkle panel (on the slave with the clock over it), and the scan rate | APPSENSE on the master.
-    /// In the keyboard's colours, white on black, whatever the look.
-    private func drawScreen(in rect: NSRect, master: Bool) {
-        let k = rect.width / 240
-        func r(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSRect {
-            NSRect(x: rect.minX + x * k, y: rect.minY + y * k, width: w * k, height: h * k)
-        }
-        func vt323(_ size: CGFloat) -> NSFont { NSFont(name: "VT323", size: size * k) ?? .monospacedSystemFont(ofSize: size * k * 0.7, weight: .regular) }
-        func centred(_ text: String, _ box: NSRect, _ font: NSFont, _ colour: NSColor = .white) {
-            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: colour]
-            let size = (text as NSString).size(withAttributes: attributes)
-            (text as NSString).draw(at: NSPoint(x: box.midX - size.width / 2, y: box.midY - size.height / 2), withAttributes: attributes)
-        }
-        NSGraphicsContext.saveGraphicsState()
-        // the bezel rounds the corners off, about 43 px
-        let glass = NSBezierPath(roundedRect: rect, xRadius: 43 * k, yRadius: 43 * k)
-        glass.addClip()
-        NSColor.black.setFill()
-        rect.fill()
-        NSColor.white.setFill()
-        for b in [r(0, 55, 240, 4), r(0, 95, 240, 4), r(0, 230, 240, 4), r(118, 59, 4, 36)] { b.fill() }
-        if master { r(86, 234, 4, 36).fill() }
-
-        // the panel: a sparkle of 8 px cells in the keyboard's palette (or the rainbow), the same pattern every time
-        let colours = Theme.keyboardColours.isEmpty
-            ? (0..<6).map { NSColor(hue: CGFloat($0) / 6, saturation: 0.9, brightness: 1, alpha: 1) } : Theme.keyboardColours
-        var seed: UInt32 = master ? 7 : 11
-        for row in 0..<16 {
-            for column in 0..<30 {
-                seed = seed &* 1_103_515_245 &+ 12345
-                guard (seed >> 16) % 9 == 0 else { continue }
-                colours[Int((seed >> 8) % UInt32(colours.count))].withAlphaComponent(0.85).setFill()
-                r(CGFloat(column) * 8, 99 + CGFloat(row) * 8, 8, 8).intersection(r(0, 99, 240, 131)).fill()
-            }
-        }
-        // the layer's name, as the keyboard draws it: one line, centred, cut off by the screen's edges if it's too long
-        centred(title, r(0, 0, 240, 55), vt323(54))
-        centred("MOUSE LOCK", r(0, 59, 118, 36), vt323(24))
-        centred("DRAGSCROLL", r(122, 59, 118, 36), vt323(24))
-        if master {
-            centred("SCANS", r(0, 234, 86, 36), vt323(24))
-            NSColor(hue: 85 / 255, saturation: 1, brightness: 0.6, alpha: 1).setFill()
-            r(90, 234, 150, 36).fill()
-            centred("APPSENSE", r(90, 234, 150, 36), vt323(24))
-        } else {
-            // the clock: Avenir Next Bold, white with a black outline
-            let formatter = DateFormatter()
-            formatter.dateFormat = "HH:mm"
-            let font = NSFont(name: "AvenirNext-Bold", size: 70 * k) ?? .boldSystemFont(ofSize: 60 * k)
-            let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white, .strokeColor: NSColor.black,
-                                                             .strokeWidth: -4]
-            let text = formatter.string(from: Self.now()) as NSString
-            let size = text.size(withAttributes: attributes)
-            let panel = r(0, 99, 240, 131)
-            text.draw(at: NSPoint(x: panel.midX - size.width / 2, y: panel.midY - size.height / 2), withAttributes: attributes)
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        Theme.line.setStroke()
-        glass.lineWidth = 1
-        glass.stroke()
+    /// The bar across the top: the board, then the layer (or the profile) shown.
+    private func drawTitleBar() {
+        let bar = NSRect(x: origin.x, y: origin.y, width: (2 * halfWidth + gap) * scale, height: Self.titleBar * scale)
+        Theme.sidebarBackground.setFill()
+        bar.fill()
+        Theme.line.setFill()
+        NSRect(x: bar.minX, y: bar.maxY - 1, width: bar.width, height: 1).fill()
+        let size = 44 * scale
+        let font = NSFont(name: "VT323", size: size) ?? .monospacedSystemFont(ofSize: size * 0.7, weight: .regular)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: Theme.text]
+        let text = "ARCBOARD MK22  ·  \(title.uppercased())" as NSString
+        let height = text.size(withAttributes: attributes).height
+        text.draw(at: NSPoint(x: bar.minX + 16 * scale, y: bar.midY - height / 2), withAttributes: attributes)
     }
 
     private func draw(_ part: Part, hovered: Bool) {
