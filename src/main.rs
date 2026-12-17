@@ -10,6 +10,7 @@ mod ident;
 mod keyboard;
 mod layer_file;
 mod layers;
+mod pedal_layers;
 mod profiles;
 mod providers;
 mod sync;

@@ -26,6 +26,7 @@ use client::{Client, Error, Meta};
 use crate::layer_file::{self, HomeBase, Names, FACTORY_FILE, LAYERS_FILE, NAMES_FILE};
 use crate::layers::{self, KeyboardLayers, LayersClient, KEYBOARD_FILE, OVERLAY_FILE, STATUS_FILE};
 use crate::firmware::FirmwareSync;
+use crate::pedal_layers::{self, PedalLayersClient};
 use crate::profiles::CustomKeycodes;
 use merge::{decide, merge_history, merge_layers, merge_overlay, merge_profiles, resolve_layers, resolve_overlay, resolve_profiles, Action, Conflict};
 use serde_json::Value;
@@ -161,11 +162,53 @@ struct LayersSync {
     sent_at: Option<Instant>, // when layers.bin was last sent: the keyboard's status isn't taken as lost until it's had time
     names_pulled: bool,     // the factory and names files were checked since the keyboard connected
     not_taken: Vec<String>, // the last factory merge's changes not taken, because the layer file had changed those cells
+    pedals: PedalsSync,
+}
+
+// the pedals' layer block (pedal_layers.rs): built from the pedal parts of the keyboard's layers.json, written when the
+// pedals' differs. A build is keyed by what it's made from: the keyboard's layers.json and layer-names.json (by crc),
+// the keyboard's layout id and the pedals'
+type PedalsKey = (u32, u32, u32, u32);
+
+struct PedalsSync {
+    client: PedalLayersClient,
+    keycodes: Option<(u32, CustomKeycodes)>, // the pedals' own keycodes, and the pedals' layout id they were asked under
+    built_from: Option<PedalsKey>,
+    block: Option<pedal_layers::Block>,
+    errors: Vec<String>,
+    sent_for: Option<PedalsKey>,   // the build last written
+    resent_for: Option<PedalsKey>, // the build written again because the pedals didn't take it, once per build
+    sent_at: Option<Instant>,
+    status: Value, // layers-status.json's pedals
+}
+
+impl PedalsSync {
+    fn new(host_to_device: broadcast::Sender<Vec<u8>>) -> Self {
+        PedalsSync {
+            client: PedalLayersClient::new(host_to_device),
+            keycodes: None,
+            built_from: None,
+            block: None,
+            errors: vec![],
+            sent_for: None,
+            resent_for: None,
+            sent_at: None,
+            status: serde_json::json!({"status": "offline"}),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.keycodes = None;
+        self.built_from = None;
+        self.sent_for = None;
+        self.status = serde_json::json!({"status": "offline"});
+    }
 }
 
 impl LayersSync {
     fn new(host_to_device: broadcast::Sender<Vec<u8>>) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        let pedals = PedalsSync::new(host_to_device.clone());
         LayersSync {
             client: LayersClient::new(host_to_device.clone()),
             host_to_device,
@@ -185,6 +228,7 @@ impl LayersSync {
             sent_at: None,
             names_pulled: false,
             not_taken: vec![],
+            pedals,
         }
     }
 
@@ -197,6 +241,7 @@ impl LayersSync {
         self.retry_at = None;
         self.built_from = None;
         self.names_pulled = false;
+        self.pedals.reset();
     }
 }
 
@@ -958,12 +1003,7 @@ impl Worker {
                 self.layers.resent_from = Some(key);
                 self.layers.resend = true;
             }
-            // the keyboard's layers.json: the sync's base when that's what the keyboard has, else read from it
-            let doc = match self.store.read_base(LAYERS_FILE).filter(|b| crc32(b) == meta.crc) {
-                Some(b) => b,
-                None => self.client.get(LAYERS_FILE, &meta, &mut |_| {})?,
-            };
-            let doc = parse(&doc).ok_or(Error::Status(3, format!("the keyboard's {LAYERS_FILE} isn't json")))?;
+            let doc = self.keyboard_layers_doc(&meta)?;
             let names = Names::parse(&parse(&names_bytes).unwrap_or_default());
             let factory = factory_bytes.as_deref().and_then(parse);
             let built = layers::compile_layers(&doc, factory.as_ref(), &names, keyboard, custom, meta.crc);
@@ -983,7 +1023,114 @@ impl Worker {
             }
             self.layers.built_from = Some(key);
         }
+        if let Err(e) = self.pedals_step(keyboard, &meta, &names_bytes) {
+            tracing::warn!("pedal layers: {e}");
+        }
         self.write_layers_status(info.as_ref());
+        Ok(())
+    }
+
+    // the keyboard's layers.json: the sync's base when that's what the keyboard has, else read from it
+    fn keyboard_layers_doc(&mut self, meta: &Meta) -> Result<Value, Error> {
+        let doc = match self.store.read_base(LAYERS_FILE).filter(|b| crc32(b) == meta.crc) {
+            Some(b) => b,
+            None => self.client.get(LAYERS_FILE, meta, &mut |_| {})?,
+        };
+        parse(&doc).ok_or(Error::Status(3, format!("the keyboard's {LAYERS_FILE} isn't json")))
+    }
+
+    // the pedals' layer block (the pedals' layers-on-pedals.md, phase 4), each time the keyboard's layers.bin is
+    // checked: built from the keyboard's layers.json when that, its names or either layout id changes, and written when
+    // the pedals' block differs (sent again once if they don't take it). Only to pedals with the block (_IDENT pedal
+    // layers 2, the pedals' 1.5.0)
+    fn pedals_step(&mut self, keyboard: &KeyboardLayers, meta: &Meta, names_bytes: &[u8]) -> Result<(), Error> {
+        use crate::ident::{Support, IDENTS, PEDAL_LAYERS};
+        match IDENTS.support(PEDAL_LAYERS) {
+            Support::Has(v) if v >= 2 => {}
+            Support::Has(_) => {
+                self.layers.pedals.status = serde_json::json!({"status": "unsupported", "why": "the pedals' firmware is older than 1.5.0"});
+                return Ok(());
+            }
+            Support::Missing(_) | Support::Unknown => {
+                self.layers.pedals.status = serde_json::json!({"status": "offline"});
+                return Ok(());
+            }
+        }
+        let offline = || serde_json::json!({"status": "offline", "why": "the pedals didn't answer"});
+        let Some(mut info) = self.layers.pedals.client.info() else {
+            self.layers.pedals.status = offline();
+            return Ok(());
+        };
+        if self.layers.pedals.keycodes.as_ref().map(|k| k.0) != Some(info.layout_id) {
+            let Some(keycodes) = self.layers.pedals.client.keycodes() else {
+                self.layers.pedals.status = offline();
+                return Ok(());
+            };
+            self.layers.pedals.keycodes = Some((info.layout_id, keycodes));
+        }
+        let key = (meta.crc, crc32(names_bytes), keyboard.layout_id, info.layout_id);
+        if self.layers.pedals.built_from != Some(key) {
+            let doc = self.keyboard_layers_doc(meta)?;
+            let names = Names::parse(&parse(names_bytes).unwrap_or_default());
+            let p = &mut self.layers.pedals;
+            let custom = p.keycodes.as_ref().map(|k| &k.1).unwrap();
+            match pedal_layers::compile(&doc, &names, keyboard, custom, info.layout_id) {
+                Ok(block) => {
+                    for e in &block.errors {
+                        tracing::warn!("pedal layers: transparent {e}");
+                    }
+                    p.errors = block.errors.clone();
+                    p.block = Some(block);
+                }
+                Err(e) => {
+                    tracing::warn!("pedal layers: {e}; nothing sent");
+                    p.errors = vec![e];
+                    p.block = None;
+                }
+            }
+            p.built_from = Some(key);
+        }
+        let p = &mut self.layers.pedals;
+        let matches = |info: &pedal_layers::Info, block: &pedal_layers::Block| {
+            info.crc == block.crc() && info.keyboard_layout_id == keyboard.layout_id && info.status != pedal_layers::STATUS_DAMAGED
+        };
+        if let Some(block) = &p.block {
+            let waited = p.sent_at.is_none_or(|t| t.elapsed() >= LAYERS_INFO_EVERY);
+            let due = !matches(&info, block) && !info.pending && (p.sent_for != Some(key) || (waited && p.resent_for != Some(key)));
+            if due {
+                if p.sent_for == Some(key) {
+                    tracing::warn!("pedal layers: the pedals didn't take the block (status {}); sending it again", info.status);
+                    p.resent_for = Some(key);
+                }
+                p.sent_for = Some(key);
+                p.sent_at = Some(Instant::now());
+                match p.client.write(&block.data) {
+                    Ok(()) => tracing::info!(
+                        "pedal layers: wrote the block to the pedals ({} cells, {} bytes, from {LAYERS_FILE} {:08x})",
+                        block.cells,
+                        block.data.len(),
+                        meta.crc
+                    ),
+                    Err(e) => tracing::warn!("pedal layers: writing the block: {e}"),
+                }
+                info = p.client.info().unwrap_or(info);
+            }
+        }
+        let applied = p.block.as_ref().is_some_and(|b| matches(&info, b));
+        let status = match info.status {
+            1 if info.keyboard_layout_id != keyboard.layout_id => "other-keyboard",
+            1 if !applied => "stale",
+            s => pedal_layers::STATUS_NAMES.get(s as usize).copied().filter(|n| !n.is_empty()).unwrap_or("unknown"),
+        };
+        p.status = serde_json::json!({
+            "status": status,
+            "applied": applied,
+            "built": p.block.as_ref().map_or(0, |b| b.cells),
+            "errors": p.errors,
+            "block": format!("{:08x}", info.crc),
+            "other_foot": (["unknown", "same", "different"][info.other_foot.min(2) as usize]),
+            "pending": info.pending,
+        });
         Ok(())
     }
 
@@ -1149,6 +1296,8 @@ impl Worker {
             "factory_not_taken": self.layers.not_taken,
             // the keyboard's layers.json the last layers.bin was built from, by crc-32, for the app's "on the keyboard"
             "built_from": self.layers.built_from.map(|b| format!("{:08x}", b.0)),
+            // the pedals' layer block, from the same layers.json (pedal_layers.rs)
+            "pedals": self.layers.pedals.status,
         });
         if self.layers.status.as_ref() == Some(&status) {
             return;

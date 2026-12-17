@@ -108,7 +108,7 @@ fn substitute(text: &str, with: &dyn Fn(&str) -> Option<String>) -> String {
 }
 
 // a keycode as layers.json writes it: the keymap's defines expanded, layer names made numbers, then as profiles read one
-fn resolve_keycode(text: &str, defines: &BTreeMap<String, String>, layers: &HashMap<&str, usize>, custom: &CustomKeycodes) -> Result<u16, String> {
+pub(crate) fn resolve_keycode(text: &str, defines: &BTreeMap<String, String>, layers: &HashMap<&str, usize>, custom: &CustomKeycodes) -> Result<u16, String> {
     let mut s = text.to_string();
     for _ in 0..8 {
         let next = substitute(&s, &|w| defines.get(w).cloned());

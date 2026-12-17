@@ -65,6 +65,10 @@ impl Provider for RelayProvider {
                     if data.get(2) == Some(&crate::keyboard::PALETTE_TYPE) {
                         continue;
                     }
+                    // nor are the pedals' layer block replies, which are for the sync worker (pedal_layers.rs)
+                    if data.get(2) == Some(&crate::pedal_layers::PEDAL_LAYERS_TYPE) {
+                        continue;
+                    }
                     if let Err(e) = host_to_device_sender.send(data) {
                         tracing::error!("Relay Provider failed to send data: {:?}", e);
                     }

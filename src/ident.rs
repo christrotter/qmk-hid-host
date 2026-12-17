@@ -158,6 +158,7 @@ pub fn feature_of(data: &[u8]) -> Option<usize> {
         (crate::providers::meeting::MEETING_TYPE, _) => Some(MEETING),
         (crate::providers::time::CLOCK_TYPE, _) => Some(CLOCK),
         (LAYER_STATE_TYPE, _) => Some(PEDAL_LAYERS),
+        (crate::pedal_layers::PEDAL_LAYERS_TYPE, _) => Some(PEDAL_LAYERS),
         _ => None,
     }
 }
@@ -395,6 +396,11 @@ mod tests {
         idents.set("pedals", Ident::parse(&reply([1, 4, 0], 0x01, &following)));
         assert!(idents.wants("pedals", &state));
         assert!(Ident::parse(&reply([1, 4, 0], 0x01, &following)).unwrap().summary().ends_with("fw-info 1 pedal-layers 1"));
+        // the layer block's requests go to the pedals, never the keyboard
+        let mut block = state.clone();
+        block[0..4].copy_from_slice(&[0xBA, 0xCE, crate::pedal_layers::PEDAL_LAYERS_TYPE, 0x01]);
+        assert!(!idents.wants("keyboard", &block));
+        assert!(idents.wants("pedals", &block));
 
         idents.forget("keyboard");
         assert!(matches!(idents.support(LAYERS), Support::Missing(_)));
