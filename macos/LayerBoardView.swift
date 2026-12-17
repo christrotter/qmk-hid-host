@@ -472,6 +472,66 @@ final class LayerBoardView: NSView {
         NSGraphicsContext.restoreGraphicsState()
     }
 
+    /// The keymap config.h's colour for each encoder below the bottom layer, in the encoders' order.
+    private static let encoderDefaults = ["LEFT_ENC1_COLOUR", "LEFT_ENC2_COLOUR", "LEFT_RING_COLOUR",
+                                          "RIGHT_ENC1_COLOUR", "RIGHT_ENC2_COLOUR", "RIGHT_RING_COLOUR"]
+
+    /// An encoder's still colour as the firmware finds it (`encoder_leds.c`): the top layer's own, `___t___` on down the
+    /// stack, `___b___` or nothing set on any layer config.h's; nil when it's off (`___o___`).
+    private func encoderColour(_ encoder: Int, stack: [BaseLayer]) -> NSColor? {
+        func fallback() -> NSColor? {
+            if case .hsv(let colour)? = colours.colour(Self.encoderDefaults[encoder]) { return colour }
+            return nil
+        }
+        for layer in stack where encoder < layer.encoderLeds.count {
+            switch colours.colour(layer.encoderLeds[encoder][0]) {
+            case .transparent?: continue
+            case .off?: return nil
+            case .hsv(let colour)?: return colour
+            case .base?, nil: return fallback()
+            }
+        }
+        return fallback()
+    }
+
+    /// A top encoder or the ring, lit in its still colour: the ring a glowing arc, a top encoder a wheel with its knurling.
+    private func drawEncoder(_ part: Part, encoder: Int, look: Look, outline: NSBezierPath, hovered: Bool) {
+        let stack = appMode ? [below].compactMap { $0 } : [shown, below].compactMap { $0 }
+        let lit = appMode ? (look.led ?? encoderColour(encoder, stack: stack)) : encoderColour(encoder, stack: stack)
+        let cap = self.cap
+        let colour = lit.map { isRing(part) ? ($0.blended(withFraction: 0.15, of: .white) ?? $0) : $0 } ?? cap.body
+        colour.setFill()
+        outline.fill()
+        if !isRing(part) {
+            // the knurling: darker bands across the wheel
+            NSGraphicsContext.saveGraphicsState()
+            outline.addClip()
+            (transform(part.element, left: part.left) as NSAffineTransform).concat()
+            (colour.blended(withFraction: 0.18, of: .black) ?? colour).setFill()
+            let e = part.element
+            for y in stride(from: -e.size.height / 2 + 12, to: e.size.height / 2, by: 24) {
+                NSRect(x: -e.size.width / 2, y: y, width: e.size.width, height: 5).fill()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        // an app profile's encoder that it sets is outlined in the accent colour
+        let marked = appMode && (look.set || look.led != nil)
+        (hovered ? cap.hover : marked ? cap.accent : (colour.blended(withFraction: 0.5, of: .black) ?? Theme.line)).setStroke()
+        outline.lineWidth = hovered || marked ? 2.5 : 1
+        outline.stroke()
+        guard case .wheel = part.kind else { return } // the ring's label is drawRingLabel's, after everything
+        // along the wheel, read bottom to top
+        let ink = Theme.readable(on: colour)
+        NSGraphicsContext.saveGraphicsState()
+        var t = transform(part.element, left: part.left)
+        t.rotate(byDegrees: -90)
+        (t as NSAffineTransform).concat()
+        let e = part.element
+        drawText(look.label, in: NSRect(x: -e.size.height / 2, y: -e.size.width / 2, width: e.size.height, height: e.size.width),
+                 colour: look.faint || (appMode && !marked) ? (ink.blended(withFraction: 0.45, of: colour) ?? ink) : ink, size: 11 / scale)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     private func draw(_ part: Part, hovered: Bool) {
         let outline = path(part)
         let look = appearance(of: part)
@@ -480,6 +540,10 @@ final class LayerBoardView: NSView {
         let fill = look.led ?? (look.set ? Theme.overridden : Theme.panelBackground)
         if isKey {
             drawCap(part, look: look, outline: outline, hovered: hovered)
+        } else if case .wheel(let encoder) = part.kind {
+            drawEncoder(part, encoder: encoder, look: look, outline: outline, hovered: hovered)
+        } else if case .ring(let encoder) = part.kind {
+            drawEncoder(part, encoder: encoder, look: look, outline: outline, hovered: hovered)
         } else {
             fill.setFill()
             outline.fill()
@@ -509,15 +573,7 @@ final class LayerBoardView: NSView {
         case .key:
             break // drawCap
         case .wheel:
-            // along the wheel, read bottom to top
-            NSGraphicsContext.saveGraphicsState()
-            var t = transform(part.element, left: part.left)
-            t.rotate(byDegrees: -90)
-            (t as NSAffineTransform).concat()
-            let e = part.element
-            drawText(look.label, in: NSRect(x: -e.size.height / 2, y: -e.size.width / 2, width: e.size.height, height: e.size.width),
-                     colour: ink, size: 11 / scale)
-            NSGraphicsContext.restoreGraphicsState()
+            break // drawEncoder
         default:
             NSGraphicsContext.saveGraphicsState()
             (transform(part.element, left: part.left) as NSAffineTransform).concat()

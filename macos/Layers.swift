@@ -470,10 +470,12 @@ struct LedColours {
         var defines: [String: String] = [:]
         var names: [String] = []
         for path in ["quantum/color.h", FirmwareRepo.keyboardPath + "/arcboard_mk22.h", FirmwareRepo.keymapPath + "/rgb_ledmaps.h",
-                     FirmwareRepo.keymapPath + "/keymap.h"] {
+                     FirmwareRepo.keymapPath + "/keymap.h", FirmwareRepo.keymapPath + "/config.h"] {
             guard let text = try? String(contentsOf: repo.appendingPathComponent(path), encoding: .utf8) else { continue }
             for (name, value) in cDefines(text) {
                 defines[name] = value
+                // config.h is read for the encoders' colours below the bottom layer (LEFT_RING_COLOUR, ...), not for names
+                guard !path.hasSuffix("/config.h") else { continue }
                 // a led colour is a braced value ({ HSV_RED }, {255, 255}), or another one's name (TOG_NAV CHART)
                 if !path.hasPrefix("quantum"), value.hasPrefix("{") || names.contains(value), !names.contains(name) { names.append(name) }
             }
