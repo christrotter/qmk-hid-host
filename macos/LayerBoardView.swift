@@ -86,12 +86,12 @@ enum BoardTarget: Equatable {
     case encoder(Int)
 }
 
-final class LayerBoardView: NSView {
+final class LayerBoardView: PixelBoardView {
     var shown: BaseLayer? { didSet { rebuild() } }
     var below: BaseLayer? { didSet { rebuild() } } // what a transparent key shows
     var colours = LedColours(defines: [:]) { didSet { needsDisplay = true } }
     /// App mode: a profile slot's state (label, led, whether it's set).
-    var slotState: ((String) -> BoardView.ControlState)? { didSet { rebuild() } }
+    var slotState: ((String) -> BoardSlotState)? { didSet { rebuild() } }
     var onSelect: ((String, NSRect) -> Void)?
     /// App mode: the profile's colour, for the layer fin; nil for none (the firmware's `LAYER_APP_COLOUR`, white).
     var layerColour: (() -> NSColor?)? { didSet { needsDisplay = true } }
@@ -158,7 +158,6 @@ final class LayerBoardView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override var isFlipped: Bool { true }
 
     /// The board's width over its height, for a constraint.
     static var aspect: CGFloat {
@@ -230,7 +229,7 @@ final class LayerBoardView: NSView {
     private static let titleBar: CGFloat = 64 // the title bar along the top, in render pixels
     private var gap: CGFloat { Self.gap }
     private var halfWidth: CGFloat { BoardGeometry.outerEdge - BoardGeometry.innerEdge }
-    private var scale: CGFloat {
+    override var scale: CGFloat {
         let w = 2 * halfWidth + gap, h = BoardGeometry.bottom - BoardGeometry.top + Self.titleBar
         return max(0.1, min(bounds.width / w, bounds.height / h))
     }
@@ -299,62 +298,9 @@ final class LayerBoardView: NSView {
 
     // MARK: drawing
 
-    /// In an 8-bit look the board is drawn on a pixel grid: everything but the text into a bitmap of one pixel per
-    /// `artPixel` render pixels (about 1 mm), without antialiasing, then scaled up without smoothing; the text, recorded
-    /// as it's drawn (`text`), goes over it at full resolution so it stays readable. The System look draws it smooth.
-    private static let artPixel: CGFloat = 6
-    /// While the pixel grid is drawn: the bitmap's base transform, and the text waiting to go over it.
-    private var recording: CGAffineTransform?
-    private var recorded: [(CGAffineTransform, () -> Void)] = []
+    override var hasContent: Bool { shown != nil || appMode }
 
-    /// Draws text now, or on the pixel grid, records it with where it is (the current transform, in the view's terms)
-    /// for after the bitmap.
-    private func text(_ draw: @escaping () -> Void) {
-        guard let base = recording, let context = NSGraphicsContext.current?.cgContext else { return draw() }
-        recorded.append((context.ctm.concatenating(base.inverted()), draw))
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard shown != nil || appMode else { return }
-        guard Theme.isPixel, let view = NSGraphicsContext.current else { return drawBoard() }
-        // view points per art pixel, a whole number of the screen's pixels so every block is the same size
-        let backing = window?.backingScaleFactor ?? 2
-        let px = max(1, (Self.artPixel * scale * backing).rounded()) / backing
-        let w = Int((bounds.width / px).rounded(.up)), h = Int((bounds.height / px).rounded(.up))
-        guard w > 0, h > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let bitmap = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
-                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return drawBoard() }
-        // the bitmap in the view's terms: flipped, one art pixel to px points
-        bitmap.translateBy(x: 0, y: CGFloat(h))
-        bitmap.scaleBy(x: 1 / px, y: -1 / px)
-        let art = NSGraphicsContext(cgContext: bitmap, flipped: true)
-        art.shouldAntialias = false
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = art
-        recording = bitmap.ctm
-        recorded = []
-        drawBoard()
-        recording = nil
-        NSGraphicsContext.restoreGraphicsState()
-        guard let image = bitmap.makeImage() else { return }
-        let context = view.cgContext
-        context.saveGState()
-        context.interpolationQuality = .none
-        // the view is flipped and the image isn't
-        context.translateBy(x: 0, y: CGFloat(h) * px)
-        context.scaleBy(x: 1, y: -1)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(w) * px, height: CGFloat(h) * px))
-        context.restoreGState()
-        for (transform, draw) in recorded {
-            context.saveGState()
-            context.concatenate(transform)
-            draw()
-            context.restoreGState()
-        }
-        recorded = []
-    }
-
-    private func drawBoard() {
+    override func drawBoard() {
         drawTitleBar()
         drawCase()
         for (i, part) in parts.enumerated() { draw(part, hovered: i == hover || (part.slot != nil && part.slot == openSlot && interactive)
@@ -369,12 +315,8 @@ final class LayerBoardView: NSView {
 
     /// The parts that aren't controls: the palm rest and wing, the shell, the keywell's frame, the screen and the trackball.
     private func drawCase() {
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let background = Theme.windowBackground, ink = Theme.text
-        let shell = background.blended(withFraction: dark ? 0.28 : 0.35, of: ink) ?? Theme.sidebarBackground
-        let shellEdge = shell.blended(withFraction: 0.45, of: ink) ?? Theme.line
-        let well = shell.blended(withFraction: 0.45, of: .black) ?? Theme.panelBackground
-        let under = background.blended(withFraction: dark ? 0.5 : 0.85, of: .black) ?? .black // the palm rest and wing: black
+        let colours = self.shell
+        let shell = colours.body, shellEdge = colours.edge, well = colours.well, under = colours.under
         func polygon(_ points: [NSPoint], left: Bool) -> NSBezierPath {
             let p = NSBezierPath()
             for (i, point) in points.enumerated() {
@@ -488,36 +430,8 @@ final class LayerBoardView: NSView {
 
     /// The bar across the top: the board, then the layer (or the profile) shown.
     private func drawTitleBar() {
-        let bar = NSRect(x: origin.x, y: origin.y, width: (2 * halfWidth + gap) * scale, height: Self.titleBar * scale)
-        Theme.sidebarBackground.setFill()
-        bar.fill()
-        Theme.line.setFill()
-        NSRect(x: bar.minX, y: bar.maxY - 1, width: bar.width, height: 1).fill()
-        let size = 44 * scale
-        let font = NSFont(name: "VT323", size: size) ?? .monospacedSystemFont(ofSize: size * 0.7, weight: .regular)
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: Theme.text]
-        let text = "ARCBOARD MK22  ·  \(title.uppercased())" as NSString
-        let height = text.size(withAttributes: attributes).height
-        self.text { text.draw(at: NSPoint(x: bar.minX + 16 * self.scale, y: bar.midY - height / 2), withAttributes: attributes) }
-    }
-
-    /// A key's cap, as on the board: dark, its led showing through as a bar along the top edge, the legend under it.
-    /// An app profile's slot that it sets has a notch in the accent colour in the top corner and a bright legend.
-    private struct Cap {
-        let body, edge, face, legend, faint: NSColor
-        /// The notch and the hover outline: a light look's accent and highlight are near-black, lost on a dark cap.
-        let accent, hover: NSColor
-    }
-
-    private var cap: Cap {
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let black = Theme.windowBackground.blended(withFraction: 0.85, of: .black) ?? .black
-        let body = black.blended(withFraction: 0.08, of: Theme.text) ?? black
-        let legend = dark ? Theme.text : (Theme.windowBackground.blended(withFraction: 0.6, of: .white) ?? .white)
-        return Cap(body: body, edge: black.blended(withFraction: 0.5, of: Theme.text) ?? Theme.line,
-                   face: body.blended(withFraction: 0.06, of: legend) ?? body, legend: legend,
-                   faint: legend.blended(withFraction: 0.55, of: body) ?? Theme.faintText,
-                   accent: dark ? Theme.accent : Theme.overridden, hover: dark ? Theme.highlight : Theme.overridden)
+        drawTitleBar(NSRect(x: origin.x, y: origin.y, width: (2 * halfWidth + gap) * scale, height: Self.titleBar * scale),
+                     device: "ARCBOARD MK22", title: title)
     }
 
     private func drawCap(_ part: Part, look: Look, outline: NSBezierPath, hovered: Bool) {
@@ -534,23 +448,9 @@ final class LayerBoardView: NSView {
         cap.face.setFill()
         NSBezierPath(roundedRect: NSRect(x: -w / 2 + 11, y: -h / 2 + 11, width: w - 22, height: h - 24), xRadius: 8, yRadius: 8).fill()
         let barred = look.led != nil && h > 60 // the paddles have no led
-        if let led = look.led, barred {
-            let bar = NSRect(x: -w / 4, y: -h / 2 + 15, width: w / 2, height: 12)
-            led.withAlphaComponent(0.35).setFill()
-            NSBezierPath(roundedRect: bar.insetBy(dx: -6, dy: -5), xRadius: 6, yRadius: 6).fill()
-            led.setFill()
-            NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3).fill()
-        }
+        if let led = look.led, barred { drawLedBar(led, width: w / 2, top: -h / 2 + 15) }
         let marked = appMode && (look.set || look.led != nil)
-        if marked {
-            let notch = NSBezierPath()
-            notch.move(to: NSPoint(x: -w / 2 + 4, y: -h / 2 + 4))
-            notch.line(to: NSPoint(x: -w / 2 + 34, y: -h / 2 + 4))
-            notch.line(to: NSPoint(x: -w / 2 + 4, y: -h / 2 + 34))
-            notch.close()
-            cap.accent.setFill()
-            notch.fill()
-        }
+        if marked { drawNotch(w: w, h: h, colour: cap.accent) }
         let ink = look.faint || (appMode && !marked) ? cap.faint : cap.legend
         let top: CGFloat = barred || h > 60 ? 30 : 3
         drawText(look.label, in: NSRect(x: -w / 2 + 5, y: -h / 2 + top, width: w - 10, height: h - top - 6), colour: ink, size: 11 / scale)
@@ -673,29 +573,6 @@ final class LayerBoardView: NSView {
             ring.stroke()
             NSGraphicsContext.restoreGraphicsState()
         }
-    }
-
-    private func drawText(_ text: String, in rect: NSRect, colour: NSColor, size: CGFloat) {
-        guard !text.isEmpty else { return }
-        let style = NSMutableParagraphStyle()
-        style.alignment = .center
-        style.lineBreakMode = .byWordWrapping
-        var pointSize = Theme.isPixel ? size * 1.4 : size
-        let minimum = pointSize * 0.5
-        var attributes: [NSAttributedString.Key: Any] = [:]
-        var bounds = NSRect.zero
-        repeat {
-            let font = Theme.isPixel ? (NSFont(name: "VT323", size: pointSize) ?? .monospacedSystemFont(ofSize: pointSize * 0.7, weight: .regular))
-                : NSFont.systemFont(ofSize: pointSize, weight: .medium)
-            attributes = [.font: font, .foregroundColor: colour, .paragraphStyle: style]
-            bounds = (text as NSString).boundingRect(with: NSSize(width: rect.width, height: .greatestFiniteMagnitude),
-                                                     options: [.usesLineFragmentOrigin], attributes: attributes)
-            if bounds.height <= rect.height && bounds.width <= rect.width + 0.5 { break }
-            pointSize *= 0.9
-        } while pointSize > minimum
-        let y = rect.minY + max(0, (rect.height - bounds.height) / 2)
-        let box = NSRect(x: rect.minX, y: y, width: rect.width, height: min(bounds.height, rect.height))
-        self.text { (text as NSString).draw(with: box, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attributes) }
     }
 
     // MARK: what a part shows

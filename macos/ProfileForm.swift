@@ -321,7 +321,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     // editor in a popover. Each control's popups and Record button live in listGrid, which isn't shown (it was the List
     // view until 2026-12-12): the popover borrows them and gives them back when it closes
     private let keyboardBoard = LayerBoardView()
-    private let board = BoardView() // the pedals
+    private let board = PedalBoardView() // the pedals
     private lazy var boards = NSStackView(views: [keyboardBoard, board])
     /// The keyboard's bottom layer (QWERTY, from the firmware repo's layers.json): what a key does without a profile.
     var bottomLayer: BaseLayer? {
@@ -485,12 +485,12 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         status.textColor = Theme.secondaryText
         labels += [shortcutStatus, status]
 
-        board.state = { [weak self] slot in self?.boardState(slot) ?? BoardView.ControlState(set: false, led: nil, summary: "") }
+        board.state = { [weak self] slot in self?.boardState(slot) ?? BoardSlotState(set: false, led: nil, summary: "") }
         board.onSelect = { [weak self] slot, rect in
             guard let self else { return }
             self.openSlot(slot, at: rect, of: self.board)
         }
-        keyboardBoard.slotState = { [weak self] slot in self?.boardState(slot) ?? BoardView.ControlState(set: false, led: nil, summary: "") }
+        keyboardBoard.slotState = { [weak self] slot in self?.boardState(slot) ?? BoardSlotState(set: false, led: nil, summary: "") }
         keyboardBoard.onSelect = { [weak self] slot, rect in
             guard let self else { return }
             self.openSlot(slot, at: rect, of: self.keyboardBoard)
@@ -517,6 +517,12 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         let fill = keyboardBoard.widthAnchor.constraint(equalTo: boards.widthAnchor)
         fill.priority = .init(240)
         fill.isActive = true
+        // the pedals under it, at a share of its width (their panel is smaller, as they are), their own shape
+        board.translatesAutoresizingMaskIntoConstraints = false
+        board.heightAnchor.constraint(equalTo: board.widthAnchor, multiplier: 1 / PedalBoardView.aspect).isActive = true
+        board.widthAnchor.constraint(equalTo: keyboardBoard.widthAnchor, multiplier: PedalBoardView.widthShare).isActive = true
+        board.layerColour = { [weak self] in self?.keyboardBoard.layerColour?() }
+        board.screenTitle = { [weak self] in self?.keyboardBoard.screenTitle?() ?? "APP" }
         for slot in editorSlots where slot.name.hasSuffix("_RING") {
             let field = NSTextField()
             field.placeholderString = Self.ringDefault
@@ -689,7 +695,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
 
     /// What the board shows for a control: set if any of its actions is (an encoder has two), its LED colour, and what
     /// each action does, for the tooltip.
-    private func boardState(_ slot: String) -> BoardView.ControlState {
+    private func boardState(_ slot: String) -> BoardSlotState {
         let slotRows = rows.filter { $0.slot.name == slot }
         // a key shows its led; an encoder its own colour, the one it has while still
         let ledPopup = stillLeds[slot] ?? slotRows.first { !$0.slot.encoder }?.led
@@ -705,7 +711,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         if let field = ringNames[slot] {
             let name = field.stringValue.trimmingCharacters(in: .whitespaces)
             if !name.isEmpty { summary.insert("Named \"\(name)\" on the board", at: 0) }
-            return BoardView.ControlState(set: set, led: led, summary: summary.joined(separator: "\n"),
+            return BoardSlotState(set: set, led: led, summary: summary.joined(separator: "\n"),
                                           label: name.isEmpty ? Self.ringDefault : name, named: !name.isEmpty)
         }
         // the board's label: what the profile has it do (an encoder's two turns), or what it does without a profile
@@ -713,7 +719,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             : slotRows.map { row in
                 (row.direction == "ccw" ? "⟲ " : row.direction == "cw" ? "⟳ " : "") + (row.selection.map(shortLabel) ?? "–")
             }.joined(separator: "  ")
-        return BoardView.ControlState(set: set, led: led, summary: summary.joined(separator: "\n"), label: label)
+        return BoardSlotState(set: set, led: led, summary: summary.joined(separator: "\n"), label: label)
     }
 
     /// What a slot does without a profile, in words: the editor's own words for the encoders and the left dpad, else

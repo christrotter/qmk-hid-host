@@ -203,6 +203,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var shownLayer = UserDefaults.standard.string(forKey: layerKey) ?? appLayer
     private let layerPage = NSView()
     private let layerBoard = LayerBoardView()
+    private let layerPedals = PedalBoardView() // under the keyboard: the pedals' base layer, read only (phase 2b)
     private let layerNote = NSTextField(wrappingLabelWithString: "")
     // editing base layers: each edited layer's draft until Save Layers writes layers-overlay.json
     private var layerDrafts: [String: BaseLayer] = [:]
@@ -524,6 +525,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerPage.translatesAutoresizingMaskIntoConstraints = false
         layerPage.addSubview(layerNote)
         layerPage.addSubview(layerBoard)
+        layerPedals.translatesAutoresizingMaskIntoConstraints = false
+        layerPage.addSubview(layerPedals)
         // editing: a click (or Return on the focused part) opens its editor; the bar along the bottom saves
         layerBoard.onEdit = { [weak self] target, name, rect in
             guard let self, let layer = self.shownBaseLayer else { return }
@@ -560,11 +563,21 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerNote.topAnchor.constraint(equalTo: layerPage.topAnchor, constant: 8),
             layerNote.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
             layerNote.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
+            // the keyboard, its own shape, as wide as the page when the page is tall enough for it and the pedals
             layerBoard.topAnchor.constraint(equalTo: layerNote.bottomAnchor, constant: 8),
-            layerBoard.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: 10),
-            layerBoard.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -10),
-            layerBoard.bottomAnchor.constraint(equalTo: layerPage.bottomAnchor, constant: -10),
+            layerBoard.centerXAnchor.constraint(equalTo: layerPage.centerXAnchor),
+            layerBoard.widthAnchor.constraint(lessThanOrEqualTo: layerPage.widthAnchor, constant: -20),
+            layerBoard.heightAnchor.constraint(equalTo: layerBoard.widthAnchor, multiplier: 1 / LayerBoardView.aspect),
+            // the pedals under it, at their share of its width
+            layerPedals.topAnchor.constraint(equalTo: layerBoard.bottomAnchor, constant: 12),
+            layerPedals.centerXAnchor.constraint(equalTo: layerPage.centerXAnchor),
+            layerPedals.widthAnchor.constraint(equalTo: layerBoard.widthAnchor, multiplier: PedalBoardView.widthShare),
+            layerPedals.heightAnchor.constraint(equalTo: layerPedals.widthAnchor, multiplier: 1 / PedalBoardView.aspect),
+            layerPedals.bottomAnchor.constraint(lessThanOrEqualTo: layerPage.bottomAnchor, constant: -10),
         ])
+        let fill = layerBoard.widthAnchor.constraint(equalTo: layerPage.widthAnchor, constant: -20)
+        fill.priority = .init(240) // below the split's holding priorities, as the profile editor's board
+        fill.isActive = true
         layerPage.isHidden = true
         layerBar.isHidden = true
         updateLayerBar()

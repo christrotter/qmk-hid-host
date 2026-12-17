@@ -21,11 +21,11 @@ func fail(_ message: String) -> Never {
 // MARK: render
 
 /// A profile for app mode, the same every time: every fifth slot set with a colour, the rest unset.
-func fixtureState(_ slot: String) -> BoardView.ControlState {
-    guard let i = editorSlots.firstIndex(where: { $0.name == slot }) else { return BoardView.ControlState(set: false, led: nil, summary: "") }
-    guard i % 5 == 0 else { return BoardView.ControlState(set: false, led: nil, summary: "", label: "") }
+func fixtureState(_ slot: String) -> BoardSlotState {
+    guard let i = editorSlots.firstIndex(where: { $0.name == slot }) else { return BoardSlotState(set: false, led: nil, summary: "") }
+    guard i % 5 == 0 else { return BoardSlotState(set: false, led: nil, summary: "", label: "") }
     let led = i % 10 == 0 ? NSColor(hue: CGFloat(i % 12) / 12, saturation: 0.8, brightness: 1, alpha: 1) : nil
-    return BoardView.ControlState(set: true, led: led, summary: slot, label: "SET \(i)")
+    return BoardSlotState(set: true, led: led, summary: slot, label: "SET \(i)")
 }
 
 func png(_ view: NSView, size: NSSize, appearance: NSAppearance, to url: URL) {
@@ -98,12 +98,16 @@ func render(fixtures: URL, out: URL) {
             app.layerColour = { Theme.qmkColour("TEAL") }
             app.slotState = fixtureState
             png(app, size: boardSize, appearance: appearance, to: out.appendingPathComponent("board-app-\(suffix)"))
-            let pedals = BoardView(frame: .zero)
+            // the pedals, as wide as they're shown under the keyboard (ProfileForm, the layer page)
+            let pedalWidth = (boardSize.width * PedalBoardView.widthShare).rounded()
+            let pedalSize = NSSize(width: pedalWidth, height: (pedalWidth / PedalBoardView.aspect).rounded())
+            let pedals = PedalBoardView(frame: .zero)
             pedals.state = fixtureState
-            let size = pedals.intrinsicContentSize
-            png(pedals, size: NSSize(width: size.width + 20, height: size.height + 20), appearance: appearance,
-                to: out.appendingPathComponent("pedals-app-\(suffix)"))
-            count += 2
+            pedals.screenTitle = { "CHROME" }
+            pedals.layerColour = { Theme.qmkColour("TEAL") }
+            png(pedals, size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-app-\(suffix)"))
+            png(PedalBoardView(frame: .zero), size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-base-\(suffix)"))
+            count += 3
         }
     }
     print("rendered \(count) images to \(out.path)")
