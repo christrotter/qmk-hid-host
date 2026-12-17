@@ -35,6 +35,17 @@ pub const PEDAL_PARTS: [&str; 2] = ["pedalKeys", "pedalLeds"];
 pub const PEDAL_FEET: usize = 2;
 pub const PEDALS_PER_FOOT: usize = 4;
 
+/// A layer's own fields, as an app profile has them (firmware 5.20.0): `label`, its name on the keyboard's screens, and
+/// `colour`, a QMK colour name or `[hue, sat]` (the layer fin, WLED's layer segment). Optional, and not filled in when
+/// absent; a host layer (`_APP`) has them too. Their cells are `layer.label` and `layer.colour`.
+pub const LAYER_FIELDS: [&str; 2] = ["label", "colour"];
+
+/// Whether a cell is one of a layer's own fields (`layer.label`, `layer.colour`) rather than a part's.
+pub fn is_layer_field(cell: &str) -> bool {
+    let mut bits = cell.split('.');
+    bits.next().is_some() && bits.next().is_some_and(|f| LAYER_FIELDS.contains(&f)) && bits.next().is_none()
+}
+
 // a layer's parts in layers.json's order (gen-layers.py's canonical_json), each with its rows' lengths
 fn parts() -> [(&'static str, Vec<usize>); 7] {
     [
@@ -66,15 +77,21 @@ fn layer_name(layer: &Value) -> &str {
 }
 
 /// Every cell of every layer the keyboard fills itself (not a host layer like `_APP`), as `layer.part.row.column`,
-/// the overlay's names for them. A layer without `encoderLeds` has them all `___t___`, as gen-layers.py fills them; a
-/// layer without a pedal part has no cells for it.
+/// the overlay's names for them, and every layer's own fields it has (`layer.label`, `layer.colour`, a host layer's
+/// too). A layer without `encoderLeds` has them all `___t___`, as gen-layers.py fills them; a layer without a pedal
+/// part or a field has no cells for it.
 pub fn cells(doc: &Value) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for layer in layer_list(doc) {
+        let name = layer_name(layer);
+        for field in LAYER_FIELDS {
+            if let Some(v) = layer.get(field) {
+                out.insert(format!("{name}.{field}"), v.clone());
+            }
+        }
         if is_host(layer) {
             continue;
         }
-        let name = layer_name(layer);
         for (part, rows) in parts() {
             let have = layer.get(part).and_then(|p| p.as_array());
             if have.is_none() && PEDAL_PARTS.contains(&part) {
@@ -112,6 +129,15 @@ pub fn with_cells(doc: &Value, cells: &BTreeMap<String, Value>) -> (Value, Vec<S
     };
     for (cell, value) in cells {
         let bits: Vec<&str> = cell.split('.').collect();
+        if let [layer, field] = bits[..] {
+            match layers.iter_mut().find(|l| layer_name(l) == layer).and_then(|l| l.as_object_mut()) {
+                Some(obj) if LAYER_FIELDS.contains(&field) => {
+                    obj.insert(field.to_string(), value.clone());
+                }
+                _ => left_out.push(cell.clone()),
+            }
+            continue;
+        }
         let [layer, part, row, col] = bits[..] else {
             left_out.push(cell.clone());
             continue;
@@ -205,7 +231,13 @@ pub fn format(doc: &Value) -> Vec<u8> {
         let mut fields = vec![format!("\"name\": {}", py_string(layer_name(layer)))];
         if is_host(layer) {
             fields.push("\"host\": true".to_string());
-        } else {
+        }
+        for field in LAYER_FIELDS {
+            if let Some(v) = layer.get(field) {
+                fields.push(format!("\"{field}\": {}", py_value(v)));
+            }
+        }
+        if !is_host(layer) {
             for (part, _) in parts() {
                 let Some(rows) = layer.get(part).and_then(|p| p.as_array()) else { continue };
                 let inner: Vec<String> = rows.iter().map(|r| format!("        {}", py_value(r))).collect();
@@ -462,6 +494,40 @@ mod tests {
         assert!(e < k && k < text.find("\"pedalLeds\"").unwrap(), "after the keyboard's parts");
         let back: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(cells(&back), c, "format keeps them");
+    }
+
+    // a layer's label and colour: cells of their own on any layer, the host's too; set, formatted and merged like the rest
+    #[test]
+    fn label_and_colour() {
+        let mut d = doc();
+        d["layers"][0]["label"] = json!("QWERTY");
+        d["layers"][0]["colour"] = json!([25, 25]);
+        d["layers"][1]["colour"] = json!("WHITE");
+        let c = cells(&d);
+        assert_eq!(c["_QWERTY.label"], json!("QWERTY"));
+        assert_eq!(c["_QWERTY.colour"], json!([25, 25]));
+        assert_eq!(c["_APP.colour"], json!("WHITE"), "the host layer's own fields");
+        assert!(!c.contains_key("_NAV.label"), "not filled in when absent");
+        assert!(is_layer_field("_APP.colour") && !is_layer_field("_APP.keys.0.0") && !is_layer_field("_APP.name"));
+        let (changed, missed) = with_cells(&d, &BTreeMap::from([
+            ("_NAV.label".to_string(), json!("ARROWS")),
+            ("_APP.label".to_string(), json!("APPS")),
+            ("_NAV.name".to_string(), json!("_X")),
+            ("_GONE.label".to_string(), json!("X")),
+        ]));
+        assert_eq!(missed, vec!["_GONE.label".to_string(), "_NAV.name".to_string()]);
+        assert_eq!(changed["layers"][2]["label"], json!("ARROWS"));
+        assert_eq!(changed["layers"][1]["label"], json!("APPS"));
+        let text = String::from_utf8(format(&changed)).unwrap();
+        assert!(text.contains("      \"name\": \"_APP\",\n      \"host\": true,\n      \"label\": \"APPS\",\n      \"colour\": \"WHITE\"\n"), "{text}");
+        assert!(text.contains("      \"name\": \"_QWERTY\",\n      \"label\": \"QWERTY\",\n      \"colour\": [25, 25],\n      \"keys\""), "{text}");
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(cells(&back), cells(&changed));
+        // a new factory label is taken on an untouched layer, an edited one kept
+        let new = with_cells(&d, &BTreeMap::from([("_QWERTY.label".to_string(), json!("BASE")), ("_NAV.label".to_string(), json!("NAV"))])).0;
+        let m = factory_merge(Some(&d), &changed, &new);
+        assert_eq!(cells(&m.doc)["_QWERTY.label"], json!("BASE"));
+        assert_eq!(cells(&m.doc)["_NAV.label"], json!("ARROWS"));
     }
 
     // gen-layers.py's canonical_json, on a small file

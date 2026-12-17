@@ -25,8 +25,10 @@ extension DeviceBoardView {
     private static let fixtureLeds = ["ORANGE", "RED", "CYAN", "PINK", "PINK", "GREEN", "WHITE", "SPRINGGREEN"]
     private static let fixtureIndicators = NSColor(hue: 25 / 255, saturation: 25 / 255, brightness: 1, alpha: 1)
 
-    /// The base layer's own colour (`LAYER_<name>_COLOUR`), which the indicators show.
+    /// The base layer's own colour (layers.json's `colour`, else the keymap's `LAYER_<name>_COLOUR`), which the
+    /// indicators show.
     private var shownColour: NSColor? {
+        if let colour = shown?.nsColour { return colour }
         guard let shown, case .hsv(let colour)? = colours.colour("LAYER_\(shown.title)_COLOUR") else { return nil }
         return colour
     }

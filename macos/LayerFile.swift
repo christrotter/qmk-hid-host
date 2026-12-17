@@ -7,6 +7,8 @@ import Foundation
 enum LayerFile {
     /// A layer's parts in the file's order; the last two the foot pedals' (the pedals' layers-on-pedals.md), optional.
     static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds"]
+    /// A layer's own fields, after its name (and host), before its parts; optional, a host layer's too (firmware 5.20.0).
+    static let fields = ["label", "colour"]
 
     /// A string as Python's json.dumps writes it (ensure_ascii).
     static func pyString(_ s: String) -> String {
@@ -51,9 +53,12 @@ enum LayerFile {
         let list = root["layers"] as? [[String: Any]] ?? []
         for (i, layer) in list.enumerated() {
             var fields = ["\"name\": \(pyString(layer["name"] as? String ?? ""))"]
-            if layer["host"] as? Bool == true {
-                fields.append("\"host\": true")
-            } else {
+            let host = layer["host"] as? Bool == true
+            if host { fields.append("\"host\": true") }
+            for field in Self.fields {
+                if let value = layer[field] { fields.append("\"\(field)\": \(pyValue(value))") }
+            }
+            if !host {
                 for part in parts {
                     guard let rows = layer[part] as? [Any] else { continue }
                     let inner = rows.map { "        " + pyValue($0) }.joined(separator: ",\n")

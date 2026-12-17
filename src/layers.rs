@@ -34,6 +34,11 @@ const KIND_LED: u8 = 2;
 const KIND_DPAD: u8 = 3;
 const KIND_ENCODER: u8 = 4;
 const KIND_ENCODER_LED: u8 = 5; // firmware 5.17.0, _IDENT layers 2
+// firmware 5.20.0, _IDENT layers 4: a layer's colour (index 0, then h and s) and its label (index n: characters 2n and
+// 2n + 1, 0 past the end), a host layer's (_APP) too
+const KIND_LAYER_COLOUR: u8 = 6;
+const KIND_LAYER_LABEL: u8 = 7;
+const LABEL_PAIRS: u8 = 4;
 // layers.json's shape (the firmware's gen-layers.py): LAYOUT's rows, LEDMAP's rows, 4 dpad leds per half, 6 encoders
 pub(crate) const KEY_ROWS: [usize; 7] = [12, 12, 12, 12, 10, 6, 10];
 pub(crate) const LED_ROWS: [usize; 5] = [12, 12, 12, 12, 10];
@@ -48,14 +53,16 @@ pub const STATUS_DAMAGED: u8 = 4;
 pub const STATUS_STALE: u8 = 7; // a format 2 file built from another layers.json than the keyboard's
 
 /// What the keyboard says about its layers: the id its numbering hashes to (a built file must carry it), its layer
-/// names in enum order, which of them the host fills (`_APP`), which the overlay can't set, and whether it takes
-/// encoder leds (`_IDENT`'s layers byte 2, firmware 5.17.0; an older one would take the whole file as damaged).
+/// names in enum order, which of them the host fills (`_APP`), which the overlay can't set, whether it takes
+/// encoder leds (`_IDENT`'s layers byte 2, firmware 5.17.0; an older one would take the whole file as damaged), and
+/// whether it takes each layer's label and colour (layers byte 4, firmware 5.20.0; the same).
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyboardLayers {
     pub layout_id: u32,
     pub names: Vec<String>,
     pub host: Vec<bool>,
     pub encoder_leds: bool,
+    pub layer_fields: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +141,26 @@ fn led(value: &Value) -> Result<(u8, u8), String> {
             }
         }
         _ => Err("a led is [h, s], [h, s, \"NAME\"], \"___t___\", \"___o___\" or \"___b___\"".to_string()),
+    }
+}
+
+// a layer's own field (`_NAV.label`, `_NAV.colour`) as its entries: a colour's one, a label's four, always all four so
+// a shorter label leaves nothing of a longer one behind
+fn layer_field_entries(cell: &str, value: &Value, layers: &HashMap<&str, usize>) -> Result<Vec<[u8; 6]>, String> {
+    let (name, field) = cell.split_once('.').ok_or("not layer.field")?;
+    let layer = *layers.get(name).ok_or_else(|| format!("the keyboard has no layer {name}"))? as u8;
+    match field {
+        "colour" => {
+            let (h, s) = crate::profiles::colour_value(value)?;
+            Ok(vec![[layer, KIND_LAYER_COLOUR, 0, 0, h, s]])
+        }
+        "label" => {
+            let text = crate::profiles::label(value.as_str().ok_or("a label is text")?);
+            let mut bytes = [0u8; 2 * LABEL_PAIRS as usize];
+            bytes[..text.len()].copy_from_slice(text.as_bytes());
+            Ok((0..LABEL_PAIRS).map(|i| [layer, KIND_LAYER_LABEL, i, 0, bytes[2 * i as usize], bytes[2 * i as usize + 1]]).collect())
+        }
+        _ => Err(format!("unknown field {field}")),
     }
 }
 
@@ -216,7 +243,18 @@ fn build<'a>(
     let layers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let mut entries: Vec<[u8; 6]> = Vec::new();
     let mut errors = Vec::new();
+    let mut fields_not_taken = 0;
     for (cell, value) in cells {
+        if crate::layer_file::is_layer_field(cell) {
+            match layer_field_entries(cell, value, &layers) {
+                // an older keyboard would take the whole file as damaged: one line for them all, not one per layer
+                Ok(_) if !kb.layer_fields => fields_not_taken += usize::from(!quiet(cell, value)),
+                Ok(e) => entries.extend(e),
+                Err(_) if quiet(cell, value) => {}
+                Err(why) => errors.push(format!("{cell}: {why}")),
+            }
+            continue;
+        }
         let entry = place(cell, &layers, &kb.host, kb.encoder_leds).and_then(|(layer, kind, index, sub)| {
             let (a, b) = if kind == KIND_LED || kind == KIND_DPAD || kind == KIND_ENCODER_LED {
                 led(value)?
@@ -232,6 +270,9 @@ fn build<'a>(
             Err(_) if quiet(cell, value) => {}
             Err(why) => errors.push(format!("{cell}: {why}")),
         }
+    }
+    if fields_not_taken > 0 {
+        errors.push(format!("{fields_not_taken} layer labels and colours: need keyboard firmware 5.20.0 or later"));
     }
     entries.sort();
     let body: Vec<u8> = entries.iter().flatten().copied().collect();
@@ -304,8 +345,10 @@ impl LayersClient {
             names.push(r[10..].iter().take_while(|b| **b != 0).map(|b| *b as char).collect());
             host.push(r[8] != 0);
         }
-        let encoder_leds = matches!(crate::ident::IDENTS.support(crate::ident::LAYERS), crate::ident::Support::Has(v) if v >= 2);
-        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds })
+        let support = crate::ident::IDENTS.support(crate::ident::LAYERS);
+        let encoder_leds = matches!(support, crate::ident::Support::Has(v) if v >= 2);
+        let layer_fields = matches!(support, crate::ident::Support::Has(v) if v >= 4);
+        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds, layer_fields })
     }
 }
 
@@ -321,6 +364,7 @@ mod tests {
             names: names.iter().map(|n| n.to_string()).collect(),
             host: names.iter().map(|n| *n == "_APP").collect(),
             encoder_leds: true,
+            layer_fields: true,
         }
     }
 
@@ -370,13 +414,51 @@ mod tests {
         );
     }
 
+    // a layer's label and colour (firmware 5.20.0): _APP's too; the label always as four pairs; an older keyboard gets
+    // none of them, with one line saying so unless they're the factory's
+    #[test]
+    fn layer_labels_and_colours() {
+        // the layers' encoder leds, filled in as ___t___, are left out of what's compared
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "___t___", "values": [255, 255] } ] }));
+        let doc = json!({ "version": 1, "layers": [
+            { "name": "_QWERTY", "label": "QWERTY", "colour": [25, 25] },
+            { "name": "_APP", "host": true, "label": "APPS", "colour": "WHITE" },
+            { "name": "_MOUSE", "label": "A LONGER ONE", "colour": "GREY" },
+        ]});
+        let c = compile_layers(&doc, None, &names, &keyboard(), &CustomKeycodes::new(), 0);
+        assert_eq!(c.errors, vec!["_MOUSE.colour: unknown colour GREY".to_string()]);
+        let body: Vec<&[u8]> = c.data[20..].chunks(6).filter(|e| e[1] >= KIND_LAYER_COLOUR).collect();
+        assert_eq!(body, vec![
+            &[0, KIND_LAYER_COLOUR, 0, 0, 25, 25][..],
+            &[0, KIND_LAYER_LABEL, 0, 0, b'Q', b'W'],
+            &[0, KIND_LAYER_LABEL, 1, 0, b'E', b'R'],
+            &[0, KIND_LAYER_LABEL, 2, 0, b'T', b'Y'],
+            &[0, KIND_LAYER_LABEL, 3, 0, 0, 0],
+            &[1, KIND_LAYER_COLOUR, 0, 0, 0, 0],
+            &[1, KIND_LAYER_LABEL, 0, 0, b'A', b'P'],
+            &[1, KIND_LAYER_LABEL, 1, 0, b'P', b'S'],
+            &[1, KIND_LAYER_LABEL, 2, 0, 0, 0],
+            &[1, KIND_LAYER_LABEL, 3, 0, 0, 0],
+            &[2, KIND_LAYER_LABEL, 0, 0, b'A', b' '],
+            &[2, KIND_LAYER_LABEL, 1, 0, b'L', b'O'],
+            &[2, KIND_LAYER_LABEL, 2, 0, b'N', b'G'],
+            &[2, KIND_LAYER_LABEL, 3, 0, b'E', b'R'],
+        ]);
+        let old = KeyboardLayers { layer_fields: false, ..keyboard() };
+        let c = compile_layers(&doc, None, &names, &old, &CustomKeycodes::new(), 0);
+        assert_eq!((c.entries, c.errors.len()), (2 * 18, 2), "only the encoder leds: {:?}", c.errors);
+        assert!(c.errors.contains(&"5 layer labels and colours: need keyboard firmware 5.20.0 or later".to_string()));
+        let c = compile_layers(&doc, Some(&doc), &names, &old, &CustomKeycodes::new(), 0);
+        assert!(c.errors.is_empty(), "the factory's: the keyboard has them compiled in: {:?}", c.errors);
+    }
+
     #[test]
     fn encoder_leds_only_for_firmware_that_takes_them() {
         let o = overlay(json!({ "cells": { "_NAV.encoderLeds.0.1": [0, 255], "_NAV.encoderLeds.6.0": [0, 255], "_NAV.keys.0.0": "KC_A" } }));
         let c = compile(&o, &keyboard(), &CustomKeycodes::new());
         assert_eq!((c.entries, c.errors.len()), (2, 1), "{:?}", c.errors);
         assert!(c.errors[0].starts_with("_NAV.encoderLeds.6.0: encoderLeds has no row 6"));
-        let old = KeyboardLayers { encoder_leds: false, ..keyboard() };
+        let old = KeyboardLayers { encoder_leds: false, layer_fields: false, ..keyboard() };
         let c = compile(&o, &old, &CustomKeycodes::new());
         assert_eq!(c.entries, 1, "an older keyboard would take the whole file as damaged");
         assert_eq!(c.errors.len(), 2);
@@ -441,12 +523,13 @@ mod tests {
             .map(|(i, k)| (k["name"].as_str().unwrap().to_string(), 0x7E00 + i as u16)).collect();
         let layer_names: Vec<String> = names["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
         let host = names["layers"].as_array().unwrap().iter().map(|l| l["host"] == true).collect();
-        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true };
+        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true };
         let names = crate::layer_file::Names::parse(&names);
         let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
         // the two the host can't number, LT(0, KC_YAY) and DRG_TOG, are the factory's: left out, unreported
-        assert_eq!(c.entries, 6 * (74 + 58 + 8 + 12 + 18) - 2);
+        // and every layer's label (4 entries) and colour (1), _APP's too
+        assert_eq!(c.entries, 6 * (74 + 58 + 8 + 12 + 18) - 2 + 7 * 5);
         // the same cells edited are reported
         let edited = crate::layer_file::with_cells(&doc, &BTreeMap::from([("_NAV.keys.0.0".to_string(), json!("DRG_TOG"))])).0;
         let c = compile_layers(&edited, Some(&doc), &names, &kb, &custom, 0);

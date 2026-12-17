@@ -191,6 +191,13 @@ pub struct Focus {
     pub domain: Option<String>,
 }
 
+/// A colour as profiles.json writes one, and layers.json a layer's (a QMK colour name, or [hue, sat]), as hue and
+/// saturation.
+pub fn colour_value(value: &serde_json::Value) -> Result<(u8, u8), String> {
+    let spec: ColourSpec = serde_json::from_value(value.clone()).map_err(|_| "a colour is a QMK colour name or [hue, sat]".to_string())?;
+    colour(&spec)
+}
+
 fn colour(spec: &ColourSpec) -> Result<(u8, u8), String> {
     match spec {
         ColourSpec::HueSat([h, s]) => Ok((*h, *s)),
@@ -328,7 +335,8 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
     Err("unknown slot".into())
 }
 
-fn label(text: &str) -> String {
+/// A label as the keyboard's screens take one: printable ASCII, up to LABEL_LEN characters.
+pub(crate) fn label(text: &str) -> String {
     let ascii: String = text.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).collect();
     if ascii.len() > LABEL_LEN {
         tracing::warn!("profiles: label {:?} is longer than {} characters; cut to fit", text, LABEL_LEN);

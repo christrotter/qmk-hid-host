@@ -184,9 +184,11 @@ extension DeviceBoardView {
         }
     }
 
-    /// The layer fin's colour: the layer's `LAYER_<name>_COLOUR`, or in app mode the profile's (white without one).
+    /// The layer fin's colour: the layer's own (layers.json's `colour`; before firmware 5.20.0 the keymap's
+    /// `LAYER_<name>_COLOUR`), or in app mode the profile's (white without one).
     private var finColour: NSColor {
         if appMode { return layerColour?() ?? .white }
+        if let colour = shown?.nsColour { return colour }
         if let layer = shown, case .hsv(let colour)? = colours.colour("LAYER_\(layer.title)_COLOUR") { return colour }
         return .white
     }

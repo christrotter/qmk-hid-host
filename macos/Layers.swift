@@ -84,10 +84,38 @@ enum HomeBase {
     static var layersFile: URL? { isOn ? FirmwareRepo.layersFile : configDir.appendingPathComponent("layers.json") }
 }
 
+/// A layer's colour as layers.json writes it, the same values as an app profile's: a QMK colour name, or [hue, sat].
+enum LayerColour: Equatable {
+    case name(String)
+    case hueSat(Int, Int)
+
+    init?(json: Any?) {
+        if let name = json as? String, !name.isEmpty {
+            self = .name(name)
+        } else if let hs = json as? [Int], hs.count == 2 {
+            self = .hueSat(hs[0], hs[1])
+        } else {
+            return nil
+        }
+    }
+
+    /// As layers.json and a colour popup (`ColourPopup.value`) have it.
+    var json: Any {
+        switch self {
+        case .name(let name): return name
+        case .hueSat(let h, let s): return [h, s]
+        }
+    }
+}
+
 /// One layer of layers.json. A host layer (`_APP`) has no keys of its own: the host fills it from the profiles.
 struct BaseLayer: Equatable {
     let name: String // "_QWERTY"
     let host: Bool
+    /// The layer's own fields, as an app profile has them (firmware 5.20.0): its name on the keyboard's screens (up to
+    /// 8 characters; without one `title`) and its colour (the layer fin, WLED's layer segment; without one white).
+    var label: String? = nil
+    var colour: LayerColour? = nil
     var keys: [String] // LAYOUT's order, 74
     var leds: [String] // LEDMAP's order, 58: the four key rows, then the thumbs
     var dpad: [String] // DPADMAP's order: each half's four, counter-clockwise from 12 o'clock, left then right
@@ -99,6 +127,10 @@ struct BaseLayer: Equatable {
     var pedalLeds: [String] = Array(repeating: "___t___", count: BaseLayers.pedalCount)
 
     var title: String { name.hasPrefix("_") ? String(name.dropFirst()) : name }
+    /// What the keyboard's screens show for it.
+    var shownLabel: String { label ?? title }
+    /// Its colour as a swatch, or nil without one.
+    var nsColour: NSColor? { colour.flatMap { profileColour($0.json) } }
 }
 
 /// The keyboard's layers as the editor shows them, the factory layers they're compared with, and the names the cells
@@ -254,13 +286,14 @@ final class BaseLayers {
 
     /// The cells of a layer that differ from another, by name.
     static func differences(_ a: BaseLayer, _ b: BaseLayer) -> [String] {
-        guard !a.host, !b.host else { return [] }
+        let fields = (a.label != b.label ? ["\(a.name).label"] : []) + (a.colour != b.colour ? ["\(a.name).colour"] : [])
+        guard !a.host, !b.host else { return fields }
         let pedals = (0..<pedalCount).flatMap { i -> [String] in
             let at = "\(i / 4).\(i % 4)"
             return (a.pedalKeys[i] != b.pedalKeys[i] ? ["\(a.name).pedalKeys.\(at)"] : [])
                 + (a.pedalLeds[i] != b.pedalLeds[i] ? ["\(a.name).pedalLeds.\(at)"] : [])
         }
-        return cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals
+        return fields + cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals
     }
 
     private var overlayCells: [String: Any] { overlay["cells"] as? [String: Any] ?? [:] }
@@ -329,7 +362,11 @@ final class BaseLayers {
             var root = doc
             var list = root["layers"] as? [[String: Any]] ?? []
             for i in list.indices {
-                guard let name = list[i]["name"] as? String, let layer = edited[name], !layer.host else { continue }
+                guard let name = list[i]["name"] as? String, let layer = edited[name] else { continue }
+                // the layer's own fields, a host layer's too: left out when it has none, as gen-layers.py defaults them
+                list[i]["label"] = layer.label
+                list[i]["colour"] = layer.colour?.json
+                guard !layer.host else { continue }
                 list[i]["keys"] = LayerFile.rows(layer.keys, Self.keyRows)
                 list[i]["leds"] = LayerFile.rows(layer.leds, Self.ledRows)
                 list[i]["dpad"] = LayerFile.rows(layer.dpad, [4, 4])
@@ -443,8 +480,9 @@ final class BaseLayers {
         }
         return try list.map { layer in
             guard let name = layer["name"] as? String else { throw BadFile(errorDescription: "a layer has no name") }
+            let label = layer["label"] as? String, colour = LayerColour(json: layer["colour"])
             if layer["host"] as? Bool == true {
-                return BaseLayer(name: name, host: true, keys: [], leds: [], dpad: [], encoders: [], encoderLeds: [])
+                return BaseLayer(name: name, host: true, label: label, colour: colour, keys: [], leds: [], dpad: [], encoders: [], encoderLeds: [])
             }
             func flat(_ field: String, _ count: Int) throws -> [String] {
                 let cells = (layer[field] as? [[String]])?.flatMap { $0 } ?? []
@@ -461,7 +499,7 @@ final class BaseLayers {
             guard encoderLeds.count == encoderCount, encoderLeds.allSatisfy({ $0.count == encoderLedCount }) else {
                 throw BadFile(errorDescription: "\(name): encoderLeds should be \(encoderCount) [own, ccw, cw] triples")
             }
-            var out = BaseLayer(name: name, host: false, keys: try flat("keys", keyCount), leds: try flat("leds", ledCount),
+            var out = BaseLayer(name: name, host: false, label: label, colour: colour, keys: try flat("keys", keyCount), leds: try flat("leds", ledCount),
                                 dpad: try flat("dpad", dpadCount), encoders: encoders, encoderLeds: encoderLeds)
             // optional: a layer without them has its pedals transparent
             if layer["pedalKeys"] != nil { out.pedalKeys = try flat("pedalKeys", pedalCount) }

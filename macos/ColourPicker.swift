@@ -207,3 +207,78 @@ final class ColourPicker: NSViewController, NSTextFieldDelegate {
 
     @objc private func cancel() { popover?.close() }
 }
+
+/// A colour popup as an app profile's Layer colour is (ProfileForm's fillColours and showColour): the none item, QMK's
+/// colour names, any custom colours, and Custom…, which opens the wheel. `value` is what a profile and layers.json save:
+/// a QMK name, [hue, sat] for a custom colour, or nil for none. Used by a base layer's page (ProfilesWindow).
+final class ColourPopup: NSObject {
+    let popup = ThemedPopUpButton()
+    /// The person picked a colour (not called when `value` is set).
+    var onChange: () -> Void = {}
+    private var shown = 0 // the choice before Custom… was picked, to put back until the wheel gives one
+    private var popover: NSPopover?
+
+    init(none: String) {
+        super.init()
+        popup.target = self
+        popup.action = #selector(chosen)
+        popup.addItem(withTitle: none)
+        popup.addItems(withTitles: colourNames)
+        popup.menu?.addItem(.separator())
+        let custom = NSMenuItem(title: "Custom…", action: #selector(customColour), keyEquivalent: "")
+        custom.target = self
+        popup.menu?.addItem(custom)
+    }
+
+    var value: Any? {
+        get {
+            guard popup.indexOfSelectedItem > 0, let item = popup.selectedItem else { return nil }
+            return item.representedObject as? [Int] ?? item.title
+        }
+        set { show(newValue) }
+    }
+
+    /// Shows a value, adding a custom colour's item if it hasn't one; nothing, or a value it can't read, shows none.
+    private func show(_ value: Any?) {
+        guard let choice = colourChoice(value) else {
+            popup.selectItem(at: 0)
+            shown = 0
+            return
+        }
+        if popup.item(withTitle: choice.title) == nil, let hs = choice.hueSat, let menu = popup.menu {
+            let item = NSMenuItem(title: choice.title, action: nil, keyEquivalent: "")
+            item.representedObject = hs
+            menu.insertItem(item, at: 1 + colourNames.count) // after the names, before the separator
+        }
+        popup.selectItem(withTitle: choice.title)
+        shown = popup.indexOfSelectedItem
+    }
+
+    @objc private func chosen() {
+        shown = popup.indexOfSelectedItem
+        onChange()
+    }
+
+    @objc private func customColour() {
+        // the system's popup selects Custom… before sending its action; show the choice it had until one's picked
+        popup.selectItem(at: shown)
+        let start = (value as? [Int]).map { ($0[0], $0[1]) }
+            ?? (popup.selectedItem.flatMap { Theme.qmkColour($0.title) }).map { c -> (Int, Int) in
+                let rgb = c.usingColorSpace(.sRGB) ?? c
+                return (Int((rgb.hueComponent * 255).rounded()) % 255, Int((rgb.saturationComponent * 255).rounded()))
+            } ?? (0, 255)
+        popover?.close()
+        let picker = ColourPicker(hue: start.0, sat: start.1)
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = picker
+        picker.popover = popover
+        picker.done = { [weak self] h, s in
+            guard let self else { return }
+            self.show([h, s])
+            self.onChange()
+        }
+        self.popover = popover
+        popover.show(relativeTo: popup.bounds, of: popup, preferredEdge: .maxY)
+    }
+}

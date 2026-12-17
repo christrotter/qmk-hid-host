@@ -211,6 +211,13 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var layerGuardShown = false // Save's warning about QK_BOOT or _MGMT was shown; a second Save goes ahead
     private let layerEditor = LayerEditController()
     private let layerMessage = NSTextField(labelWithString: "")
+    // a base layer's own fields, as an app profile's top fields (firmware 5.20.0): the label on the keyboard's screens,
+    // the layer's name (its identifier, which keys and profiles use: shown, not changed) and its colour
+    private let layerFields = NSStackView()
+    private let layerLabelField = NSTextField()
+    private let layerNameValue = NSTextField(labelWithString: "")
+    private let layerColour = ColourPopup(none: "None (white)")
+    private var layerFieldLabels: [NSTextField] = []
     private let layerSave = ThemedButton(title: "Save Layers", target: nil, action: nil)
     private let layerDiscard = ThemedButton(title: "Discard Changes", target: nil, action: nil)
     private let layerReset = ThemedButton(title: "Reset Layer", target: nil, action: nil)
@@ -528,6 +535,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerPage.translatesAutoresizingMaskIntoConstraints = false
         layerPage.addSubview(layerNote)
         layerPage.addSubview(layerBoard)
+        buildLayerFields()
         layerPedals.translatesAutoresizingMaskIntoConstraints = false
         layerPage.addSubview(layerPedals)
         // editing: a click (or Return on the focused part) opens its editor; the bar along the bottom saves
@@ -575,7 +583,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerBar.spacing = 10
         layerMessage.setContentHuggingPriority(.init(1), for: .horizontal)
         NSLayoutConstraint.activate([
-            layerNote.topAnchor.constraint(equalTo: layerPage.topAnchor, constant: 8),
+            layerFields.topAnchor.constraint(equalTo: layerPage.topAnchor, constant: 8),
+            layerFields.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
+            layerFields.trailingAnchor.constraint(lessThanOrEqualTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
+            layerNote.topAnchor.constraint(equalTo: layerFields.bottomAnchor, constant: 8),
             layerNote.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
             layerNote.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
             // the keyboard, its own shape, as wide as the page when the page is tall enough for it and the pedals
@@ -597,6 +608,61 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerPage.isHidden = true
         layerBar.isHidden = true
         updateLayerBar()
+    }
+
+    /// The label, name and colour row along the top of a base layer's page, as an app profile's editor has them.
+    private func buildLayerFields() {
+        func label(_ text: String) -> NSTextField {
+            let field = NSTextField(labelWithString: text)
+            field.font = Theme.label
+            layerFieldLabels.append(field)
+            return field
+        }
+        layerLabelField.font = Theme.field
+        layerLabelField.toolTip = "What the keyboard's screens show on this layer: up to 8 characters. Empty: the layer's name"
+        layerLabelField.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        NotificationCenter.default.addObserver(self, selector: #selector(layerLabelChanged), name: NSControl.textDidChangeNotification, object: layerLabelField)
+        layerNameValue.font = Theme.field
+        layerNameValue.toolTip = "The layer's name, which its keys (MO(_NAV) and the like) and app profiles use; it isn't changed here"
+        layerColour.popup.toolTip = "The layer's colour: the layer fin, and WLED's layer segment"
+        layerColour.onChange = { [weak self] in
+            guard let self, let layer = self.shownBaseLayer else { return }
+            let colour = LayerColour(json: self.layerColour.value)
+            self.editLayer(layer.name, "Change Layer Colour") { $0.colour = colour }
+        }
+        for v in [label("Display label:"), layerLabelField, label("Layer name:"), layerNameValue, label("Layer colour:"), layerColour.popup] {
+            layerFields.addArrangedSubview(v)
+        }
+        layerFields.setCustomSpacing(20, after: layerLabelField)
+        layerFields.setCustomSpacing(20, after: layerNameValue)
+        layerFields.alignment = .firstBaseline
+        layerFields.spacing = 8
+        layerFields.translatesAutoresizingMaskIntoConstraints = false
+        layerPage.addSubview(layerFields)
+    }
+
+    @objc private func layerLabelChanged() {
+        guard let layer = shownBaseLayer else { return }
+        // as the keyboard's screens and gen-layers.py take it: printable ASCII but " and \, up to 8 characters
+        let kept = layerLabelField.stringValue.unicodeScalars.filter { $0.isASCII && (32..<127).contains($0.value) && $0 != "\"" && $0 != "\\" }
+        let text = String(String.UnicodeScalarView(kept.prefix(8)))
+        if text != layerLabelField.stringValue { layerLabelField.stringValue = text }
+        editLayer(layer.name, "Change Label") { $0.label = text.isEmpty ? nil : text }
+    }
+
+    /// The fields show the base layer as edited so far; they're off where its layers can't be changed now, and with
+    /// firmware older than 5.20.0's layer file, whose overlay has no place for them.
+    private func updateLayerFields() {
+        guard let layer = shownBaseLayer else { return }
+        if layerLabelField.stringValue != (layer.label ?? "") { layerLabelField.stringValue = layer.label ?? "" }
+        layerLabelField.placeholderString = layer.title
+        layerNameValue.stringValue = layer.name
+        layerColour.value = layer.colour?.json
+        let why = layers.source == .layerFile ? cantEditLayers : "The keyboard's firmware is older than 5.18.0, so its layers are an overlay, which has no label or colour"
+        for control in [layerLabelField, layerColour.popup] as [NSControl] {
+            control.isEnabled = why == nil
+        }
+        layerFields.toolTip = why
     }
 
     /// The boards' shapes, each its device's: set again when Settings picks another.
@@ -657,6 +723,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerSave.wantsAttention = dirty
         layerDiscard.isEnabled = dirty
         layerReset.isEnabled = shownBaseLayer.map { shown in shown != layers.factory.first { $0.name == shown.name } } ?? false
+        updateLayerFields()
         layers.layers.filter { !$0.host }.forEach { refreshLayerRow($0.name) }
         if layerMessageIsProblem { return } // a save's result or problem stays until the next change
         let edited = layerDrafts.keys.sorted().map { $0.hasPrefix("_") ? String($0.dropFirst()) : $0 }
@@ -1057,6 +1124,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         message.font = Theme.label
         layerNote.font = Theme.label
         layerNote.textColor = Theme.secondaryText
+        layerFieldLabels.forEach { $0.font = Theme.label }
+        layerLabelField.font = Theme.field
+        layerNameValue.font = Theme.field
         layerMessage.font = Theme.label
         layerBoard.needsDisplay = true
         table.style = Theme.isPixel ? .plain : .sourceList
@@ -1186,8 +1256,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         appMatches(entry.profile).isEmpty && !domainMatches(entry.profile).isEmpty ? .site : .app
     }
 
-    /// A base layer's colour, as the firmware defines it for the layer fin and WLED (`LAYER_<name>_COLOUR`).
+    /// A base layer's colour, the layer fin's and WLED's: layers.json's `colour`, else (older firmware repos) the keymap's
+    /// `LAYER_<name>_COLOUR`.
     private func layerColour(_ layer: BaseLayer) -> NSColor? {
+        if let colour = layer.nsColour { return colour }
         if case .hsv(let colour)? = layers.colours.colour("LAYER_\(layer.title)_COLOUR") { return colour }
         return nil
     }
