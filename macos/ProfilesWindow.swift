@@ -202,8 +202,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private static let appLayer = "_APP"
     private var shownLayer = UserDefaults.standard.string(forKey: layerKey) ?? appLayer
     private let layerPage = NSView()
-    private let layerBoard = LayerBoardView()
-    private let layerPedals = PedalBoardView() // under the keyboard: the layer's pedal cells (layers-on-pedals.md, phase 5)
+    private let layerBoard = DeviceBoardView(device: Devices.keyboard)
+    private let layerPedals = DeviceBoardView(device: Devices.pedals) // under the keyboard: the layer's pedal cells (layers-on-pedals.md, phase 5)
     private let layerNote = NSTextField(wrappingLabelWithString: "")
     // editing base layers: each edited layer's draft until Save Layers writes layers-overlay.json
     private var layerDrafts: [String: BaseLayer] = [:]
@@ -540,10 +540,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerPedals.onEdit = { [weak self] target, name, rect in
             guard let self, let layer = self.shownBaseLayer else { return }
             if let why = self.cantEditLayers ?? self.cantEditPedals {
-                self.layerPedals.openSlot = nil
                 self.sayLayers(why, problem: true)
                 return
             }
+            self.layerPedals.openPart = name
             self.layerEditor.open(layer: layer.name, target: target, name: name, at: rect, of: self.layerPedals)
         }
         layerEditor.layer = { [weak self] name in self?.layerDrafts[name] ?? self?.layers.layers.first { $0.name == name } }
@@ -552,7 +552,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerEditor.factory = { [weak self] name in self?.layers.factory.first { $0.name == name } }
         layerEditor.onClose = { [weak self] in
             self?.layerBoard.openPart = nil
-            self?.layerPedals.openSlot = nil
+            self?.layerPedals.openPart = nil
         }
         layerSave.target = self
         layerSave.action = #selector(saveLayersClicked)
@@ -579,12 +579,12 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerBoard.topAnchor.constraint(equalTo: layerNote.bottomAnchor, constant: 8),
             layerBoard.centerXAnchor.constraint(equalTo: layerPage.centerXAnchor),
             layerBoard.widthAnchor.constraint(lessThanOrEqualTo: layerPage.widthAnchor, constant: -20),
-            layerBoard.heightAnchor.constraint(equalTo: layerBoard.widthAnchor, multiplier: 1 / LayerBoardView.aspect),
+            layerBoard.heightAnchor.constraint(equalTo: layerBoard.widthAnchor, multiplier: 1 / layerBoard.aspect),
             // the pedals under it, at their share of its width
             layerPedals.topAnchor.constraint(equalTo: layerBoard.bottomAnchor, constant: 12),
             layerPedals.centerXAnchor.constraint(equalTo: layerPage.centerXAnchor),
-            layerPedals.widthAnchor.constraint(equalTo: layerBoard.widthAnchor, multiplier: PedalBoardView.widthShare),
-            layerPedals.heightAnchor.constraint(equalTo: layerPedals.widthAnchor, multiplier: 1 / PedalBoardView.aspect),
+            layerPedals.widthAnchor.constraint(equalTo: layerBoard.widthAnchor, multiplier: DeviceBoardView.pedalShare),
+            layerPedals.heightAnchor.constraint(equalTo: layerPedals.widthAnchor, multiplier: 1 / layerPedals.aspect),
             layerPedals.bottomAnchor.constraint(lessThanOrEqualTo: layerPage.bottomAnchor, constant: -10),
         ])
         let fill = layerBoard.widthAnchor.constraint(equalTo: layerPage.widthAnchor, constant: -20)

@@ -68,7 +68,7 @@ func render(fixtures: URL, out: URL) {
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
 
     let width: CGFloat = 1400
-    let boardSize = NSSize(width: width, height: (width / LayerBoardView.aspect).rounded())
+    let boardSize = NSSize(width: width, height: (width / DeviceBoardView(device: Devices.keyboard).aspect).rounded())
     var count = 0
     for look in Theme.Look.allCases {
         Theme.look = look
@@ -77,7 +77,7 @@ func render(fixtures: URL, out: URL) {
             NSApp.appearance = appearance
             let suffix = "\(look.rawValue)-\(dark ? "dark" : "light").png"
             for (name, layer) in [("base-qwerty", bottom), ("base-nav", nav)] {
-                let board = LayerBoardView(frame: .zero)
+                let board = DeviceBoardView(device: Devices.keyboard)
                 board.colours = colours
                 board.below = bottom
                 board.shown = layer
@@ -95,7 +95,7 @@ func render(fixtures: URL, out: URL) {
                 png(board, size: boardSize, appearance: appearance, to: out.appendingPathComponent("board-\(name)-\(suffix)"))
                 count += 1
             }
-            let app = LayerBoardView(frame: .zero)
+            let app = DeviceBoardView(device: Devices.keyboard)
             app.colours = colours
             app.below = bottom
             app.screenTitle = { "CHROME" }
@@ -103,14 +103,14 @@ func render(fixtures: URL, out: URL) {
             app.slotState = fixtureState
             png(app, size: boardSize, appearance: appearance, to: out.appendingPathComponent("board-app-\(suffix)"))
             // the pedals, as wide as they're shown under the keyboard (ProfileForm, the layer page)
-            let pedalWidth = (boardSize.width * PedalBoardView.widthShare).rounded()
-            let pedalSize = NSSize(width: pedalWidth, height: (pedalWidth / PedalBoardView.aspect).rounded())
-            let pedals = PedalBoardView(frame: .zero)
-            pedals.state = fixtureState
+            let pedalWidth = (boardSize.width * DeviceBoardView.pedalShare).rounded()
+            let pedalSize = NSSize(width: pedalWidth, height: (pedalWidth / DeviceBoardView(device: Devices.pedals).aspect).rounded())
+            let pedals = DeviceBoardView(device: Devices.pedals)
+            pedals.slotState = fixtureState
             pedals.screenTitle = { "CHROME" }
             pedals.layerColour = { Theme.qmkColour("TEAL") }
             png(pedals, size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-app-\(suffix)"))
-            png(PedalBoardView(frame: .zero), size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-base-\(suffix)"))
+            png(DeviceBoardView(device: Devices.pedals), size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-base-\(suffix)"))
             // a base layer's pedal cells (the fixture's layers.json predates them: the repo's _QWERTY and _MGMT cells),
             // and on NAV, all transparent, the bottom layer's faint with two marked changed
             var qwerty = bottom, mgmt = nav
@@ -119,7 +119,7 @@ func render(fixtures: URL, out: URL) {
             mgmt.pedalKeys = ["_______", "KC_M", "_______", "_______", "_______", "_______", "_______", "_______"]
             mgmt.pedalLeds = ["___t___", "BLUE", "___t___", "___t___", "___t___", "___t___", "___t___", "___t___"]
             for (name, layer) in [("qwerty", qwerty), ("nav", mgmt)] {
-                let base = PedalBoardView(frame: .zero)
+                let base = DeviceBoardView(device: Devices.pedals)
                 base.colours = colours
                 base.below = qwerty
                 base.shown = layer

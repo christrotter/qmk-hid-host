@@ -1,8 +1,8 @@
 import AppKit
 
-/// What the board views (the keyboard's LayerBoardView, the pedals' PedalBoardView) share: the pixel grid in an 8-bit
-/// look, text drawn sharp over it, the dark key caps, the legends and the title bar. A subclass draws in `drawBoard`,
-/// with `scale` view points to a render pixel of its own geometry.
+/// What the board view (DeviceBoardView, the keyboard and the pedals alike) draws with: the pixel grid in an 8-bit
+/// look, text drawn sharp over it, the dark key caps, the legends and the title bar. It draws in `drawBoard`, with `scale`
+/// view points to a render pixel of its device's geometry.
 class PixelBoardView: NSView {
     /// Render pixels to view points.
     var scale: CGFloat { 1 }

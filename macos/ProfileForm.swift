@@ -320,8 +320,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     // the controls: the board (the whole keyboard, true to life, and the pedals under it); a click opens that control's
     // editor in a popover. Each control's popups and Record button live in listGrid, which isn't shown (it was the List
     // view until 2026-12-12): the popover borrows them and gives them back when it closes
-    private let keyboardBoard = LayerBoardView()
-    private let board = PedalBoardView() // the pedals
+    private let keyboardBoard = DeviceBoardView(device: Devices.keyboard)
+    private let board = DeviceBoardView(device: Devices.pedals) // the pedals
     private lazy var boards = NSStackView(views: [keyboardBoard, board])
     /// The keyboard's bottom layer (QWERTY, from the firmware repo's layers.json): what a key does without a profile.
     var bottomLayer: BaseLayer? {
@@ -485,7 +485,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         status.textColor = Theme.secondaryText
         labels += [shortcutStatus, status]
 
-        board.state = { [weak self] slot in self?.boardState(slot) ?? BoardSlotState(set: false, led: nil, summary: "") }
+        board.slotState = { [weak self] slot in self?.boardState(slot) ?? BoardSlotState(set: false, led: nil, summary: "") }
         board.onSelect = { [weak self] slot, rect in
             guard let self else { return }
             self.openSlot(slot, at: rect, of: self.board)
@@ -509,7 +509,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         boards.alignment = .centerX
         boards.spacing = 16
         keyboardBoard.translatesAutoresizingMaskIntoConstraints = false
-        keyboardBoard.heightAnchor.constraint(equalTo: keyboardBoard.widthAnchor, multiplier: 1 / LayerBoardView.aspect).isActive = true
+        keyboardBoard.heightAnchor.constraint(equalTo: keyboardBoard.widthAnchor, multiplier: 1 / keyboardBoard.aspect).isActive = true
         // the pane's width when there's room, narrower (and so shorter) when the pane is too short for it. Below the split's
         // holding priorities (250, 260): required, the editor's fit to the pane's height narrowed the whole pane instead,
         // pushing the list to about half the window and leaving the divider immovable
@@ -519,8 +519,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         fill.isActive = true
         // the pedals under it, at a share of its width (their panel is smaller, as they are), their own shape
         board.translatesAutoresizingMaskIntoConstraints = false
-        board.heightAnchor.constraint(equalTo: board.widthAnchor, multiplier: 1 / PedalBoardView.aspect).isActive = true
-        board.widthAnchor.constraint(equalTo: keyboardBoard.widthAnchor, multiplier: PedalBoardView.widthShare).isActive = true
+        board.heightAnchor.constraint(equalTo: board.widthAnchor, multiplier: 1 / board.aspect).isActive = true
+        board.widthAnchor.constraint(equalTo: keyboardBoard.widthAnchor, multiplier: DeviceBoardView.pedalShare).isActive = true
         board.layerColour = { [weak self] in self?.keyboardBoard.layerColour?() }
         board.screenTitle = { [weak self] in self?.keyboardBoard.screenTitle?() ?? "APP" }
         for slot in editorSlots where slot.name.hasSuffix("_RING") {

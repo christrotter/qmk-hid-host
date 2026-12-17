@@ -1,0 +1,560 @@
+import AppKit
+
+/// A key, thumb key, paddle, dpad direction, encoder or fin, in a device's render pixels: its centre, size and turn.
+struct BoardElement {
+    let centre: NSPoint
+    let size: NSSize
+    let rotation: CGFloat // degrees, clockwise on screen
+}
+
+/// What a board control shows: set by the profile, its LED colour, and a line per action for its tooltip.
+struct BoardSlotState {
+    var set: Bool
+    var led: NSColor?
+    var summary: String
+    var label = "" // short, for the board: what it does, or without a profile what it does then
+    var named = false // the label is a name the profile gave it (a ring's), so not faint even when nothing's set
+}
+
+/// A part of a base layer, as layers.json has it: a key (LAYOUT index, and its LEDMAP index if it has a led), a dpad
+/// button (its DPADMAP index for the led), an encoder (0-5, ENCODER_CCW_CW's order), or a pedal.
+enum BoardTarget: Equatable {
+    case key(index: Int, led: Int?)
+    case dpad(index: Int, led: Int?)
+    case encoder(Int)
+    case pedal(Int) // the pedals' panel: each foot's left, toe, ball, right, left foot first
+}
+
+/// A device, both halves true to life, drawn from its definition (`devices/*.json`, Devices.swift): the keyboard (the
+/// mk22's case and parts, DeviceBoardView+Keyboard.swift) or the foot pedals (the mk2's, DeviceBoardView+Pedals.swift).
+/// The same view for both, three ways:
+/// - a base layer (`shown`): each part as the layer has it in layers.json: a key a dark cap with its keycode as a short
+///   label and its led as a bar along the top, a transparent one showing the bottom layer's (`below`) faint, parts that
+///   differ from the factory layer dotted (`changed`). With `onEdit` set, a click (or Return on the focused part) opens a
+///   part for editing (LayerEditor.swift).
+/// - an app profile (`slotState` set): every slot as the profile has it, faint with what it does without one when the
+///   profile doesn't set it; a click opens one (`onSelect`).
+/// - neither, the pedals only: `_QWERTY`'s pedal cells as the firmware was first built with them, read only, a click
+///   saying what one does (the render tool's fixture).
+/// The layer's name (or the profile's label) is in the title bar across the top. Pointing at anything shows what it does.
+/// In an 8-bit look it's drawn on a pixel grid (PixelBoardView), its text sharp over it.
+final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
+    let device: DeviceDefinition
+
+    var shown: BaseLayer? { didSet { rebuild() } }
+    var below: BaseLayer? { didSet { rebuild() } } // what a transparent part shows
+    var colours = LedColours(defines: [:]) { didSet { needsDisplay = true } }
+    /// App mode: a profile slot's state (label, led, whether it's set).
+    var slotState: ((String) -> BoardSlotState)? { didSet { rebuild() } }
+    var onSelect: ((String, NSRect) -> Void)?
+    /// App mode: the profile's colour, for the layer fin and the pedals' indicators; nil for none (white).
+    var layerColour: (() -> NSColor?)? { didSet { needsDisplay = true } }
+    /// App mode: the profile's label for the title bar, or APP without one.
+    var screenTitle: (() -> String)?
+    /// App mode: the slot whose editor is open, outlined until it closes.
+    var openSlot: String? { didSet { needsDisplay = true } }
+    /// A base layer being edited: a part was clicked, or opened from the keyboard; with its name and where it is.
+    var onEdit: ((BoardTarget, String, NSRect) -> Void)? { didSet { needsDisplay = true } }
+    /// A base layer's parts that differ from the factory layer, marked with a dot.
+    var changed: ((BoardTarget) -> Bool)? { didSet { needsDisplay = true } }
+    /// The base layer part whose editor is open (its name), outlined until it closes.
+    var openPart: String? { didSet { needsDisplay = true } }
+    /// The part the keyboard moves between (BoardFocus.swift), outlined while the board has the focus.
+    var focused: Int? { didSet { if focused != oldValue { needsDisplay = true } } }
+
+    /// Something a person presses or turns, from the definition, laid out on screen in draw.
+    struct Part {
+        enum Kind {
+            case key(index: Int, led: Int?) // LAYOUT index, LEDMAP index: a key, thumb key or paddle
+            case dpad(index: Int, led: Int?, direction: Int) // 0 up, 1 right, 2 down, 3 left, 4 press
+            case wheel(encoder: Int)
+            case ring(encoder: Int)
+            case pedal(cell: Int, side: Bool) // its place in layers.json's pedal parts; a side button, on a rail
+        }
+
+        let kind: Kind
+        let left: Bool
+        let element: BoardElement // a keyboard part's, in the device's render pixels
+        let button: NSRect // a pedal's button
+        let hit: NSRect // where a pedal is clicked: its button, and for a side button the rail beside it, where its legend is
+        let name: String
+        let slot: String? // the profile slot it is, if a profile can set it
+    }
+
+    var parts: [Part] = []
+    /// The mk22's case and the mk2's, as the definition has them.
+    let keyboardCase: KeyboardCase?
+    let pedalCase: PedalCase?
+    var isPedals: Bool { device.kind == "pedals" }
+    // the tooltip follows the part pointed at: the parts overlap (the ring round the thumbs), so one rect each won't do
+    private var hover: Int? { didSet { if hover != oldValue { rebuild() } } }
+    var appMode: Bool { slotState != nil }
+    /// Whether parts can be clicked: an app profile's slots, a base layer's parts while it's being edited, or the pedals'
+    /// fixture, which says what a pedal does.
+    var interactive: Bool { appMode || (onEdit != nil && shown.map { !$0.host } == true) || (isPedals && shown == nil) }
+
+    init(device: DeviceDefinition) {
+        self.device = device
+        keyboardCase = device.kind == "keyboard" ? KeyboardCase(device) : nil
+        pedalCase = device.kind == "pedals" ? PedalCase(device) : nil
+        super.init(frame: .zero)
+        parts = Self.parts(of: device, ring: keyboardCase?.ring)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel(isPedals ? "Pedals: the foot pedals' controls" : "Board: the keyboard's keys, encoders and dpads")
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// The definition's parts, in its order, which is the drawing order: the rings first, so the keys and the dpads they
+    /// surround are drawn over them and found first, and thumb 1 after thumb 2, as it stands in front of it.
+    private static func parts(of device: DeviceDefinition, ring: KeyboardCase.Ring?) -> [Part] {
+        let directions = ["up", "right", "down", "left", "press"]
+        return device.parts.compactMap { p in
+            let kind: Part.Kind
+            switch p.kind {
+            case "key", "thumb", "paddle":
+                guard let index = p.layout else { return nil }
+                kind = .key(index: index, led: p.led)
+            case "dpad":
+                guard let index = p.layout, let direction = directions.firstIndex(of: p.direction ?? "") else { return nil }
+                kind = .dpad(index: index, led: p.led, direction: direction)
+            case "wheel":
+                guard let encoder = p.encoder else { return nil }
+                kind = .wheel(encoder: encoder)
+            case "ring":
+                guard let encoder = p.encoder else { return nil }
+                kind = .ring(encoder: encoder)
+            case "main", "secondary", "side":
+                guard let cell = p.cell else { return nil }
+                kind = .pedal(cell: cell, side: p.kind == "side")
+            default:
+                return nil
+            }
+            let outer = ring?.outer ?? 0
+            let element = p.kind == "ring"
+                ? BoardElement(centre: p.centre, size: NSSize(width: 2 * outer, height: 2 * outer), rotation: 0)
+                : BoardElement(centre: p.centre, size: p.extent, rotation: p.rot ?? 0)
+            return Part(kind: kind, left: p.left, element: element, button: p.rectangle, hit: p.hitRect, name: p.name, slot: p.slot)
+        }
+    }
+
+    func isRing(_ part: Part) -> Bool {
+        if case .ring = part.kind { return true }
+        return false
+    }
+
+    /// What a part is in layers.json, for the base layer editor.
+    func target(_ part: Part) -> BoardTarget {
+        switch part.kind {
+        case .key(let index, let led): return .key(index: index, led: led)
+        case .dpad(let index, let led, _): return .dpad(index: index, led: led)
+        case .wheel(let encoder), .ring(let encoder): return .encoder(encoder)
+        case .pedal(let cell, _): return .pedal(cell)
+        }
+    }
+
+    /// Opens a part: an app profile's slot, a base layer's part, or what the pedals' fixture does.
+    private func open(_ i: Int) {
+        let part = parts[i]
+        if appMode {
+            if let slot = part.slot { onSelect?(slot, anchor(part)) }
+        } else if shown != nil {
+            if interactive { onEdit?(target(part), part.name, anchor(part)) }
+        } else if isPedals, case .pedal(let cell, _) = part.kind {
+            inspect(part, cell: cell)
+        }
+    }
+
+    // MARK: layout: render pixels to the view
+
+    /// The pedals' panel's width as a share of the keyboard's, under it.
+    static let pedalShare: CGFloat = 0.6
+
+    private var extent: (minX: CGFloat, minY: CGFloat, maxX: CGFloat, maxY: CGFloat) {
+        (device.extent[0], device.extent[1], device.extent[2], device.extent[3])
+    }
+    var gap: CGFloat { device.gap } // between the halves, in render pixels
+    var titleBar: CGFloat { device.titleBar } // the title bar along the top, in render pixels
+    /// A half's width in render pixels: what the board shows of it.
+    var halfWidth: CGFloat { extent.maxX - extent.minX }
+
+    /// A device's board, both halves and the title bar, in its render pixels.
+    static func size(of device: DeviceDefinition) -> NSSize {
+        NSSize(width: 2 * (device.extent[2] - device.extent[0]) + device.gap, height: device.extent[3] - device.extent[1] + device.titleBar)
+    }
+
+    /// The board's width over its height, for a constraint.
+    var aspect: CGFloat { Self.size(of: device).width / Self.size(of: device).height }
+
+    /// The keyboard's grid on screen: the pedals' panel is `pedalShare` of its width over a photo of a different width,
+    /// so a grid pixel there is as many of the photo's pixels as make the same size.
+    override var artPixel: CGFloat {
+        guard isPedals else { return Self.artPixel }
+        return Self.artPixel * Self.size(of: device).width / (Self.pedalShare * Self.size(of: Devices.keyboard).width)
+    }
+
+    override var scale: CGFloat {
+        let size = Self.size(of: device)
+        return max(0.05, min(bounds.width / size.width, bounds.height / size.height))
+    }
+    var origin: NSPoint {
+        let size = Self.size(of: device)
+        return NSPoint(x: ((bounds.width - size.width * scale) / 2).rounded(), y: ((bounds.height - size.height * scale) / 2).rounded())
+    }
+
+    /// A render point of a half, in the view; the left half is the mirror.
+    func place(_ p: NSPoint, left: Bool) -> NSPoint {
+        let u = p.x - extent.minX
+        let x = left ? halfWidth - u : halfWidth + gap + u
+        return NSPoint(x: origin.x + x * scale, y: origin.y + (titleBar + p.y - extent.minY) * scale)
+    }
+
+    /// A render rect of a half, in the view; the left half is the mirror.
+    func place(_ r: NSRect, left: Bool) -> NSRect {
+        let u0 = r.minX - extent.minX, u1 = r.maxX - extent.minX
+        let (a, b) = left ? (halfWidth - u1, halfWidth - u0) : (halfWidth + gap + u0, halfWidth + gap + u1)
+        return NSRect(x: origin.x + a * scale, y: origin.y + (titleBar + r.minY - extent.minY) * scale,
+                      width: (b - a) * scale, height: r.height * scale)
+    }
+
+    /// A rounded rect of a half, in the view.
+    func box(_ r: NSRect, left: Bool, radius: CGFloat) -> NSBezierPath {
+        NSBezierPath(roundedRect: place(r, left: left), xRadius: radius * scale, yRadius: radius * scale)
+    }
+
+    func transform(_ element: BoardElement, left: Bool) -> AffineTransform {
+        let c = place(element.centre, left: left)
+        var t = AffineTransform(translationByX: c.x, byY: c.y)
+        t.rotate(byDegrees: left ? -element.rotation : element.rotation)
+        t.scale(scale)
+        return t
+    }
+
+    /// A part's outline in the view: what's hit, and the focus outline of a keyboard part.
+    func path(_ part: Part) -> NSBezierPath {
+        switch part.kind {
+        case .ring: return ringPath(left: part.left)
+        case .dpad(_, _, let direction): return dpadPath(direction: direction, left: part.left)
+        case .pedal: return NSBezierPath(rect: place(part.hit, left: part.left))
+        default: break
+        }
+        let e = part.element
+        let rect = NSRect(x: -e.size.width / 2, y: -e.size.height / 2, width: e.size.width, height: e.size.height)
+        let radius: CGFloat
+        switch part.kind {
+        case .wheel: radius = e.size.width / 2
+        default: radius = 10
+        }
+        let p = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        p.transform(using: transform(e, left: part.left))
+        return p
+    }
+
+    // MARK: drawing
+
+    override var hasContent: Bool { shown != nil || appMode || isPedals }
+
+    var title: String {
+        if appMode {
+            let label = screenTitle?() ?? "APP"
+            return label == "APP" ? "APP" : "APP: \(label)"
+        }
+        return shown?.title ?? (isPedals ? "QWERTY" : "")
+    }
+
+    override func drawBoard() {
+        let size = Self.size(of: device)
+        drawTitleBar(NSRect(x: origin.x, y: origin.y, width: size.width * scale, height: titleBar * scale), device: device.title, title: title)
+        if keyboardCase != nil { drawKeyboardCase() }
+        if pedalCase != nil { drawFeet() }
+        for (i, part) in parts.enumerated() {
+            let hovered = i == hover || (part.slot != nil && part.slot == openSlot && interactive) || (part.name == openPart && !appMode)
+            draw(part, hovered: hovered)
+        }
+        if let focused, focused < parts.count, hasFocus {
+            let part = parts[focused]
+            let outline = isPedals ? box(part.hit.insetBy(dx: -8, dy: -8), left: part.left, radius: 16) : path(part)
+            Theme.accent.setStroke()
+            outline.lineWidth = 3
+            outline.stroke()
+        }
+    }
+
+    private func draw(_ part: Part, hovered: Bool) {
+        let look = appearance(of: part)
+        let dotted = !appMode && shown != nil && changed?(target(part)) == true
+        switch part.kind {
+        case .key:
+            drawCap(part, look: look, outline: path(part), hovered: hovered)
+        case .wheel(let encoder), .ring(let encoder):
+            drawEncoder(part, encoder: encoder, look: look, outline: path(part), hovered: hovered)
+        case .dpad(_, _, let direction):
+            drawDpad(part, direction: direction, look: look, outline: path(part), hovered: hovered)
+        case .pedal:
+            drawPedal(part, look: look, hovered: hovered)
+            if dotted { drawPedalChangedDot(part) }
+            return
+        }
+        if dotted { drawChangedDot(part) }
+    }
+
+    // MARK: what a part shows
+
+    /// What a part looks like: its label, led, whether a profile sets it, and whether its label is faint (a transparent
+    /// part showing the bottom layer's, or a profile slot showing what it does without one).
+    struct Look {
+        var label: String
+        var led: NSColor?
+        var set = false
+        var faint = false
+    }
+
+    func led(_ name: String) -> NSColor? {
+        if case .hsv(let colour)? = colours.colour(name) { return colour }
+        return nil
+    }
+
+    private func appearance(of part: Part) -> Look {
+        if appMode {
+            if let slot = part.slot, let state = slotState?(slot) {
+                if state.set || state.led != nil { return Look(label: state.label, led: state.led, set: state.set) }
+                return Look(label: state.label, faint: !state.named)
+            }
+            return Look(label: belowLabel(part) ?? "", faint: true)
+        }
+        if case .pedal(let cell, _) = part.kind {
+            guard let layer = shown, cell < layer.pedalKeys.count else { return fixtureLook(part, cell: cell) }
+            let own = keyLabel(layer.pedalKeys[cell]), colour = led(layer.pedalLeds[cell])
+            if own.isEmpty, let below, below.name != layer.name { return Look(label: keyLabel(below.pedalKeys[cell]), led: colour, faint: true) }
+            return Look(label: own, led: colour)
+        }
+        guard let layer = shown else { return Look(label: "") }
+        let led = ledName(part).flatMap { self.led($0) }
+        switch part.kind {
+        case .key(let index, _), .dpad(let index, _, _):
+            let own = keyLabel(layer.keys[index])
+            if own.isEmpty, below?.name != layer.name, let under = belowLabel(part) { return Look(label: under, led: led, faint: true) }
+            return Look(label: own, led: led)
+        case .ring:
+            return Look(label: "", led: led) // unlabelled: its turns are in the tooltip
+        case .wheel(let encoder):
+            let turns = layer.encoders[encoder].map(keyLabel)
+            if turns.allSatisfy(\.isEmpty), below?.name != layer.name, let under = belowLabel(part) { return Look(label: under, led: led, faint: true) }
+            return Look(label: "⟲ \(turns[0].isEmpty ? "–" : turns[0])  ⟳ \(turns[1].isEmpty ? "–" : turns[1])", led: led)
+        case .pedal:
+            return Look(label: "")
+        }
+    }
+
+    /// The bottom layer's label for a part.
+    private func belowLabel(_ part: Part) -> String? {
+        guard let below else { return nil }
+        switch part.kind {
+        case .key(let index, _), .dpad(let index, _, _): return keyLabel(below.keys[index])
+        case .wheel(let encoder), .ring(let encoder):
+            return "⟲ \(keyLabel(below.encoders[encoder][0]))  ⟳ \(keyLabel(below.encoders[encoder][1]))"
+        case .pedal(let cell, _): return cell < below.pedalKeys.count ? keyLabel(below.pedalKeys[cell]) : nil
+        }
+    }
+
+    private func ledName(_ part: Part) -> String? {
+        guard let layer = shown else { return nil }
+        switch part.kind {
+        case .key(_, let led?): return led < layer.leds.count ? layer.leds[led] : nil
+        case .dpad(_, let led?, _): return led < layer.dpad.count ? layer.dpad[led] : nil
+        case .wheel(let encoder), .ring(let encoder): return encoder < layer.encoderLeds.count ? layer.encoderLeds[encoder][0] : nil // its own
+        case .pedal(let cell, _): return cell < layer.pedalLeds.count ? layer.pedalLeds[cell] : nil
+        default: return nil
+        }
+    }
+
+    private func help(_ part: Part) -> String {
+        var lines = [part.name]
+        if appMode {
+            if let slot = part.slot, let state = slotState?(slot) {
+                // a ring's name, which a profile can give it ("volume"), is shown only here
+                if isRing(part), state.named { lines[0] += ": \(state.label)" }
+                if !state.summary.isEmpty { lines.append(state.summary) }
+            }
+            return lines.joined(separator: "\n")
+        }
+        guard let layer = shown else {
+            if case .pedal = part.kind { return "\(part.name): \(fixtureBase(part))\nThe pedals' base layer (QWERTY); click for more" }
+            return part.name
+        }
+        switch part.kind {
+        case .key(let index, _), .dpad(let index, _, _):
+            let own = layer.keys[index]
+            lines.append(own == "_______" && below != nil && below?.name != layer.name
+                ? "\(own) (transparent: \(below!.keys[index]) from \(below!.title))" : own)
+        case .wheel(let encoder), .ring(let encoder):
+            lines.append("counter-clockwise: \(layer.encoders[encoder][0])")
+            lines.append("clockwise: \(layer.encoders[encoder][1])")
+            if encoder < layer.encoderLeds.count {
+                let leds = layer.encoderLeds[encoder]
+                lines.append("leds: \(leds[0]), turning ⟲ \(leds[1]), ⟳ \(leds[2])")
+            }
+        case .pedal(let cell, _):
+            guard cell < layer.pedalKeys.count else { break }
+            let own = layer.pedalKeys[cell]
+            lines.append(own == "_______" && below != nil && below?.name != layer.name && cell < below!.pedalKeys.count
+                ? "\(own) (transparent: \(below!.pedalKeys[cell]) from \(below!.title))" : own)
+        }
+        switch part.kind {
+        case .key, .dpad, .pedal: if let led = ledName(part) { lines.append("led: \(led)") }
+        default: break
+        }
+        if changed?(target(part)) == true { lines.append("changed from the factory layout") }
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: pointing
+
+    private func rebuild() {
+        needsDisplay = true
+        toolTip = hover.map { help(parts[$0]) }
+    }
+
+    private func part(at point: NSPoint) -> Int? {
+        // the last drawn is on top
+        parts.indices.reversed().first { path(parts[$0]).contains(point) }
+    }
+
+    /// Where a part is in the view, for its popover.
+    func anchor(_ part: Part) -> NSRect {
+        if case .pedal = part.kind { return place(part.hit, left: part.left) }
+        // a ring's popover opens from the middle of its bottom
+        guard isRing(part), let ring = keyboardCase?.ring else { return path(part).bounds }
+        let c = place(ring.centre, left: part.left)
+        let mid = (ring.outer + ring.inner) / 2 * scale
+        return NSRect(x: c.x - 20, y: c.y + mid - 10, width: 40, height: 20)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard interactive, let i = part(at: convert(event.locationInWindow, from: nil)), parts[i].slot != nil else { return }
+        focused = i
+        window?.makeFirstResponder(self)
+        open(i)
+    }
+
+    // MARK: keyboard
+
+    /// The parts a profile can set, in Tab's order: editorSlots' (the left half's keys row by row, then the right's,
+    /// the thumbs, the paddles, the dpads, the encoders; the pedals by foot), not the order they're drawn in.
+    private var slotParts: [Int] {
+        let order = Dictionary(editorSlots.enumerated().map { ($1.name, $0) }, uniquingKeysWith: { a, _ in a })
+        return parts.indices.filter { parts[$0].slot != nil }.sorted { (order[parts[$0].slot!] ?? .max, $0) < (order[parts[$1].slot!] ?? .max, $1) }
+    }
+    var hasFocus: Bool { window?.firstResponder === self && window?.isKeyWindow == true }
+
+    override var acceptsFirstResponder: Bool { interactive }
+    override var canBecomeKeyView: Bool { interactive && !isHiddenOrHasHiddenAncestor }
+
+    override func becomeFirstResponder() -> Bool {
+        // from the window's Tab, the first control; ⇧Tab, the last
+        if focused == nil || parts[focused!].slot == nil {
+            let back = NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+            focused = back ? slotParts.last : slotParts.first
+        }
+        needsDisplay = true
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        needsDisplay = true
+        return true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // the focus outline only while the window is key
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.removeObserver(self, name: name, object: nil)
+            if let window { NotificationCenter.default.addObserver(self, selector: #selector(keyChanged), name: name, object: window) }
+        }
+    }
+
+    @objc private func keyChanged() { needsDisplay = true }
+
+    override func keyDown(with event: NSEvent) {
+        let slots = slotParts
+        guard interactive, !slots.isEmpty else { return super.keyDown(with: event) }
+        let at = focused.flatMap { slots.firstIndex(of: $0) }
+        switch BoardMove(event) {
+        case .next:
+            guard let at, at + 1 < slots.count else { return window?.selectNextKeyView(self) ?? () }
+            focused = slots[at + 1]
+        case .previous:
+            guard let at, at > 0 else { return window?.selectPreviousKeyView(self) ?? () }
+            focused = slots[at - 1]
+        case .open:
+            guard let f = focused, parts[f].slot != nil else { return }
+            open(f)
+        case .none:
+            super.keyDown(with: event)
+        case let move:
+            guard let at else { focused = slots.first; return }
+            let centres = slots.map { NSPoint(x: anchor(parts[$0]).midX, y: anchor(parts[$0]).midY) }
+            if let i = nearestControl(from: at, move, centres: centres) { focused = slots[i] }
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                       owner: self))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        hover = part(at: convert(event.locationInWindow, from: nil))
+        let clickable = interactive && hover.map { parts[$0].slot != nil } == true
+        (clickable ? NSCursor.pointingHand : NSCursor.arrow).set()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hover = nil
+        NSCursor.arrow.set()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsDisplay = true
+    }
+
+    // MARK: the pedals' fixture: what a pedal does, read only
+
+    var popover: NSPopover?
+
+    func popoverDidClose(_ notification: Notification) {
+        guard notification.object as? NSPopover === popover else { return }
+        popover = nil
+        openSlot = nil
+    }
+
+    // MARK: accessibility
+
+    override func accessibilityChildren() -> [Any]? {
+        guard interactive else { return nil }
+        return parts.filter { $0.slot != nil }.map { part in
+            let element = PressElement()
+            element.setAccessibilityRole(.button)
+            element.setAccessibilityLabel(help(part))
+            element.setAccessibilityParent(self)
+            element.setAccessibilityFrameInParentSpace(anchor(part))
+            element.press = { [weak self] in
+                guard let self, let i = self.parts.firstIndex(where: { $0.name == part.name }) else { return }
+                self.open(i)
+            }
+            return element
+        }
+    }
+
+    private final class PressElement: NSAccessibilityElement {
+        var press: (() -> Void)?
+        override func accessibilityPerformPress() -> Bool {
+            press?()
+            return true
+        }
+    }
+}

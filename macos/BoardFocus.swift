@@ -1,6 +1,6 @@
 import AppKit
 
-// Keyboard navigation on the boards (LayerBoardView's keys, dpads and encoders, BoardView's pedals): Tab reaches the
+// Keyboard navigation on the boards (DeviceBoardView: the keyboard's keys, dpads and encoders, the pedals): Tab reaches the
 // board, Tab and ⇧Tab step through its controls in order and leave it at either end, the arrow keys move to the nearest
 // control that way, and Return or Space opens the one with the focus, as a click does.
 
