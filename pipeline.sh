@@ -9,6 +9,9 @@
 #                             with a profile, then Finder) and checks wled's layer segment follows, then refocuses your app
 #   ./pipeline.sh status      what's installed and running: host, keyboards, last profile, wled, errors this run
 #   ./pipeline.sh logs [N]    last N lines of the host log (default 50)
+#   ./pipeline.sh render [baseline]
+#                             draws the menu-bar app's board views offscreen (tools/render-board) and compares them with
+#                             the baseline; with baseline, saves this render as the new baseline instead
 #
 # Each stage prints one result line, plus the errors if it fails; its full output is in target/pipeline/<stage>.log.
 # Stops at the first failing stage. Exit codes: 0 ok, 1 a stage failed, 2 bad usage.
@@ -21,7 +24,7 @@ OUT_DIR="$REPO/target/pipeline"
 LOG_FILE="${LOG_FILE:-$HOME/Library/Logs/$NAME.log}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/Documents/$NAME}"
 
-usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 2; }
 
 # run <stage> <command...>: runs the command with its output saved to target/pipeline/<stage>.log.
@@ -224,6 +227,41 @@ do_verify() {
     echo "ok (keyboards: $keyboards; Finder $base, $pname $app_colour)"
 }
 
+# --- render: the board views as PNGs, from fixed fixtures (tools/render-board/fixtures) and a fixed clock, so two renders
+# of the same code are the same pixel for pixel. Take a baseline before a change to the board, then render after it.
+
+RENDER_DIR="$OUT_DIR/render"
+
+do_render() {
+    local tool="$RENDER_DIR/render-board" sources
+    mkdir -p "$RENDER_DIR"
+    sources=$(ls macos/*.swift | grep -v '/main.swift$')
+    # shellcheck disable=SC2086 # one word per source file
+    run render-build swiftc -Onone -o "$tool" $sources tools/render-board/main.swift
+    rm -rf "$RENDER_DIR/current"
+    run render "$tool" render tools/render-board/fixtures "$RENDER_DIR/current"
+    if [ "${1:-}" = baseline ]; then
+        rm -rf "$RENDER_DIR/baseline"
+        cp -R "$RENDER_DIR/current" "$RENDER_DIR/baseline"
+        echo "==> baseline: saved $(ls "$RENDER_DIR/baseline" | wc -l | tr -d ' ') images in $RENDER_DIR/baseline"
+        return
+    fi
+    if [ ! -d "$RENDER_DIR/baseline" ]; then
+        echo "==> compare: no baseline yet (./pipeline.sh render baseline); images in $RENDER_DIR/current"
+        return
+    fi
+    printf '==> compare: '
+    local log="$OUT_DIR/render-compare.log"
+    if "$tool" compare "$RENDER_DIR/baseline" "$RENDER_DIR/current" "$RENDER_DIR/diff" >"$log" 2>&1; then
+        tail -n 1 "$log"
+    else
+        # a difference is what a board change is for, so it's reported, not a failure
+        tail -n 1 "$log"
+        grep -v '^same ' "$log" | sed '$d' | sed 's/^/    /'
+        echo "    images: $RENDER_DIR/current, baseline: $RENDER_DIR/baseline"
+    fi
+}
+
 [ $# -ge 1 ] || { usage >&2; exit 2; }
 cmd=$1
 shift
@@ -246,6 +284,10 @@ case "$cmd" in
         install_summary rollback ;;
     verify) do_verify ;;
     status) do_status ;;
+    render)
+        [ $# -le 1 ] || die "render takes at most one argument"
+        [ $# -eq 0 ] || [ "$1" = baseline ] || die "render: the only argument is baseline"
+        do_render "$@" ;;
     logs)
         [ $# -le 1 ] || die "logs takes at most one argument"
         lines=${1:-50}

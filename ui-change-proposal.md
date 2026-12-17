@@ -1,0 +1,229 @@
+# Board view overhaul: realistic 8-bit, pedals first class, swappable devices
+
+Status: proposal, 2026-12-16. Your answers to the first round of questions are folded in. Nothing built yet, apart from the mockups below.
+
+What this changes: the Keyboard tab's board (`macos/LayerBoardView.swift`, used both for a base layer and as an app profile's Board view) and the pedals under it (`macos/BoardView.swift`).
+
+## Where it stands
+
+I compared a photo of the right half and an annotated photo of an mk2 pedal against today's board, rendered offscreen (8-bit, dark).
+
+### Keyboard: the photo against today's board
+
+| On the real board | Today's board | Gap |
+|---|---|---|
+| One grey shell, shaped like a guitar body, holding the keywell, screen, fins, top encoders and ring | Only the keywell's outline is drawn. The screen, encoders and ring float in empty space | Big: it doesn't read as the board |
+| Four indicator fins, lit in the layer colour, top inner corner | Not drawn | The most visible lit part is missing |
+| Screen 182 x 230, between the fins and the dpad | Enlarged to 276 x 322 and moved up over the fins, drawn as the firmware's `ui.c` draws it | You want it blacked out. That frees the space and lets it go back to true size |
+| Black caps with white legends. Each key's LED shows as a short coloured bar along the top edge of the cap | The LED colour fills the whole key. A key with no LED is hollow | The look is inverted: the board shows the caps' colour, but on the real board it's the LED bars that are coloured |
+| Ring and top encoders: translucent, glowing in their own LED colour (orange ring, green wheels) | Outlines and labels only. `encoderLeds` own colours aren't shown | Not shown, though the data is already there |
+| Dpad: one round cap sitting on the trackball, four lit arrows on it | Five separate round buttons in a cross over a dashed circle | Close, but not the real part |
+| Thumb keys: mixed sizes and angles | All one size, on purpose (`BoardGeometry` comment) | Small |
+| Paddles: three small bars at the keywell's bottom edge, under the palm rest | Three pills | Fine as is |
+| Palm rest (large, black) and the side wing box | Not drawn | Draw both in full, cut off by the panel's edges: the panel zooms in on the part of the board that matters |
+
+### Pedals: the photo against today's view
+
+The mk2 pedals (`arcpedals_mk2`) have, per foot:
+
+- 4 pedals. The matrix order is left, toe, ball, right, slots `PEDAL_L_*` / `PEDAL_R_*`, `0xE0`-`0xE7`.
+- 8 LEDs: one under each pedal, then 4 indicators (the layer LEDs on the rails' corner posts).
+- The photo is the right foot. The main button is TOE, the secondary BALL, and the side buttons are LEFT and RIGHT.
+- The right foot's trackball and 24-LED ring were an early prototype and are no longer used, so they aren't drawn. The firmware and readme still describe them.
+
+Today they're two little four-square crosses (TOE / L / R / BALL) tucked under the keyboard. They show no indicators, the shape is nothing like the real pedal, and they appear only in an app profile.
+
+## Goals
+
+1. Realistic and accurate, still 8-bit: the true geometry, drawn on a pixel grid in the look's palette.
+2. Black out the screens.
+3. The pedals become a panel of their own, drawn as faithfully as the keyboard.
+4. Two panels: the keyboard on top and the pedals underneath, each a separate device.
+5. Devices can be swapped: mk22 now, mk23 later, and mk2, mk3 or mk4 pedals, picked from a list in config. Picking is the later phase.
+
+## Design decisions to make
+
+### A. How "8-bit" is drawn
+
+**Recommendation: real geometry on a pixel grid.** Draw each part's true shape into a low-resolution bitmap, about 1 art pixel per 2 mm. The bitmap gets the look's palette plus the LED colours, with antialiasing off. It is then scaled up nearest-neighbour. Labels are drawn on top at full resolution in VT323, so they stay legible. The look comes from the pixels, not from simplified shapes, which keeps it accurate. In the System look the same paths are drawn smooth.
+
+The alternative is hand-drawn sprites per part. That's more charm and much more work per device, and it fights the "swap the board" goal.
+
+### B. Keycaps
+
+Draw the caps dark, with the key's LED colour as a bar along the top edge, as on the real board. The legend goes in the look's text colour. An unlit key gets no bar.
+
+A profile's "set by this profile" state needs its own mark, since a full colour fill would now mean nothing. Options:
+
+- a corner notch in the accent colour;
+- the legend in the accent colour (and faint when the key isn't set, as today).
+
+**Decided (2026-12-17): A**, dark caps with an LED bar. B, today's full fill, was the alternative in the mockups.
+
+### C. The screens
+
+The screens go to their true size and position, as black glass with the bezel outline and nothing on them. The layer's or profile's name moves to the keyboard panel's title bar ("mk22 · QWERTY" / "mk22 · APP: Chrome"). That's where the name of whatever is being edited belongs anyway.
+
+`drawScreen` stays in git history if we ever want the live screen back.
+
+### D. Device definitions (the "swappable" part)
+
+Each device gets a definition file holding everything the board view and the slot tables need. Today that information is spread over four places:
+
+- `BoardGeometry` (geometry);
+- `buildParts` (index maths);
+- `editorSlots` in `macos/Profiles.swift` (slot names);
+- `key_slot`, `ENCODERS` and `PEDAL_SLOTS` in `src/profiles/mod.rs` (slot ids).
+
+```jsonc
+// devices/arcboard_mk22.json (sketch)
+{
+  "id": "arcboard_mk22", "name": "ArcBoard mk22", "kind": "keyboard",
+  "units": "render-px", "mirror": "left",          // define the right half, the left is its mirror
+  "halves": [{ "side": "right", "outline": [[560,150], ...] }],
+  "parts": [
+    { "kind": "key", "layout": 6, "led": 6, "slot": "R_R1_C1", "at": [577,262], "size": [98,98] },
+    { "kind": "thumb", "layout": 53, "led": 53, "slot": "R_THUMB_1", "at": [700,768], "size": [82,128], "rot": -12 },
+    { "kind": "paddle", "layout": 61, "slot": "R_PADDLE_1", ... },
+    { "kind": "dpad", "layout": [69,73], "leds": [4,7,6,5], ... },
+    { "kind": "wheel", "encoder": 3, "slot": "R_TOP_LOWER", ... },
+    { "kind": "ring", "encoder": 5, "slot": "R_RING", "arc": [36,228], "radii": [267,325] },
+    { "kind": "screen", "rect": [303,350,182,230] },          // decoration: drawn, not clickable
+    { "kind": "fins", "count": 4, "led": "layer", ... },       // lit in the layer colour
+    { "kind": "trackball", ... }, { "kind": "shell", ... }
+  ]
+}
+```
+
+```jsonc
+// devices/arcpedals_mk2.json (sketch)
+{
+  "id": "arcpedals_mk2", "name": "ArcPedals mk2", "kind": "pedals",
+  "halves": [{ "side": "left" }, { "side": "right", "extra": ["trackball", "ring24"] }],
+  "parts": [
+    { "kind": "pedal", "role": "main",      "slot": "PEDAL_R_TOE",   "led": 1, ... },
+    { "kind": "pedal", "role": "secondary", "slot": "PEDAL_R_BALL",  "led": 2, ... },
+    { "kind": "side",  "slot": "PEDAL_R_LEFT",  "led": 0, ... },
+    { "kind": "side",  "slot": "PEDAL_R_RIGHT", "led": 3, ... },
+    { "kind": "indicator", "leds": [4,5,6,7], "colour": "layer-or-profile" }, ...
+  ]
+}
+```
+
+- **Where they live:** a `devices/` folder in this repo, copied into the app bundle by `install.sh`. A copy in the config folder overrides the bundled one, so a new board can be tried without a rebuild. A test checks each file's `layout` and `led` indexes against that board's `keyboard.json` in the firmware repo, as `key_slot` is tested today.
+- **Later, optional:** the keyboard carries its own definition on its SPI flash, pulled like `layers-factory.json`, so plugging in an mk23 brings its drawing with it. The pedals have no file system, so they'd stay bundled.
+- **One renderer:** `DeviceBoardView` draws any definition and replaces both `LayerBoardView`'s drawing and `BoardView`. Hit testing, focus (`BoardFocus.swift`), popovers and accessibility move over unchanged, keyed by `slot` / `BoardTarget` as now.
+
+### E. Picking the devices
+
+- **Settings:** "Keyboard: ArcBoard mk22 ▾" and "Pedals: ArcPedals mk2 ▾ / None", listing the definitions found.
+- **Detection:** the default comes from what's plugged in. Each device answers `_IDENT`. Adding a model id to the reply, or matching on the USB product string the host already logs as `<name>: connected`, picks the definition automatically. The setting then only overrides it. I recommend the USB product string first: no firmware change.
+- **Profiles across a swap:** a profile keeps slots its device doesn't have. The editor lists them as "not on this device" instead of dropping them, so moving back to mk2 pedals loses nothing.
+
+## Mockups (2026-12-16)
+
+These are offscreen renders made with the app's own `BoardGeometry`, the real QWERTY layer from `layers.json` and the firmware's colour names. Everything except the labels is drawn on a pixel grid (1 art pixel = 6 render pixels, about 1 mm) and scaled up 3x without smoothing.
+
+The pedal panel uses the pedals' `_SCROLL` layer from their readme, in made-up LED colours, since the app has no pedal keymap yet.
+
+Style A is kept as the reference for phases 1 and 2: `docs/board/mockups/style-a-8bit-dark.png` and `style-a-8bit-light.png`. The B mockups weren't kept.
+
+What the mockups already show:
+
+- **Ring LEDs:** the ring and wheels show a layer's own encoder LED. A ring left `___t___` falls back to `config.h`'s colour. Orange is assumed here, so this needs reading from `config.h`.
+- **Fins:** they take `LAYER_QWERTY_COLOUR`, which is `BACKGROUND_SILVER`, so they come out near-white on QWERTY, as on the board.
+- **Dpad:** there's no room for its direction labels on the round cap. They'd go in the tooltip and popover, with the lit arrows on the cap.
+- **Top encoder labels:** they sit over the blacked-out screen, the one free dark area next to the encoders.
+
+## Phases
+
+Each phase ends in a working app, checked by an offscreen render (below) and by you on screen.
+
+### Phase 0: groundwork (app only, no visible change)
+
+**Status: done 2026-12-17.** `./pipeline.sh render [baseline]` builds `tools/render-board`, renders 16 images (base QWERTY, base NAV over QWERTY, an app profile, and the pedals; System and 8-bit, light and dark) from fixtures in `tools/render-board/fixtures` and a fixed clock, and compares them with the baseline pixel for pixel. Two renders of the same code match. A changed image is reported with its pixel count and a diff image.
+
+It's a separate tool built from `macos/*.swift`, not a `--render-board` flag in the app as planned below: it renders the working tree without a deploy. The app's one change is `LayerBoardView.now`, the slave screen's clock, which the tool fixes. The plan is also in the firmware's `menu-bar-app-redesign.md`.
+
+What was planned:
+
+
+- An offscreen render check, `--render-board <out-dir>` in `macos/main.swift`. It draws the board (a base layer, an app profile, each look, light and dark) to PNGs. Add `pipeline.sh render`, so every later phase can be compared before and after without taking your screen. I've already prototyped this outside the repo to get today's render.
+- Write this plan into the firmware's `menu-bar-app-redesign.md` as its next step, and add the ideas to `improvements.md`.
+
+### Phase 1: the keyboard, realistic 8-bit (app only)
+
+Each item is a separate change, rendered and checked in turn:
+
+1. Black out the screens at true size. The layer or profile name goes to the panel's title bar.
+2. The shell outline: one body per half, taken from the render, around the keywell, fins, encoders, screen and ring.
+3. The fins, lit in the layer colour (the APP layer: the profile's colour).
+4. Keycaps: dark caps, LED bars and the profile mark (decision B), compared side by side before it's settled.
+5. The encoders lit in their own colour: the ring as a glowing arc, the wheels as lit cylinders.
+6. The dpad as one cap on the trackball, with its four LED arrows.
+7. True thumb sizes.
+8. The pixel grid (decision A). It's last, so items 1-7 can be judged without it.
+
+Geometry stays in `BoardGeometry` for now. Re-measure against the render (`docs/board/mk22-right-top-view.png`) for the shell and the fins.
+
+### Phase 2: pedals first class (app only)
+
+- Two panels: the keyboard on top, the pedals underneath. Each has a title bar (device name and what's shown) and sizes to its own aspect ratio, and the window splits the height between them.
+- The mk2 pedals drawn from the photo, per foot:
+  - the base plate and heel cup;
+  - the main and secondary buttons;
+  - the two side buttons on the rails;
+  - the four indicator LEDs on the rail corners;
+  - on the right foot, the trackball and its 24-LED ring.
+- The pedals use the same pixel renderer, so they match the keyboard.
+- In an app profile: every pedal clickable as today, with its LED bar, the indicators and the ring in the profile's colour.
+- In a base layer: shown read-only until phase 2b.
+- Add a top-down render or photo of each foot to `docs/board/` to measure from. The annotated right-foot photo is the start.
+
+### Phase 2b: pedal base layers (pedal firmware, host, app)
+
+Base layers edit the pedals too, which needs the pedals to run their layers from a JSON file instead of `keymap.c`, as the mk22 did in 5.18.0 (`layers-on-keyboard.md`).
+
+The pedals have no host-visible file storage today: `_IDENT` lists no `files` feature. So the first question is how a layer file reaches them. There are two ways:
+
+- (a) A small `_LAYERS`-style packet set that writes a compiled `layers.bin` into the RP2040's flash.
+- (b) The keyboard, which already syncs files, forwards them. That would tie the pedals to the mk22.
+
+**Decided (2026-12-17): (a)**, the pedals' own way. The steps:
+
+1. A `layers.json` for the pedals in their keymap folder, generated from `keymap.c` the way `gen-layers.py` does it for the mk22.
+2. The pedals take a compiled layer file over raw HID, check it and keep it in flash, with the compiled layers as the fallback.
+3. The host builds and sends it, as `layers_task` does for the keyboard, and reports it in `layers-status.json` per device.
+4. The app edits pedal cells in the pedal panel, through the same popovers as the keyboard's.
+
+This is a firmware design first: it gets its own doc in the pedals' folder before any code.
+
+### Phase 3: device definitions (app, then host)
+
+- **3a:** move the mk22's `BoardGeometry` and index maths, and the mk2's pedal geometry, into `devices/*.json`. `DeviceBoardView` draws from them. The check: the phase 2 render, pixel for pixel.
+- **3b:** derive `editorSlots`' device part from the definitions. Keep the Rust tables as they are, but test them against the definitions, so the three can't drift. Making the host read the definitions at runtime waits for a device that needs it.
+
+### Phase 4: choosing devices (app, host, maybe firmware)
+
+- The Settings pickers, detection by USB product string, and "not on this device" slots in the editor.
+- Other pedal versions exist (mk1, mk3), and the definition format must not assume four pedals a foot. Future pedals will have fewer buttons, so the 16-slot pedal range (`0xE0`-`0xEF`) is enough. No mk3 definition is planned.
+
+### Phase 5 (future)
+
+- An mk4 pedals definition, and mk23 when it exists.
+- The keyboard ships its own definition on its flash.
+
+## Answers (2026-12-16 and 2026-12-17)
+
+1. **Pedal mapping:** main is TOE, secondary is BALL, and the photo is the right foot. The trackball and its ring are retired.
+2. **Keycaps:** style A, dark caps with an LED bar (2026-12-17).
+3. **Base layers:** they include the pedals, which needs pedal firmware that runs its layers from JSON (phase 2b).
+4. **Palm rest and wing:** drawn in full and cut off by the panel's edges.
+5. **mk3 pedals:** won't be used again. More pedal versions exist, and future ones will have fewer buttons.
+
+6. **Pedal layer file:** the pedals get their own way, a raw HID transfer (phase 2b, option a) (2026-12-17).
+7. **The retired trackball:** marked retired in the pedals' `CLAUDE.md`, `readme.md`, `improvements.md` (moved to Tried and removed) and `wont-do.md` (the flick-up idea) (2026-12-17). Its firmware code (`pointing.c`, the ring's LEDs) is still there.
+
+## Open questions
+
+None yet. Phase 0 is next.

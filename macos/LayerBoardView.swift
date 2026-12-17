@@ -83,6 +83,8 @@ final class LayerBoardView: NSView {
     var changed: ((BoardTarget) -> Bool)? { didSet { needsDisplay = true } }
     /// The base layer part whose editor is open (its name), outlined until it closes.
     var openPart: String? { didSet { needsDisplay = true } }
+    /// The time the slave's screen shows; tools/render-board fixes it so its renders compare.
+    static var now: () -> Date = Date.init
     /// App mode: the part the keyboard moves between (BoardFocus.swift), outlined while the board has the focus.
     private var focused: Int? { didSet { if focused != oldValue { needsDisplay = true } } }
 
@@ -365,7 +367,7 @@ final class LayerBoardView: NSView {
             let font = NSFont(name: "AvenirNext-Bold", size: 70 * k) ?? .boldSystemFont(ofSize: 60 * k)
             let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white, .strokeColor: NSColor.black,
                                                              .strokeWidth: -4]
-            let text = formatter.string(from: Date()) as NSString
+            let text = formatter.string(from: Self.now()) as NSString
             let size = text.size(withAttributes: attributes)
             let panel = r(0, 99, 240, 131)
             text.draw(at: NSPoint(x: panel.midX - size.width / 2, y: panel.midY - size.height / 2), withAttributes: attributes)

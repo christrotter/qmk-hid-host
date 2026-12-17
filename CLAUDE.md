@@ -25,6 +25,7 @@ Use `./pipeline.sh` rather than running `cargo`, `install.sh` or `launchctl` by 
 | `verify` | focuses Finder, an app with a profile colour, Finder, and checks WLED's layer segment follows; refocuses the user's app | the layer path end to end: AppSense -> profile push -> keyboard -> `_WLED` -> WLED |
 | `rollback` | reinstalls the previous binary (`.prev`), swapping it with the current one | |
 | `logs [N]` | last N lines of `~/Library/Logs/qmk-hid-host.log` | |
+| `render [baseline]` | builds `tools/render-board` from `macos/*.swift` and draws the board views offscreen (base layers, an app profile, the pedals; each look, light and dark) to `target/pipeline/render/current`, then compares them with `render/baseline` pixel for pixel, with diff images in `render/diff`; `baseline` saves this render as the baseline | how a change to the board looks, before and after, without the user's screen |
 
 The flow for a change: `check`, `test`, `deploy`, then `status` and `verify`. If `verify` or `status` fails after a deploy, run `rollback`, confirm with `status` and `verify` that the old build works, and report what failed; don't redeploy on a guess.
 
@@ -32,6 +33,7 @@ The flow for a change: `check`, `test`, `deploy`, then `status` and `verify`. If
 - `verify` takes the user's screen for about 2s. It needs the keyboard connected and awake (WLED not asleep), Finder without a profile, and a running app other than Chrome with a profile colour. Run it after a deploy that touches packets, AppSense, profiles or the WLED calls, not on every change.
 - `verify` passing still isn't the user's confirmation for a behaviour issue (see "Fixing issues"). It doesn't cover the mouse segment, WLED sleep, the APPSENSE cell or the keyboard's display. Say which of those a change touches and ask the user to check them.
 - `status` splits the log into runs at `host: started` (logged by `main.rs`). The keyboard lines it reads (`<name>: connected` / `disconnected`) are also parsed by the menu-bar app (`macos/Core.swift`), so don't reword them. WLED call failures read `wled: call failed ...`.
+- `render` draws from fixed fixtures (`tools/render-board/fixtures`: the firmware's `layers.json` and the keyboard's `layer-names.json`, copied 2026-12-17) and a fixed clock (`LayerBoardView.now`), never the config folder or the app's settings, so a difference is the code's. Take `render baseline` before a board change and `render` after it; a difference is reported, not a failure. Looking at the images is still the check.
 - Each deploy moves the current binary to `.prev`. A test of a deliberately broken build should be followed by two deploys, so `.prev` isn't the broken one.
 
 ## Data flow
