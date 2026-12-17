@@ -1,6 +1,6 @@
 # Board view overhaul: realistic 8-bit, pedals first class, swappable devices
 
-Status: proposal, 2026-12-16. Your answers to the first round of questions are folded in. Nothing built yet, apart from the mockups below.
+Status: phases 0-4 built and checked by the user, 2026-12-17 (phase 2b, the pedals' layers, in the pedals' `layers-on-pedals.md`). Phase 5 waits for a device that needs it. Proposed 2026-12-16; the sections below are the design as it was decided, with what was built under each phase.
 
 What this changes: the Keyboard tab's board (`macos/LayerBoardView.swift`, used both for a base layer and as an app profile's Board view) and the pedals under it (`macos/BoardView.swift`).
 
