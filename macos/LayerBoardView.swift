@@ -416,22 +416,84 @@ final class LayerBoardView: NSView {
         text.draw(at: NSPoint(x: bar.minX + 16 * scale, y: bar.midY - height / 2), withAttributes: attributes)
     }
 
+    /// A key's cap, as on the board: dark, its led showing through as a bar along the top edge, the legend under it.
+    /// An app profile's slot that it sets has a notch in the accent colour in the top corner and a bright legend.
+    private struct Cap {
+        let body, edge, face, legend, faint: NSColor
+        /// The notch and the hover outline: a light look's accent and highlight are near-black, lost on a dark cap.
+        let accent, hover: NSColor
+    }
+
+    private var cap: Cap {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let black = Theme.windowBackground.blended(withFraction: 0.85, of: .black) ?? .black
+        let body = black.blended(withFraction: 0.08, of: Theme.text) ?? black
+        let legend = dark ? Theme.text : (Theme.windowBackground.blended(withFraction: 0.6, of: .white) ?? .white)
+        return Cap(body: body, edge: black.blended(withFraction: 0.5, of: Theme.text) ?? Theme.line,
+                   face: body.blended(withFraction: 0.06, of: legend) ?? body, legend: legend,
+                   faint: legend.blended(withFraction: 0.55, of: body) ?? Theme.faintText,
+                   accent: dark ? Theme.accent : Theme.overridden, hover: dark ? Theme.highlight : Theme.overridden)
+    }
+
+    private func drawCap(_ part: Part, look: Look, outline: NSBezierPath, hovered: Bool) {
+        let cap = self.cap, e = part.element
+        cap.body.setFill()
+        outline.fill()
+        (hovered ? cap.hover : cap.edge).setStroke()
+        outline.lineWidth = hovered ? 2.5 : 1
+        outline.stroke()
+        NSGraphicsContext.saveGraphicsState()
+        (transform(e, left: part.left) as NSAffineTransform).concat()
+        let w = e.size.width, h = e.size.height
+        // the top face, inset from the cap's sides
+        cap.face.setFill()
+        NSBezierPath(roundedRect: NSRect(x: -w / 2 + 11, y: -h / 2 + 11, width: w - 22, height: h - 24), xRadius: 8, yRadius: 8).fill()
+        let barred = look.led != nil && h > 60 // the paddles have no led
+        if let led = look.led, barred {
+            let bar = NSRect(x: -w / 4, y: -h / 2 + 15, width: w / 2, height: 12)
+            led.withAlphaComponent(0.35).setFill()
+            NSBezierPath(roundedRect: bar.insetBy(dx: -6, dy: -5), xRadius: 6, yRadius: 6).fill()
+            led.setFill()
+            NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3).fill()
+        }
+        let marked = appMode && (look.set || look.led != nil)
+        if marked {
+            let notch = NSBezierPath()
+            notch.move(to: NSPoint(x: -w / 2 + 4, y: -h / 2 + 4))
+            notch.line(to: NSPoint(x: -w / 2 + 34, y: -h / 2 + 4))
+            notch.line(to: NSPoint(x: -w / 2 + 4, y: -h / 2 + 34))
+            notch.close()
+            cap.accent.setFill()
+            notch.fill()
+        }
+        let ink = look.faint || (appMode && !marked) ? cap.faint : cap.legend
+        let top: CGFloat = barred || h > 60 ? 30 : 3
+        drawText(look.label, in: NSRect(x: -w / 2 + 5, y: -h / 2 + top, width: w - 10, height: h - top - 6), colour: ink, size: 11 / scale)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     private func draw(_ part: Part, hovered: Bool) {
         let outline = path(part)
         let look = appearance(of: part)
+        let isKey: Bool
+        if case .key = part.kind { isKey = true } else { isKey = false }
         let fill = look.led ?? (look.set ? Theme.overridden : Theme.panelBackground)
-        fill.setFill()
-        outline.fill()
-        (hovered ? Theme.highlight : Theme.line).setStroke()
-        outline.lineWidth = hovered ? 2.5 : 1
-        outline.stroke()
+        if isKey {
+            drawCap(part, look: look, outline: outline, hovered: hovered)
+        } else {
+            fill.setFill()
+            outline.fill()
+            (hovered ? Theme.highlight : Theme.line).setStroke()
+            outline.lineWidth = hovered ? 2.5 : 1
+            outline.stroke()
+        }
         if !appMode, changed?(target(part)) == true {
             // a dot in the part's top corner: changed from the factory layer
             NSGraphicsContext.saveGraphicsState()
             (transform(part.element, left: part.left) as NSAffineTransform).concat()
             let e = part.element, r = 4 / scale
             let dot = NSRect(x: e.size.width / 2 - 3 * r, y: -e.size.height / 2 + r, width: 2 * r, height: 2 * r)
-            Theme.accent.setFill()
+            (isKey ? cap.accent : Theme.accent).setFill() // a light look's accent is lost on a dark cap
             (Theme.isPixel ? NSBezierPath(rect: dot) : NSBezierPath(ovalIn: dot)).fill()
             Theme.line.setStroke()
             let ring = Theme.isPixel ? NSBezierPath(rect: dot) : NSBezierPath(ovalIn: dot)
@@ -444,6 +506,8 @@ final class LayerBoardView: NSView {
         switch part.kind {
         case .ring:
             break // drawRingLabel, after everything
+        case .key:
+            break // drawCap
         case .wheel:
             // along the wheel, read bottom to top
             NSGraphicsContext.saveGraphicsState()

@@ -78,6 +78,16 @@ func render(fixtures: URL, out: URL) {
                 board.colours = colours
                 board.below = bottom
                 board.shown = layer
+                if name == "base-nav" {
+                    // a few parts changed from the factory layer, for their dots: keys, a dpad button, an encoder
+                    board.changed = { target in
+                        switch target {
+                        case .key(let index, _): return index % 7 == 0
+                        case .dpad(let index, _): return index == 66
+                        case .encoder(let e): return e == 4
+                        }
+                    }
+                }
                 png(board, size: boardSize, appearance: appearance, to: out.appendingPathComponent("board-\(name)-\(suffix)"))
                 count += 1
             }
