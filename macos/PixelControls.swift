@@ -153,10 +153,22 @@ final class ThemedButton: NSButton {
         }
         let ink = isEnabled ? Theme.text : Theme.faintText
         let primary = (isPrimary || keyEquivalent == "\r") && isEnabled
-        let pressed = isHighlighted
+        let pressed = isHighlighted || state == .on // an on/off button (Record) shows on as pressed
         let fill = pressed ? ink : primary ? Theme.accent : Theme.panelBackground
         let box = drawPixelBox(in: self, fill: fill, ink: ink, shadow: !pressed)
         let colour = pressed ? Theme.panelBackground : primary ? Theme.onAccent : ink
+        // an icon with no title (the key editor's Record and Transparent): the icon in the text's colour
+        if pixelTitle == nil, title.isEmpty, let image {
+            let tinted = NSImage(size: image.size, flipped: false) { r in
+                image.draw(in: r)
+                colour.set()
+                r.fill(using: .sourceAtop)
+                return true
+            }
+            tinted.draw(in: NSRect(x: (box.midX - image.size.width / 2).rounded(), y: (box.midY - image.size.height / 2).rounded(),
+                                   width: image.size.width, height: image.size.height))
+            return
+        }
         guard wantsAttention, isEnabled else { return drawCentred(shownTitle, in: box, colour: colour) }
         // asking: white with a black outline, a point wide all round, and bold by drawing it twice a point apart, as
         // the pixel font has no bold

@@ -8,45 +8,10 @@ import AppKit
 private struct Row {
     let slot: Slot
     let direction: String? // "ccw" or "cw" for an encoder, nil for a key
-    let action = ThemedPopUpButton()
-    let led = ThemedPopUpButton()
-    let record = ThemedButton(title: "Record", target: nil, action: nil)
     var recorded: Keystroke?
-    var current: String? // a keycode that isn't one of the menu's own: the profile's, or a QMK one picked or typed
+    var current: String? // a keycode that isn't one of the app's own: the profile's, or a QMK one picked or typed
     var selection: String? // the keycode chosen, nil to keep the base function
-}
-
-/// A QMK keycode picked from a row's submenu; a function (MO(layer)) opens the typing field to fill in its arguments.
-private final class QMKPick: NSObject {
-    let row: Int
-    let keycode: String
-    init(row: Int, keycode: String) { self.row = row; self.keycode = keycode }
-}
-
-/// One docs section's submenu, filled when it first opens, so rebuilding every row's menu stays quick.
-private final class QMKSectionMenu: NSObject, NSMenuDelegate {
-    let row: Int
-    let entries: [(keycode: String, description: String)]
-    weak var target: AnyObject?
-    let action: Selector
-    init(row: Int, entries: [(keycode: String, description: String)], target: AnyObject, action: Selector) {
-        self.row = row
-        self.entries = entries
-        self.target = target
-        self.action = action
-    }
-
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu.items.isEmpty else { return }
-        for e in entries {
-            let function = e.keycode.contains("(")
-            let it = NSMenuItem(title: "\(e.keycode)\(function ? "…" : "")    \(shortened(e.description))", action: action, keyEquivalent: "")
-            it.target = target
-            it.representedObject = QMKPick(row: row, keycode: e.keycode)
-            it.toolTip = e.description
-            menu.addItem(it)
-        }
-    }
+    var led: Any? // its colour: a QMK name or [hue, sat]; nil for none
 }
 
 private func shortened(_ text: String) -> String { text.count > 70 ? text.prefix(69) + "…" : text }
@@ -55,215 +20,6 @@ private func shortened(_ text: String) -> String { text.count > 70 ? text.prefix
 private let qmkDescriptions: [String: String] = Dictionary(
     qmkKeycodeSections.flatMap { $0.entries.map { ($0.keycode, $0.description) } }, uniquingKeysWith: { a, _ in a })
 
-/// Something a slot can do, as the keycode search lists it: an app's menu shortcut, one of the keyboard's own keycodes,
-/// a pedal's, or a QMK keycode. A function (MO(layer)) fills the field instead, to type its arguments.
-struct KeycodeCandidate {
-    let keycode: String
-    let title: String  // what's shown first: the menu item, or the keycode
-    let detail: String // after it: the keystroke and menu, or the keycode's description
-
-    /// How well it matches a search, lower first; nil when it doesn't. The keycode counts with or without its KC_.
-    func rank(_ query: String) -> Int? {
-        let k = keycode.lowercased(), bare = k.hasPrefix("kc_") ? String(k.dropFirst(3)) : k
-        let t = title.lowercased(), d = detail.lowercased()
-        func wordStarts(_ text: String) -> Bool {
-            text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { $0.hasPrefix(query) }
-        }
-        if k == query || bare == query { return 0 }
-        if k.hasPrefix(query) || bare.hasPrefix(query) { return 1 }
-        if t != k && wordStarts(t) { return 2 } // a menu item: "copy" finds Edit > Copy
-        if k.contains(query) { return 3 }
-        if wordStarts(d) { return 4 }
-        if t.contains(query) || d.contains(query) { return 5 }
-        return nil
-    }
-}
-
-/// The search a slot's keycode is picked or typed in, under its row's menu: typing lists what matches, best first,
-/// ↑ and ↓ move through the list and Return picks; text that isn't in the list is checked as the host would read it.
-final class KeycodeEntry: NSViewController, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    let field = NSTextField()
-    let message = NSTextField(wrappingLabelWithString: "")
-    var candidates: [KeycodeCandidate] = []
-    var check: ((String) -> String?)? // a problem with the text, or nil
-    var done: ((String) -> Void)?
-    weak var popover: NSPopover?
-    private let table = NSTableView()
-    private var shown: [KeycodeCandidate] = []
-    private static let rowHeight: CGFloat = 24, maxShown = 60
-
-    override func loadView() {
-        let hint = NSTextField(wrappingLabelWithString: "Search by keycode, key or menu item, or type any QMK keycode, e.g. KC_F13, MO(3), LT(2, KC_SPC), MT(MOD_LCTL, KC_ESC).")
-        hint.textColor = Theme.secondaryText
-        hint.font = Theme.label
-        message.textColor = Theme.problem
-        message.font = Theme.label
-        field.font = Theme.field
-        field.placeholderString = "Search"
-        field.delegate = self
-        field.target = self
-        field.action = #selector(ok)
-        field.widthAnchor.constraint(equalToConstant: 460).isActive = true
-        let column = NSTableColumn(identifier: .init("keycode"))
-        table.addTableColumn(column)
-        table.headerView = nil
-        table.rowHeight = Self.rowHeight
-        table.intercellSpacing = .zero
-        table.dataSource = self
-        table.delegate = self
-        table.target = self
-        table.doubleAction = #selector(ok)
-        table.refusesFirstResponder = true // the field keeps the keys; ↑ and ↓ move the list from there
-        table.backgroundColor = Theme.isPixel ? Theme.panelBackground : .controlBackgroundColor
-        let scroll = NSScrollView()
-        scroll.documentView = table
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .lineBorder
-        scroll.heightAnchor.constraint(equalToConstant: Self.rowHeight * 9 + 2).isActive = true
-        let link = ThemedButton(title: "QMK's keycode list", target: self, action: #selector(openDocs))
-        link.bezelStyle = .inline
-        let okButton = ThemedButton(title: "OK", target: self, action: #selector(ok))
-        okButton.keyEquivalent = "\r"
-        let buttons = NSStackView(views: [link, NSView(), ThemedButton(title: "Cancel", target: self, action: #selector(cancel)), okButton])
-        let stack = NSStackView(views: [hint, field, scroll, message, buttons])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
-        for v in [hint, scroll, message, buttons] { v.widthAnchor.constraint(equalTo: field.widthAnchor).isActive = true }
-        view = ThemedBackground(stack)
-    }
-
-    /// Puts text in the field and lists what matches it; a function's placeholder arguments (MO(layer)) are selected,
-    /// ready to type over.
-    func fill(_ text: String) {
-        field.stringValue = text
-        search()
-        guard let open = text.firstIndex(of: "("), text.hasSuffix(")") else { return }
-        let start = text.distance(from: text.startIndex, to: open) + 1
-        field.currentEditor()?.selectedRange = NSRange(location: start, length: text.count - start - 1)
-    }
-
-    /// Lists the candidates matching the field, best first, and selects the best, so Return takes it; with nothing
-    /// typed, all of them in their own order (the app's menus first) and none selected.
-    private func search() {
-        let query = field.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
-        if query.isEmpty {
-            shown = Array(candidates.prefix(Self.maxShown))
-        } else {
-            shown = candidates.enumerated()
-                .compactMap { i, c in c.rank(query).map { (rank: $0, length: c.keycode.count, order: i, c: c) } }
-                .sorted { ($0.rank, $0.length, $0.order) < ($1.rank, $1.length, $1.order) }
-                .prefix(Self.maxShown).map(\.c)
-        }
-        table.reloadData()
-        // typed text that's a keycode function of its own (MO(3)) is taken as typed
-        let typedFunction = query.contains("(") && check?(field.stringValue) == nil
-        if query.isEmpty || shown.isEmpty || typedFunction {
-            table.deselectAll(nil)
-        } else {
-            table.selectRowIndexes([0], byExtendingSelection: false)
-            table.scrollRowToVisible(0)
-        }
-    }
-
-    func controlTextDidChange(_ obj: Notification) {
-        message.stringValue = ""
-        search()
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        let step: Int
-        switch selector {
-        case #selector(NSResponder.moveDown(_:)): step = 1
-        case #selector(NSResponder.moveUp(_:)): step = -1
-        default: return false
-        }
-        guard !shown.isEmpty else { return true }
-        let row = table.selectedRow < 0 ? (step > 0 ? 0 : shown.count - 1) : max(0, min(shown.count - 1, table.selectedRow + step))
-        table.selectRowIndexes([row], byExtendingSelection: false)
-        table.scrollRowToVisible(row)
-        return true
-    }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let c = shown[row]
-        let selected = tableView.selectedRow == row
-        let text = NSMutableAttributedString(string: c.title + (c.keycode.contains("(") ? "…" : ""), attributes: [
-            .font: Theme.field, .foregroundColor: selected ? Theme.onSelection : Theme.text])
-        if !c.detail.isEmpty {
-            text.append(NSAttributedString(string: "    " + c.detail, attributes: [
-                .font: Theme.label, .foregroundColor: selected ? Theme.onSelection : Theme.secondaryText]))
-        }
-        let label = NSTextField(labelWithAttributedString: text)
-        label.lineBreakMode = .byTruncatingTail
-        label.maximumNumberOfLines = 1
-        label.cell?.usesSingleLineMode = true
-        label.cell?.truncatesLastVisibleLine = true
-        label.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        label.toolTip = c.title == c.keycode ? c.detail : "\(c.keycode)    \(c.detail)"
-        let cell = NSTableCellView()
-        cell.addSubview(label)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -6),
-            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-        ])
-        return cell
-    }
-
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { KeycodeRowView() }
-
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        // the rows' text colours follow the selection
-        table.reloadData(forRowIndexes: IndexSet(integersIn: 0..<shown.count), columnIndexes: [0])
-    }
-
-    @objc private func ok() {
-        let row = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
-        if row >= 0, row < shown.count {
-            let c = shown[row]
-            if c.keycode.contains("(") && field.stringValue != c.keycode {
-                fill(c.keycode) // its arguments are still to be typed
-                return
-            }
-            if check?(c.keycode) == nil {
-                done?(c.keycode)
-                popover?.close()
-                return
-            }
-        }
-        let text = field.stringValue.trimmingCharacters(in: .whitespaces)
-        if let problem = check?(text) {
-            message.stringValue = problem
-            return
-        }
-        done?(text)
-        popover?.close()
-    }
-
-    @objc private func cancel() { popover?.close() }
-
-    @objc private func openDocs() {
-        if let url = URL(string: "https://docs.qmk.fm/keycodes") { NSWorkspace.shared.open(url) }
-    }
-}
-
-/// The search's row: in an 8-bit look the selection is a block of the palette's selection colour.
-private final class KeycodeRowView: NSTableRowView {
-    override func drawSelection(in dirtyRect: NSRect) {
-        guard Theme.isPixel else { return super.drawSelection(in: dirtyRect) }
-        Theme.selection.setFill()
-        bounds.fill()
-    }
-
-    override var isEmphasized: Bool {
-        get { true } // the field has the focus, not the table, but the selection is what Return takes
-        set {}
-    }
-}
 
 /// Whether a profile's matches name an app (bundle id or name); a profile with only domains is a site.
 func appMatches(_ profile: [String: Any]) -> [[String: String]] {
@@ -295,7 +51,7 @@ func cacheKey(for profile: [String: Any]) -> String? {
     return domainMatches(profile).isEmpty ? nil : chromeBundleId
 }
 
-final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
+final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     let originalName: String
     let draft: Bool
     private(set) var match: [[String: String]]
@@ -303,23 +59,18 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private let file: ProfilesFile
     private var baseline: (String, NSDictionary) = ("", [:])
     private var rows: [Row] = []
-    // each encoder's own colour, its leds while it isn't turning (the turn colours are on its two rows), by slot name
-    private var stillLeds: [String: NSPopUpButton] = [:]
+    // each encoder's own colour, its leds while it isn't turning (the turn colours are on its two rows), by slot name;
+    // a QMK name or [hue, sat], absent for none
+    private var stillLeds: [String: Any] = [:]
+    private let encoders = Set(editorSlots.filter(\.encoder).map(\.name))
     private var shortcuts: [MenuShortcut] = []
     private let custom: [String: Int]
-    private var recordingRow: Int?
-    private var keyMonitor: Any?
-    private var heldModifier: Int? // a modifier pressed while recording, recorded on its own if it's let go first
-    private var sectionMenus: [QMKSectionMenu] = [] // the submenus' delegates, which NSMenu doesn't keep
-    private var entryPopover: NSPopover?
     private var colourPopover: NSPopover?
     private var colourShown: [ObjectIdentifier: Int] = [:] // each colour popup's choice, for Custom… to put back
     private var themeObserver: NSObjectProtocol?
-    private var menuObservers: [NSObjectProtocol] = []
 
     // the controls: the board (the whole keyboard, true to life, and the pedals under it); a click opens that control's
-    // editor in a popover. Each control's popups and Record button live in listGrid, which isn't shown (it was the List
-    // view until 2026-12-12): the popover borrows them and gives them back when it closes
+    // editor (KeyEditor) in a popover, which shows and changes the rows through KeyEditorSource
     private let keyboardBoard = DeviceBoardView(device: Devices.keyboard)
     private let board = DeviceBoardView(device: Devices.pedals) // the pedals
     private lazy var boards = NSStackView(views: [keyboardBoard, board, elsewhere])
@@ -332,18 +83,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         set {
             keyboardBoard.below = newValue
             updateNote()
-            rebuildActionMenus() // their Keep items name it
+            slotEditor.reload() // its Transparent names it
         }
     }
-    /// Rows whose action menu is built in full: a slot's, once its popover has opened. The rest hold only Keep and
-    /// the current choice, so a form with every key's rows stays quick to make (each full menu lists every shortcut).
-    private var fullMenus: Set<Int> = []
-    private let listGrid = NSGridView(views: [])
-    private var headings: [NSTextField] = []
     private var labels: [NSTextField] = [] // labels and messages in the label font, set again when the look changes
-    private var slotPopover: NSPopover?
-    private var popoverGrid: NSGridView?
-    private var borrowed: [(cell: NSGridCell, view: NSView)] = []
+    /// The open slot's editor, and the slot.
+    private let slotEditor = KeyEditor()
+    private var openSlotName: String?
     /// A ring's name on the board ("volume"), in its popover; "ring encoder" when it has none.
     private var ringNames: [String: NSTextField] = [:]
     private static let ringDefault = "ring encoder"
@@ -391,25 +137,22 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         themeObserver = NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
             self?.applyTheme()
         }
-        // a popup's 8-bit menu is another window, and a click in it would close a transient control popover
-        for (name, behavior) in [(ThemedPopUpButton.menuWillOpen, NSPopover.Behavior.applicationDefined),
-                                 (ThemedPopUpButton.menuDidClose, .transient)] {
-            menuObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                guard let self, let popover = self.slotPopover, let button = note.object as? NSView,
-                      button.window === popover.contentViewController?.view.window else { return }
-                popover.behavior = behavior
-            })
+        slotEditor.source = self
+        slotEditor.onClose = { [weak self] in
+            guard let self else { return }
+            self.openSlotName = nil
+            self.board.openSlot = nil
+            self.keyboardBoard.openSlot = nil
         }
     }
 
     deinit {
         stopRecording()
         themeObserver.map(NotificationCenter.default.removeObserver)
-        menuObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
     var name: String { nameField.stringValue.trimmingCharacters(in: .whitespaces) }
-    var isRecording: Bool { recordingRow != nil }
+    var isRecording: Bool { slotEditor.isRecording }
     var isDirty: Bool {
         let now = snapshot()
         return draft || now.0 != baseline.0 || !now.1.isEqual(baseline.1)
@@ -450,46 +193,14 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         urlField.placeholderString = "https://… (optional)"
         urlField.delegate = self
         form.setContentHuggingPriority(.defaultHigh, for: .vertical)
-        listGrid.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        listGrid.setContentHuggingPriority(.defaultHigh, for: .vertical)
-        listGrid.rowAlignment = .none
-        listGrid.yPlacement = .center
         for field in [nameField, labelField, urlField] { field.font = Theme.field }
         nameField.widthAnchor.constraint(equalToConstant: 200).isActive = true
         labelField.widthAnchor.constraint(equalToConstant: 120).isActive = true
         urlField.widthAnchor.constraint(equalToConstant: 240).isActive = true
 
-        let grid = listGrid
-        grid.addRow(with: [bold("Control"), bold("Does"), bold("LED"), NSView()])
+        // a row per action: a key's one, an encoder's two turns, in editorSlots' order
         for slot in editorSlots {
-            if slot.pedal, !(rows.last?.slot.pedal ?? false) {
-                grid.addRow(with: [bold("Foot pedals"), NSView(), NSView(), NSView()])
-            }
-            for direction in slot.encoder ? ["ccw", "cw"] : [nil] as [String?] {
-                let row = Row(slot: slot, direction: direction)
-                row.record.target = self
-                row.record.action = #selector(recordPressed(_:))
-                row.record.tag = rows.count
-                row.action.target = self
-                row.action.action = #selector(actionChanged(_:))
-                row.action.tag = rows.count
-                row.led.target = self
-                row.led.action = #selector(changed(_:))
-                fillColours(row.led, none: "No change")
-                row.action.widthAnchor.constraint(equalToConstant: 330).isActive = true
-                let turn = direction == "ccw" ? "  ⟲" : direction == "cw" ? "  ⟳" : ""
-                let title = label(slot.title + turn)
-                title.toolTip = "Without a profile: \(baseText(slot))" + (direction == "ccw" ? " (counter-clockwise)" : direction == "cw" ? " (clockwise)" : "")
-                if direction != nil { row.led.toolTip = Self.turnLedHelp }
-                grid.addRow(with: [title, row.action, row.led, row.record])
-                rows.append(row)
-            }
-            if slot.encoder {
-                let still = ledPopup()
-                still.toolTip = Self.stillLedHelp
-                stillLeds[slot.name] = still
-                grid.addRow(with: [label(slot.title + "  ◯"), NSView(), still, NSView()])
-            }
+            for direction in slot.encoder ? ["ccw", "cw"] : [nil] as [String?] { rows.append(Row(slot: slot, direction: direction)) }
         }
 
         shortcutStatus.textColor = Theme.secondaryText
@@ -598,17 +309,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     }
 
     // firmware 5.9.0: an encoder lights its top or bottom leds in the turn's colour for a moment after each step, and
-    // shows its own colour the rest of the time; "No change" keeps the keyboard's colours from its config.h
-    private static let turnLedHelp = "The encoder's leds on the side it's turning towards, for a moment after each step this way"
-    private static let stillLedHelp = "The encoder's leds while it isn't turning"
-
-    private func ledPopup() -> NSPopUpButton {
-        let popup = ThemedPopUpButton()
-        popup.target = self
-        popup.action = #selector(changed(_:))
-        fillColours(popup, none: "No change")
-        return popup
-    }
+    // shows its own colour the rest of the time; Transparent keeps the keyboard's colours from its config.h
 
     // MARK: colours
 
@@ -679,16 +380,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         return field
     }
 
-    private func bold(_ text: String) -> NSTextField {
-        let field = NSTextField(labelWithString: text)
-        field.font = Theme.heading
-        headings.append(field)
-        return field
-    }
-
     /// Fonts and colours that don't follow the look by themselves.
     private func applyTheme() {
-        headings.forEach { $0.font = Theme.heading }
         labels.forEach { $0.font = Theme.label }
         for field in [nameField, labelField, urlField] { field.font = Theme.field }
         matchTitle.font = Theme.label
@@ -717,20 +410,26 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
 
     // MARK: board
 
+    /// A colour from profiles.json as the form keeps it: a QMK name in capitals, or [hue, sat]; nil for none, or for
+    /// one it can't read.
+    private static func storedColour(_ value: Any?) -> Any? { colourChoice(value).map { c -> Any in c.hueSat.map { $0 as Any } ?? c.title } }
+
+    private func colourOf(_ value: Any?) -> NSColor? { colourChoice(value).flatMap { Theme.qmkColour($0.title) } }
+
     /// What the board shows for a control: set if any of its actions is (an encoder has two), its LED colour, and what
     /// each action does, for the tooltip.
     private func boardState(_ slot: String) -> BoardSlotState {
         let slotRows = rows.filter { $0.slot.name == slot }
         // a key shows its led; an encoder its own colour, the one it has while still
-        let ledPopup = stillLeds[slot] ?? slotRows.first { !$0.slot.encoder }?.led
-        let led = ledPopup.flatMap { $0.indexOfSelectedItem > 0 ? Theme.qmkColour($0.titleOfSelectedItem) : nil }
+        let ledValue: Any? = encoders.contains(slot) ? stillLeds[slot] : slotRows.first { !$0.slot.encoder }.flatMap { $0.led }
+        let led = colourOf(ledValue)
         let set = slotRows.contains { $0.selection != nil }
-        var summary = !set && !slotRows.contains(where: { $0.led.indexOfSelectedItem > 0 })
+        var summary = !set && !slotRows.contains(where: { $0.led != nil })
             ? ["Without a profile: \(slotRows.first.map { baseText($0.slot) } ?? "")"] : slotRows.map { row in
-            (row.direction == "ccw" ? "⟲ " : row.direction == "cw" ? "⟳ " : "") + (row.action.titleOfSelectedItem ?? "")
-                + (row.slot.led && row.led.indexOfSelectedItem > 0 ? " (\(row.led.titleOfSelectedItem ?? ""))" : "")
+            (row.direction == "ccw" ? "⟲ " : row.direction == "cw" ? "⟳ " : "") + actionText(row)
+                + (row.slot.led && row.led != nil ? " (\(colourChoice(row.led)?.title ?? ""))" : "")
         }
-        if let still = stillLeds[slot], still.indexOfSelectedItem > 0 { summary.append("◯ \(still.titleOfSelectedItem ?? "")") }
+        if let still = colourChoice(stillLeds[slot]) { summary.append("◯ \(still.title)") }
         // a ring is labelled with its name; what its turns do is in the tooltip
         if let field = ringNames[slot] {
             let name = field.stringValue.trimmingCharacters(in: .whitespaces)
@@ -744,6 +443,17 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 (row.direction == "ccw" ? "⟲ " : row.direction == "cw" ? "⟳ " : "") + (row.selection.map(shortLabel) ?? "–")
             }.joined(separator: "  ")
         return BoardSlotState(set: set, led: led, summary: summary.joined(separator: "\n"), label: label)
+    }
+
+    /// What a row does, in words: the app's menu item it's the shortcut for, a recorded keystroke, a pedal's own
+    /// keycode, or the keycode with QMK's description of it; Transparent when it keeps what the key does without a
+    /// profile.
+    private func actionText(_ row: Row) -> String {
+        guard let k = row.selection else { return "Transparent: \(baseText(row.slot))" }
+        if let s = shortcuts.first(where: { $0.keystroke.keycode == k }) { return "\(s.title)  \(s.keystroke.display)" }
+        if let r = row.recorded, r.keycode == k { return "\(r.display)  (\(k))" }
+        if row.slot.pedal, let p = pedalKeycodes.first(where: { $0.1 == k }) { return "\(p.0)  (\(k))" }
+        return qmkDescriptions[k].map { "\(k)  \(shortened($0))" } ?? k
     }
 
     /// What a slot does without a profile, in words: the editor's own words for the encoders and the left dpad, else
@@ -778,205 +488,29 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         return "On \(bottom.title) this key is \(keycode). Set here, it does this profile's action instead while the profile is on."
     }
 
-    /// The control's editor, in a popover by the control: its own rows' popups and Record buttons, borrowed from the list.
+    /// The control's editor, in a popover by the control.
     private func openSlot(_ slot: String, at rect: NSRect, of anchor: NSView) {
         closeSlotEditor()
-        let indices = rows.indices.filter { rows[$0].slot.name == slot }
-        guard let first = indices.first else { return }
-        for i in indices where !fullMenus.contains(i) {
-            fullMenus.insert(i)
-            buildMenu(i)
-        }
-        let grid = NSGridView(views: [])
-        for i in indices {
-            let row = rows[i]
-            var views: [NSView] = []
-            if let direction = row.direction {
-                views.append(popoverLabel(direction == "ccw" ? "⟲  counter-clockwise" : "⟳  clockwise"))
-            }
-            // a colour only where the firmware shows one (not the paddles or a dpad's press)
-            for v in [row.action, row.slot.led ? row.led : nil, row.record] as [NSView?] {
-                views.append(v.map(borrow) ?? NSView())
-            }
-            let search = ThemedButton(title: "Search…", target: self, action: #selector(searchPressed(_:)))
-            search.tag = i
-            search.toolTip = "Search for what this does: a keycode, a key or one of the app's menu items"
-            views.append(search)
-            grid.addRow(with: views)
-        }
-        if let still = stillLeds[slot] {
-            grid.addRow(with: [popoverLabel("◯  still"), NSView(), borrow(still)])
-        }
-        if let name = ringNames[slot] {
-            grid.addRow(with: [popoverLabel("Name on the board"), name])
-            grid.cell(for: name)?.row?.mergeCells(in: NSRange(location: 1, length: max(1, grid.numberOfColumns - 1)))
-        }
-        let title = NSTextField(labelWithString: rows[first].slot.title)
-        title.font = Theme.heading
-        let base = popoverLabel("Without a profile: \(baseText(rows[first].slot))")
-        base.textColor = Theme.secondaryText
-        var views: [NSView] = [title, base]
-        if let warning = layerKeyWarning(rows[first].slot) {
-            let field = NSTextField(wrappingLabelWithString: warning)
-            field.font = Theme.label
-            field.textColor = Theme.problem
-            field.preferredMaxLayoutWidth = 420
-            views.append(field)
-        }
-        let stack = NSStackView(views: views + [grid])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
-        let controller = NSViewController()
-        controller.view = ThemedBackground(stack)
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = controller
-        popover.delegate = self
-        slotPopover = popover
-        popoverGrid = grid
+        guard rows.contains(where: { $0.slot.name == slot }) else { return }
+        openSlotName = slot
         board.openSlot = slot
         keyboardBoard.openSlot = slot
-        popover.show(relativeTo: rect, of: anchor, preferredEdge: .maxY)
+        slotEditor.show(relativeTo: rect, of: anchor)
     }
 
-    private func popoverLabel(_ text: String) -> NSTextField {
-        let field = NSTextField(labelWithString: text)
-        field.font = Theme.label
-        return field
-    }
-
-    /// Takes a control out of its list cell for the popover; returnBorrowed puts it back.
-    private func borrow(_ view: NSView) -> NSView {
-        if let cell = listGrid.cell(for: view) {
-            borrowed.append((cell, view))
-            cell.contentView = nil
-        }
-        return view
-    }
-
-    /// Closes the control's editor, if one is open, and puts its controls back in the list.
-    func closeSlotEditor() {
-        entryPopover?.close() // the keycode search, over the slot's popover
-        guard let popover = slotPopover else { return }
-        slotPopover = nil
-        popover.close()
-        returnBorrowed()
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        guard notification.object as? NSPopover === slotPopover else { return }
-        slotPopover = nil
-        returnBorrowed()
-    }
-
-    private func returnBorrowed() {
-        if let index = recordingRow, borrowed.contains(where: { $0.view === rows[index].record }) {
-            stopRecording()
-            setStatus("")
-        }
-        for (cell, view) in borrowed {
-            popoverGrid?.cell(for: view)?.contentView = nil
-            cell.contentView = view
-        }
-        borrowed = []
-        popoverGrid = nil
-        board.openSlot = nil
-        keyboardBoard.openSlot = nil
-    }
+    /// Closes the control's editor, if one is open.
+    func closeSlotEditor() { slotEditor.close() }
 
     private func updateMatchLabel() {
         let parts = match.compactMap { $0["bundleId"] ?? $0["name"] ?? $0["domain"] }
         matchLabel.stringValue = parts.isEmpty ? "nothing yet: use Change… to pick an app" : parts.joined(separator: ", ")
     }
 
-    /// Fills each row's menu, keeping its selection.
-    private func rebuildActionMenus() {
-        sectionMenus = []
-        for i in rows.indices { buildMenu(i) }
-    }
-
-    /// A row's action menu: in full once its slot's popover has opened (fullMenus), else only Keep and its choice.
-    private func buildMenu(_ i: Int) {
-        do {
-            let row = rows[i]
-            let full = fullMenus.contains(i)
-            let menu = NSMenu()
-            menu.autoenablesItems = false
-            func item(_ title: String, _ keycode: String?, indent: Bool = false) {
-                if !full && (keycode == nil || keycode != row.selection) { return }
-                let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                it.representedObject = keycode
-                it.indentationLevel = indent ? 1 : 0
-                menu.addItem(it)
-            }
-            func header(_ title: String) {
-                guard full else { return }
-                menu.addItem(.separator())
-                let it = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                it.isEnabled = false
-                menu.addItem(it)
-            }
-            let keep = NSMenuItem(title: "Keep: \(baseText(row.slot))", action: nil, keyEquivalent: "")
-            menu.addItem(keep)
-            if let recorded = row.recorded { item("Recorded: \(recorded.display)", recorded.keycode) }
-            if let current = row.current, row.recorded?.keycode != current,
-               !shortcuts.contains(where: { $0.keystroke.keycode == current }),
-               !(row.slot.pedal ? pedalKeycodes.contains(where: { $0.1 == current }) : custom[current] != nil) {
-                item("Keycode: \(current)" + (qmkDescriptions[current].map { "    \(shortened($0))" } ?? ""), current)
-            }
-            var lastMenu = ""
-            for s in shortcuts {
-                if s.menu != lastMenu {
-                    header(s.menu)
-                    lastMenu = s.menu
-                }
-                item("\(s.title)    \(s.keystroke.display)", s.keystroke.keycode, indent: true)
-            }
-            if row.slot.pedal {
-                header("Mouse and modifiers")
-                pedalKeycodes.forEach { item("\($0.0)    \($0.1)", $0.1, indent: true) }
-            } else if !custom.isEmpty {
-                header("Keyboard")
-                custom.keys.sorted().forEach { item($0, $0, indent: true) }
-            }
-            guard full else {
-                row.action.menu = menu
-                select(row.action, row.selection)
-                return
-            }
-            menu.addItem(.separator())
-            let qmk = NSMenuItem(title: "QMK keycodes", action: nil, keyEquivalent: "")
-            qmk.submenu = NSMenu()
-            for section in qmkKeycodeSections {
-                let sub = NSMenuItem(title: section.title, action: nil, keyEquivalent: "")
-                let delegate = QMKSectionMenu(row: i, entries: section.entries, target: self, action: #selector(pickQMK(_:)))
-                sectionMenus.append(delegate)
-                sub.submenu = NSMenu()
-                sub.submenu?.delegate = delegate
-                qmk.submenu?.addItem(sub)
-            }
-            menu.addItem(qmk)
-            let type = NSMenuItem(title: "Search or type a keycode…", action: #selector(typeKeycode(_:)), keyEquivalent: "")
-            type.target = self
-            type.tag = i
-            menu.addItem(type)
-            row.action.menu = menu
-            select(row.action, row.selection)
-        }
-    }
-
-    /// Makes a keycode the row's choice, adding it to the menu if it isn't one of the menu's own.
+    /// Makes a keycode the row's choice.
     private func choose(_ keycode: String, row index: Int) {
         rows[index].current = keycode
         rows[index].selection = keycode
-        rebuildActionMenus()
         notifyChange()
-    }
-
-    private func select(_ popup: NSPopUpButton, _ keycode: String?) {
-        let index = popup.itemArray.firstIndex { ($0.representedObject as? String) == keycode && $0.isEnabled } ?? 0
-        popup.selectItem(at: index)
     }
 
     private func prefill() {
@@ -990,11 +524,11 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             let spec = slots[rows[i].slot.name] ?? [:]
             rows[i].current = spec[rows[i].direction ?? "keycode"] as? String
             rows[i].selection = rows[i].current
-            showColour(spec[rows[i].direction.map { $0 + "Led" } ?? "led"], in: rows[i].led)
+            rows[i].led = Self.storedColour(spec[rows[i].direction.map { $0 + "Led" } ?? "led"])
         }
-        for (name, popup) in stillLeds { showColour(slots[name]?["led"], in: popup) }
+        stillLeds = [:]
+        for name in encoders { stillLeds[name] = Self.storedColour(slots[name]?["led"]) }
         for (name, field) in ringNames { field.stringValue = slots[name]?["label"] as? String ?? "" }
-        rebuildActionMenus()
     }
 
     /// The profile as the form has it, starting from the original so fields this editor doesn't know are kept.
@@ -1008,16 +542,15 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         profile["shortcutsUrl"] = url.isEmpty ? nil : url
         var slots = original["slots"] as? [String: [String: Any]] ?? [:]
         // only the slots this form shows are replaced: the rest (a device not shown, slots this editor doesn't know) are kept
-        let own = Set(rows.map(\.slot.name)).union(stillLeds.keys).union(ringNames.keys)
+        let own = Set(rows.map(\.slot.name)).union(encoders).union(ringNames.keys)
         for name in own { slots.removeValue(forKey: name) }
         for row in rows {
             var spec = slots[row.slot.name] ?? [:]
             spec[row.direction ?? "keycode"] = row.selection
-            if let led = colourValue(row.led) { spec[row.direction.map { $0 + "Led" } ?? "led"] = led }
+            if let led = row.led { spec[row.direction.map { $0 + "Led" } ?? "led"] = led }
             if !spec.isEmpty { slots[row.slot.name] = spec }
         }
-        for (name, popup) in stillLeds {
-            guard let led = colourValue(popup) else { continue }
+        for (name, led) in stillLeds {
             var spec = slots[name] ?? [:]
             spec["led"] = led
             slots[name] = spec
@@ -1052,7 +585,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         let cached = key.flatMap { file.shortcutCache.get($0) }
         guard let app = runningApp(for: p) else {
             shortcuts = cached?.1 ?? []
-            rebuildActionMenus()
+            slotEditor.reload()
             let appName = appMatches(p).first.flatMap { $0["name"] ?? $0["bundleId"] } ?? "The app"
             if let (date, list) = cached {
                 let when = DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .none)
@@ -1065,7 +598,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         }
         guard accessibilityTrusted(prompt: false) else {
             shortcuts = cached?.1 ?? []
-            rebuildActionMenus()
+            slotEditor.reload()
             shortcutStatus.stringValue = "To list \(app.localizedName ?? "the app")'s shortcuts, allow QMK HID Host under Accessibility."
             accessButton.isHidden = false
             return
@@ -1078,7 +611,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
                 guard let self else { return }
                 if let key, !found.isEmpty { self.file.shortcutCache.set(key, found) }
                 self.shortcuts = found
-                self.rebuildActionMenus()
+                self.slotEditor.reload()
                 self.shortcutStatus.stringValue = found.isEmpty
                     ? "No shortcuts found in \(name)'s menus. Record one, or check its shortcuts page."
                     : "Found \(found.count) shortcuts in \(name)'s menus."
@@ -1113,70 +646,6 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         notifyChange()
     }
 
-    @objc private func actionChanged(_ sender: NSPopUpButton) {
-        rows[sender.tag].selection = sender.selectedItem?.representedObject as? String
-        notifyChange()
-    }
-
-    @objc private func pickQMK(_ sender: NSMenuItem) {
-        guard let pick = sender.representedObject as? QMKPick else { return }
-        if pick.keycode.contains("(") {
-            showKeycodeEntry(row: pick.row, text: pick.keycode)
-        } else {
-            choose(pick.keycode, row: pick.row)
-            setStatus("")
-        }
-    }
-
-    @objc private func typeKeycode(_ sender: NSMenuItem) {
-        let index = sender.tag
-        select(rows[index].action, rows[index].selection) // the menu shows this item until something's chosen
-        showKeycodeEntry(row: index, text: rows[index].selection ?? "")
-    }
-
-    private func showKeycodeEntry(row index: Int, text: String) {
-        entryPopover?.close()
-        let entry = KeycodeEntry()
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = entry
-        entry.popover = popover
-        _ = entry.view
-        entry.candidates = keycodeCandidates(row: index)
-        let custom = rows[index].slot.pedal ? [:] : self.custom
-        entry.check = { text in
-            if text.isEmpty { return "Type a keycode." }
-            do { _ = try keycodeValue(text, custom: custom) } catch let e as KeycodeError { return e.message } catch { return "\(error)" }
-            return nil
-        }
-        entry.done = { [weak self] text in
-            self?.choose(text, row: index)
-            self?.setStatus("")
-        }
-        entryPopover = popover
-        popover.show(relativeTo: rows[index].action.bounds, of: rows[index].action, preferredEdge: .maxY)
-        popover.contentViewController?.view.window?.makeFirstResponder(entry.field)
-        entry.fill(text)
-    }
-
-    /// What the search lists for a row: the app's menu shortcuts, then the pedal's mouse and modifier keys or the
-    /// keyboard's own keycodes, then every QMK keycode.
-    private func keycodeCandidates(row index: Int) -> [KeycodeCandidate] {
-        var list = shortcuts.map { KeycodeCandidate(keycode: $0.keystroke.keycode, title: $0.title, detail: "\($0.keystroke.display)    \($0.menu) menu") }
-        if rows[index].slot.pedal {
-            list += pedalKeycodes.map { KeycodeCandidate(keycode: $0.1, title: $0.0, detail: $0.1) }
-        } else {
-            list += custom.keys.sorted().map { KeycodeCandidate(keycode: $0, title: $0, detail: "the keyboard's own") }
-        }
-        list += qmkKeycodeSections.flatMap { section in
-            section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description) }
-        }
-        return list
-    }
-
-    @objc private func searchPressed(_ sender: NSButton) {
-        showKeycodeEntry(row: sender.tag, text: "")
-    }
     func controlTextDidChange(_ obj: Notification) { notifyChange() }
 
     @objc private func changeMatch() { onChangeMatch?() }
@@ -1197,53 +666,180 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         }
     }
 
-    @objc private func recordPressed(_ sender: NSButton) {
-        stopRecording()
-        recordingRow = sender.tag
-        sender.title = "Press keys…"
-        setStatus("Press the shortcut on any keyboard, or a modifier on its own to hold it; Esc cancels.")
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            guard let self, let index = self.recordingRow else { return event }
-            if event.type == .flagsChanged {
-                // a modifier let go with nothing pressed while it was down is recorded on its own (Hold ⌘)
-                let code = Int(event.keyCode)
-                if modifierIsDown(virtualKey: code, flags: event.modifierFlags) {
-                    self.heldModifier = code
-                } else if self.heldModifier == code, let k = modifierKeystroke(virtualKey: code) {
-                    self.finishRecording(k, row: index)
-                }
-                return nil
-            }
-            self.heldModifier = nil
-            let mods = Modifiers(event.modifierFlags)
-            if event.keyCode == 53 && mods.isEmpty { // Esc
-                self.stopRecording()
-                self.setStatus("")
-                return nil
-            }
-            guard let k = keystroke(virtualKey: Int(event.keyCode), modifiers: mods) else {
-                self.setStatus("That key can't be used here; try another.")
-                return nil
-            }
-            self.finishRecording(k, row: index)
-            return nil
+    func stopRecording() { slotEditor.stopRecording() }
+
+    // MARK: the slot's editor (KeyEditorSource)
+
+    /// The open slot's rows: a key's one, an encoder's two turns.
+    private var openRows: [Int] { rows.indices.filter { rows[$0].slot.name == openSlotName } }
+
+    private enum LedTarget {
+        case row(Int)
+        case still(String)
+    }
+
+    /// The open slot's leds: a key's one (none on the paddles or a dpad's press), an encoder's three (still, then
+    /// each turn's).
+    private var openLeds: [LedTarget] {
+        guard let slot = openSlotName else { return [] }
+        let indices = openRows
+        if encoders.contains(slot) { return [.still(slot)] + indices.map { .row($0) } }
+        return indices.filter { rows[$0].slot.led }.map { .row($0) }
+    }
+
+    private func ledValue(_ target: LedTarget) -> Any? {
+        switch target {
+        case .row(let i): return rows[i].led
+        case .still(let slot): return stillLeds[slot]
         }
     }
 
-    private func finishRecording(_ k: Keystroke, row index: Int) {
-        rows[index].recorded = k
-        rows[index].selection = k.keycode
-        stopRecording()
-        rebuildActionMenus()
-        setStatus("Recorded \(k.display) as \(k.keycode).")
+    private func setLedValue(_ value: Any?, _ target: LedTarget) {
+        switch target {
+        case .row(let i): rows[i].led = value
+        case .still(let slot): stillLeds[slot] = value
+        }
         notifyChange()
     }
 
-    func stopRecording() {
-        if let monitor = keyMonitor { NSEvent.removeMonitor(monitor) }
-        keyMonitor = nil
-        heldModifier = nil
-        if let index = recordingRow { rows[index].record.title = "Record" }
-        recordingRow = nil
+    /// A colour as a swatch's id: "" for none, a QMK name, or a colour of its own by its hex code.
+    private static func swatchId(_ value: Any?) -> String { colourChoice(value)?.title ?? "" }
+
+    private static func colourTitle(_ id: String) -> String {
+        id.isEmpty ? "Transparent" : id.hasPrefix("#") ? id : id.capitalized
     }
+
+    func editorHeader() -> KeyEditorHeader {
+        guard let first = openRows.first else { return KeyEditorHeader(title: "") }
+        let row = rows[first]
+        var header = KeyEditorHeader(title: row.slot.title)
+        header.lines = ["Without a profile: \(baseText(row.slot))"]
+        header.warnings = layerKeyWarning(row.slot).map { [$0] } ?? []
+        if !row.slot.encoder {
+            header.keycap = KeycapLook(label: row.selection.map(shortLabel) ?? baseLabel(row.slot), transparent: row.selection == nil,
+                                       led: row.slot.led ? colourOf(row.led) : nil)
+        }
+        if let field = ringNames[row.slot.name] {
+            let label = NSTextField(labelWithString: "Name on the board")
+            label.font = Theme.label
+            let line = NSStackView(views: [label, field])
+            line.alignment = .firstBaseline
+            line.spacing = 8
+            header.accessory = line
+        }
+        return header
+    }
+
+    func editorCells() -> [KeyEditorCell] {
+        openRows.map { i in
+            let row = rows[i]
+            return KeyEditorCell(title: row.direction == "ccw" ? "⟲ Turn" : row.direction == "cw" ? "⟳ Turn" : "",
+                                 shown: actionText(row), keycode: row.selection,
+                                 transparentTip: "what it does without a profile, \(baseText(row.slot))")
+        }
+    }
+
+    func editorLeds() -> [KeyEditorLed] {
+        let targets = openLeds
+        return targets.enumerated().map { n, t in
+            let id = Self.swatchId(ledValue(t))
+            return KeyEditorLed(title: targets.count == 1 ? "" : ["Still", "⟲ Turning", "⟳ Turning"][n], selected: id,
+                                shown: Self.colourTitle(id))
+        }
+    }
+
+    /// Transparent (the keyboard's own colours), QMK's colour names, and a colour of its own if the led has one.
+    func editorSwatches(led: Int) -> (main: [LedSwatch], named: [LedSwatch]) {
+        let encoder = openSlotName.map(encoders.contains) ?? false
+        var list = [LedSwatch(id: "", title: "Transparent", tip: encoder ? "the encoder's usual colours (the firmware's config.h)"
+                                : "the keyboard's own colour", look: .transparent)]
+        list += colourNames.map { LedSwatch(id: $0, title: $0.capitalized, tip: $0, look: .colour(Theme.qmkColour($0) ?? .gray)) }
+        let targets = openLeds
+        if led < targets.count, let hs = colourChoice(ledValue(targets[led]))?.hueSat {
+            let hex = colourHex(hue: hs[0], sat: hs[1])
+            list.append(LedSwatch(id: hex, title: hex, tip: "a colour of its own, picked with +", look: .colour(Theme.qmkColour(hex) ?? .gray)))
+        }
+        return (list, [])
+    }
+
+    /// What the search lists for a row: the app's menu shortcuts, then the pedal's mouse and modifier keys or the
+    /// keyboard's own keycodes, then every QMK keycode.
+    func editorCandidates(cell: Int) -> [KeycodeCandidate] {
+        let indices = openRows
+        guard cell < indices.count else { return [] }
+        let app = match.first { $0["name"] != nil }?["name"] ?? (match.contains { $0["domain"] != nil } ? "Chrome" : "The app")
+        var list = shortcuts.map {
+            KeycodeCandidate(keycode: $0.keystroke.keycode, title: $0.title, detail: "\($0.keystroke.display)    \($0.menu) menu",
+                             group: "\(app)'s menus")
+        }
+        if rows[indices[cell]].slot.pedal {
+            list += pedalKeycodes.map { KeycodeCandidate(keycode: $0.1, title: $0.0, detail: $0.1, group: "Mouse and modifiers") }
+        } else {
+            list += custom.keys.sorted().map { KeycodeCandidate(keycode: $0, title: $0, detail: "the keyboard's own", group: "The keyboard's own") }
+        }
+        list += qmkKeycodeSections.flatMap { section in
+            section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description, group: "QMK keycodes") }
+        }
+        return list
+    }
+
+    func editorCheck(_ text: String, cell: Int) -> String? {
+        let indices = openRows
+        let custom = cell < indices.count && rows[indices[cell]].slot.pedal ? [:] : self.custom
+        if text.isEmpty { return "Type a keycode." }
+        do { _ = try keycodeValue(text, custom: custom) } catch let e as KeycodeError { return e.message } catch { return "\(error)" }
+        return nil
+    }
+
+    func editorSet(_ keycode: String?, cell: Int) {
+        let indices = openRows
+        guard cell < indices.count else { return }
+        if let keycode {
+            choose(keycode.trimmingCharacters(in: .whitespaces), row: indices[cell])
+        } else {
+            rows[indices[cell]].selection = nil
+            notifyChange()
+        }
+        setStatus("")
+    }
+
+    func editorRecorded(_ keystroke: Keystroke, cell: Int) {
+        let indices = openRows
+        guard cell < indices.count else { return }
+        rows[indices[cell]].recorded = keystroke
+        rows[indices[cell]].selection = keystroke.keycode
+        setStatus("Recorded \(keystroke.display) as \(keystroke.keycode).")
+        notifyChange()
+    }
+
+    func editorSetLed(_ id: String, led: Int) {
+        let targets = openLeds
+        guard led < targets.count else { return }
+        let now = ledValue(targets[led])
+        if id.isEmpty { return setLedValue(nil, targets[led]) }
+        if id.hasPrefix("#") {
+            // a colour of its own: the one it has, or one typed as hex
+            if Self.swatchId(now) == id { return }
+            return setLedValue(hueSat(hex: id).map { [$0.hue, $0.sat] }, targets[led])
+        }
+        setLedValue(id, targets[led])
+    }
+
+    func editorLedStart(led: Int) -> (hue: Int, sat: Int) {
+        let targets = openLeds
+        guard led < targets.count, let choice = colourChoice(ledValue(targets[led])) else { return (0, 255) }
+        if let hs = choice.hueSat { return (hs[0], hs[1]) }
+        guard let c = Theme.qmkColour(choice.title) else { return (0, 255) }
+        let rgb = c.usingColorSpace(.sRGB) ?? c
+        return (Int((rgb.hueComponent * 255).rounded()) % 255, Int((rgb.saturationComponent * 255).rounded()))
+    }
+
+    func editorSetLedCustom(hue: Int, sat: Int, led: Int) {
+        let targets = openLeds
+        guard led < targets.count else { return }
+        setLedValue([hue, sat], targets[led])
+    }
+
+    /// A profile has no factory to go back to: Revert, at the bottom of the tab, goes back to its saved version.
+    func editorUseFactory() {}
 }

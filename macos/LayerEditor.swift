@@ -1,12 +1,12 @@
 import AppKit
 
-// Editing a base layer (step 4c of the firmware's menu-bar-app-redesign.md): a popover by the part clicked on the board,
-// with its keycode (an encoder's two turns) and its led (an encoder's three: its own and one per turn, as an app
-// profile sets them), and the factory default to go back to. Each change goes into
-// the window's draft of the layer at once, undoably; Save Layers writes layers-overlay.json (BaseLayers.save), which
-// the host puts on the keyboard: no flashing.
+// Editing a base layer (step 4c of the firmware's menu-bar-app-redesign.md): the part clicked on the board opens the
+// key editor (KeyEditor.swift, the same popover an app profile's slot opens) with its keycode (an encoder's two turns)
+// and its led (an encoder's three: its own and one per turn, as an app profile sets them), and the factory default to
+// go back to. Each change goes into the window's draft of the layer at once, undoably; Save Layers writes the layers
+// (BaseLayers.save), which the host puts on the keyboard: no flashing.
 
-final class LayerEditController: NSObject, NSPopoverDelegate {
+final class LayerEditController: NSObject, KeyEditorSource {
     /// The layer as edited so far.
     var layer: (String) -> BaseLayer? = { _ in nil }
     /// Changes a layer's draft, undoably; the string names the change for Undo.
@@ -21,54 +21,30 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
     /// The popover closed.
     var onClose: () -> Void = {}
 
-    private var popover: NSPopover?
-    private var searchPopover: NSPopover?
-    private var colourPopover: NSPopover?
-    private var ledPopups: [NSPopUpButton] = [] // each led row's popup, where Custom…'s wheel opens
+    private let editor = KeyEditor()
     private var current: (layer: String, target: BoardTarget, name: String)?
-    private let content = NSStackView()
-    private var valueViews: [NSView] = [] // each row's keycode, where its search opens
-    private var keyMonitor: Any?
-    private var recording: Int?
-    private var heldModifier: Int?
 
-    var isRecording: Bool { recording != nil }
+    var isRecording: Bool { editor.isRecording }
+
+    override init() {
+        super.init()
+        editor.source = self
+        editor.onClose = { [weak self] in
+            self?.current = nil
+            self?.onClose()
+        }
+    }
 
     /// Opens a part's editor by it.
     func open(layer: String, target: BoardTarget, name: String, at rect: NSRect, of view: NSView) {
         close()
         current = (layer, target, name)
-        content.orientation = .vertical
-        content.alignment = .leading
-        content.spacing = 8
-        content.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
-        let controller = NSViewController()
-        controller.view = ThemedBackground(content)
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = controller
-        popover.delegate = self
-        self.popover = popover
-        refresh()
-        popover.show(relativeTo: rect, of: view, preferredEdge: .maxY)
+        editor.show(relativeTo: rect, of: view)
     }
 
-    func close() {
-        stopRecording()
-        searchPopover?.close()
-        colourPopover?.close()
-        popover?.close()
-    }
+    func close() { editor.close() }
 
-    func popoverDidClose(_ notification: Notification) {
-        guard notification.object as? NSPopover === popover else { return }
-        stopRecording()
-        searchPopover?.close()
-        colourPopover?.close()
-        popover = nil
-        current = nil
-        onClose()
-    }
+    func stopRecording() { editor.stopRecording() }
 
     // MARK: the part's cells
 
@@ -96,57 +72,30 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
 
     private func setLed(_ value: String, row: Int) {
         guard let (layer, target, name) = current else { return }
-        change(layer, "Change \(name)'s LED") { l in
-            switch target {
-            case .key(_, let led?): l.leds[led] = value
-            case .dpad(_, let led?): l.dpad[led] = value
-            case .encoder(let e): l.encoderLeds[e][row] = value
-            case .pedal(let i): l.pedalLeds[i] = value
-            default: break
-            }
+        change(layer, "Change \(name)'s LED") { l in Self.put(led: value, row: row, target: target, in: &l) }
+    }
+
+    private static func put(led value: String, row: Int, target: BoardTarget, in l: inout BaseLayer) {
+        switch target {
+        case .key(_, let led?): l.leds[led] = value
+        case .dpad(_, let led?): l.dpad[led] = value
+        case .encoder(let e): l.encoderLeds[e][row] = value
+        case .pedal(let i): l.pedalLeds[i] = value
+        default: break
         }
-        refresh()
     }
 
     private func setValue(_ value: String, row: Int) {
         guard let (layer, target, name) = current else { return }
-        change(layer, "Change \(name)") { l in
-            switch target {
-            case .key(let index, _), .dpad(let index, _): l.keys[index] = value
-            case .encoder(let e): l.encoders[e][row] = value
-            case .pedal(let i): l.pedalKeys[i] = value
-            }
-        }
-        refresh()
+        change(layer, "Change \(name)") { l in Self.put(key: value, row: row, target: target, in: &l) }
     }
 
-    @objc private func ledChosen(_ sender: NSPopUpButton) {
-        guard let value = sender.selectedItem?.representedObject as? String else { return }
-        setLed(value, row: sender.tag)
-    }
-
-    /// Custom…: the hue and saturation wheel an app profile's colours use (ColourPicker), saved in layers.json as
-    /// [h, s] (gen-layers.py's LED_HS), shown here as `{h, s, 255}`.
-    @objc private func customLed(_ sender: NSMenuItem) {
-        guard let (layerName, target, _) = current, let layer = layer(layerName), sender.tag < ledPopups.count else { return }
-        let popup = ledPopups[sender.tag]
-        let currentLed = leds(layer, target)[sender.tag]
-        // the system's popup selects Custom… before sending its action; show the led it had until one's picked
-        if let item = popup.itemArray.first(where: { $0.representedObject as? String == currentLed }) { popup.select(item) }
-        let start = colours.hueSat(currentLed).map { ($0[0] % 255, $0[1]) } ?? (0, 255)
-        colourPopover?.close()
-        let picker = ColourPicker(hue: start.0, sat: start.1)
-        let colourPopover = NSPopover()
-        colourPopover.behavior = .transient
-        colourPopover.contentViewController = picker
-        picker.popover = colourPopover
-        let row = sender.tag
-        picker.done = { [weak self] h, s in
-            let (h, s) = Self.ledHueSat(h, s)
-            self?.setLed("{\(h), \(s), 255}", row: row)
+    private static func put(key value: String, row: Int, target: BoardTarget, in l: inout BaseLayer) {
+        switch target {
+        case .key(let index, _), .dpad(let index, _): l.keys[index] = value
+        case .encoder(let e): l.encoders[e][row] = value
+        case .pedal(let i): l.pedalKeys[i] = value
         }
-        self.colourPopover = colourPopover
-        colourPopover.show(relativeTo: popup.bounds, of: popup, preferredEdge: .maxY)
     }
 
     /// A picked colour as a led can take it: [254, 255] is ___o___ (off) and [0, 0] ___b___ (the base effect) in the
@@ -159,155 +108,172 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         }
     }
 
+    // MARK: in words
 
-    // MARK: the popover
+    /// A keycode cell as a person reads it.
+    private static func shown(_ value: String) -> String {
+        if value == "_______" { return "Transparent: the layer below's key" }
+        let label = keyLabel(value)
+        return label.isEmpty || label == value ? value : "\(label)  (\(value))"
+    }
 
-    /// Rebuilds the popover's content from the layer's draft.
-    private func refresh() {
-        guard let (layerName, target, name) = current, let layer = layer(layerName) else { return }
-        content.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        valueViews = []
-        let title = NSTextField(labelWithString: name)
-        title.font = Theme.heading
-        content.addArrangedSubview(title)
-        content.addArrangedSubview(secondary(isPedal
-            ? "On \(layer.title), on the foot pedals. Save Layers puts it in the keyboard's layers, and the host sends the pedals theirs, no flashing needed."
-            : "On \(layer.title). Save Layers puts it on the keyboard, no flashing needed."))
+    private static let specialTitles = ["___t___": "Transparent", "___o___": "Off", "___b___": "Base effect"]
+
+    /// A led cell's name as the editor shows it: transparent, off and the base effect in words, a colour of its own by
+    /// its hex code, the rest by the firmware's name.
+    private func ledTitle(_ cell: String) -> String { Self.specialTitles[cell] ?? colours.title(cell) }
+
+    private func look(_ cell: String) -> SwatchLook {
+        switch colours.colour(cell) {
+        case .transparent?, nil: return .transparent
+        case .off?: return .off
+        case .base?: return .base
+        case .hsv(let c)?: return .colour(c)
+        }
+    }
+
+    private var ledHelp: [String: String] {
+        if case .encoder? = current?.target {
+            // an encoder's: below the bottom layer, and for ___b___, is the colour the firmware's config.h gives it
+            return ["___t___": "the layer below's colour, or the encoder's usual one", "___o___": "off",
+                    "___b___": "the encoder's usual colour (the firmware's config.h)"]
+        }
+        return ["___t___": "the layer below's colour", "___o___": "off", "___b___": "the keyboard's base effect"]
+    }
+
+    // MARK: KeyEditorSource
+
+    func editorHeader() -> KeyEditorHeader {
+        guard let (layerName, target, name) = current, let layer = layer(layerName) else { return KeyEditorHeader(title: "") }
         let cells = values(layer, target)
-        let base = factory(layerName)
-        let factoryCells = base.map { values($0, target) }
-        for warning in Set(cells.compactMap(Self.warning)).sorted() {
-            let field = NSTextField(wrappingLabelWithString: warning)
-            field.font = Theme.label
-            field.textColor = Theme.problem
-            field.preferredMaxLayoutWidth = 460
-            content.addArrangedSubview(field)
-        }
-        let grid = NSGridView(views: [])
-        grid.rowAlignment = .firstBaseline
-        grid.columnSpacing = 8
-        for (row, value) in cells.enumerated() {
-            let label = self.label(cells.count == 1 ? "Does:" : row == 0 ? "⟲  Counter-clockwise:" : "⟳  Clockwise:")
-            let shown = NSTextField(labelWithString: value == "_______" ? "transparent (_______)" : value)
-            shown.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-            shown.toolTip = keyLabel(value).isEmpty ? "Transparent: the layer below's key" : "On the board: \(keyLabel(value))"
-            shown.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
-            valueViews.append(shown)
-            let search = ThemedButton(title: "Search…", target: self, action: #selector(searchPressed(_:)))
-            search.tag = row
-            search.toolTip = "Search for a keycode, a layer key or one of the keymap's own, or type any keycode expression"
-            let record = ThemedButton(title: recording == row ? "Press keys…" : "Record", target: self, action: #selector(recordPressed(_:)))
-            record.tag = row
-            record.toolTip = "Press a shortcut on any keyboard to set it; Esc cancels"
-            let clear = ThemedButton(title: "Transparent", target: self, action: #selector(transparentPressed(_:)))
-            clear.tag = row
-            clear.isEnabled = value != "_______"
-            clear.toolTip = "Let the layer below's key through (_______)"
-            var row5: NSView = NSGridCell.emptyContentView
-            if let was = factoryCells?[row], was != value {
-                let reset = ThemedButton(title: "Use Factory", target: self, action: #selector(factoryPressed(_:)))
-                reset.tag = row
-                reset.toolTip = "Go back to the firmware's \(was == "_______" ? "transparent (_______)" : was)"
-                row5 = reset
-            }
-            grid.addRow(with: [label, shown, search, record, clear, row5])
-        }
         let ledCells = leds(layer, target)
-        let factoryLeds = base.map { leds($0, target) }
-        let encoder = if case .encoder = target { true } else { false }
-        ledPopups = []
-        for (row, current) in ledCells.enumerated() {
-            let popup = ThemedPopUpButton()
-            var names = colours.names
-            // the pedals' block has no base effect (the pedals' layer_block.c): transparent, off or a colour
-            if isPedal { names.removeAll { ["___b___", "___n___"].contains($0) } }
-            let custom = current.hasPrefix("{")
-            if !names.contains(current), !custom { names.insert(current, at: 0) }
-            let help = encoder ? Self.encoderLedHelp : Self.ledHelp
-            for n in names {
-                popup.addItem(withTitle: n)
-                popup.lastItem?.image = swatch(n)
-                popup.lastItem?.toolTip = help[n]
-                popup.lastItem?.representedObject = n
-            }
-            // a colour of its own (layers.json's [h, s]), after the names, as an app profile's colour popup has it
-            if custom {
-                let item = NSMenuItem(title: colours.title(current), action: nil, keyEquivalent: "")
-                item.image = swatch(current)
-                item.toolTip = "A colour of its own, picked with Custom…"
-                item.representedObject = current
-                popup.menu?.addItem(item)
-            }
-            popup.menu?.addItem(.separator())
-            let customItem = NSMenuItem(title: "Custom…", action: #selector(customLed(_:)), keyEquivalent: "")
-            customItem.target = self
-            customItem.tag = row
-            customItem.toolTip = "Pick any colour on a wheel, or type a hex code"
-            popup.menu?.addItem(customItem)
-            if let item = popup.itemArray.first(where: { $0.representedObject as? String == current }) { popup.select(item) }
-            ledPopups.append(popup)
-            popup.target = self
-            popup.action = #selector(ledChosen(_:))
-            popup.tag = row
-            let title = !encoder ? "LED:" : ["◯  LED, still:", "⟲  LED, turning:", "⟳  LED, turning:"][row]
-            let rowLabel = label(title)
-            if encoder { rowLabel.toolTip = row == 0 ? Self.stillLedHelp : Self.turnLedHelp }
-            var views: [NSView] = [rowLabel, popup]
-            if let was = factoryLeds?[row], was != current {
-                let reset = ThemedButton(title: "Use Factory", target: self, action: #selector(factoryLedPressed(_:)))
-                reset.tag = row
-                reset.toolTip = "Go back to the firmware's \(colours.title(was))"
-                views += [NSGridCell.emptyContentView, NSGridCell.emptyContentView, NSGridCell.emptyContentView, reset]
-            }
-            grid.addRow(with: views)
+        var header = KeyEditorHeader(title: name)
+        header.lines = [isPedal
+            ? "On \(layer.title), on the foot pedals. Save Layers puts it in the keyboard's layers, and the host sends the pedals theirs, no flashing needed."
+            : "On \(layer.title). Save Layers puts it on the keyboard, no flashing needed."]
+        header.warnings = Set(cells.compactMap(Self.warning)).sorted()
+        if cells.count == 1 {
+            let led: NSColor? = ledCells.first.flatMap { if case .colour(let c) = look($0) { c } else if case .off = look($0) { .black } else { nil } }
+            header.keycap = KeycapLook(label: keyLabel(cells[0]), transparent: cells[0] == "_______", led: led)
         }
-        grid.column(at: 0).xPlacement = .trailing
-        content.addArrangedSubview(grid)
+        if let base = factory(layerName) {
+            let was = values(base, target), wasLeds = leds(base, target)
+            var parts: [String] = []
+            for (i, v) in was.enumerated() where i < cells.count && cells[i] != v {
+                parts.append((was.count > 1 ? (i == 0 ? "⟲ " : "⟳ ") : "") + (v == "_______" ? "Transparent" : v))
+            }
+            for (i, v) in wasLeds.enumerated() where i < ledCells.count && ledCells[i] != v {
+                parts.append((wasLeds.count > 1 ? ["LED still ", "LED ⟲ ", "LED ⟳ "][i] : "LED ") + ledTitle(v).lowercased())
+            }
+            header.factory = parts.isEmpty ? nil : parts.joined(separator: ", ")
+        }
+        return header
     }
 
-    @objc private func factoryPressed(_ sender: NSButton) {
-        guard let (layer, target, _) = current, let base = factory(layer) else { return }
-        setValue(values(base, target)[sender.tag], row: sender.tag)
-    }
-
-    @objc private func factoryLedPressed(_ sender: NSButton) {
-        guard let (layer, target, _) = current, let base = factory(layer) else { return }
-        let was = leds(base, target)
-        guard sender.tag < was.count else { return }
-        setLed(was[sender.tag], row: sender.tag)
-    }
-
-    private static let ledHelp = ["___t___": "Transparent: the layer below's colour", "___o___": "Off", "___b___": "The keyboard's base effect"]
-    /// An encoder's: below the bottom layer, and for ___b___, is the colour the firmware's config.h gives it.
-    private static let encoderLedHelp = ["___t___": "Transparent: the layer below's colour, or the encoder's usual one",
-                                         "___o___": "Off", "___b___": "The encoder's usual colour (the firmware's config.h)"]
-    private static let stillLedHelp = "The encoder's leds while it isn't turning"
-    private static let turnLedHelp = "The encoder's leds on the side it's turning towards, for a moment after each step this way"
-
-    /// A led colour name's swatch, from the firmware's #defines, for the native menu.
-    private func swatch(_ name: String) -> NSImage? {
-        guard case .hsv(let colour)? = colours.colour(name) else { return nil }
-        return NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
-            colour.setFill()
-            rect.fill()
-            NSColor.black.withAlphaComponent(0.4).setStroke()
-            NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5)).stroke()
-            return true
+    func editorCells() -> [KeyEditorCell] {
+        guard let (layerName, target, _) = current, let layer = layer(layerName) else { return [] }
+        let cells = values(layer, target)
+        return cells.enumerated().map { i, v in
+            KeyEditorCell(title: cells.count == 1 ? "" : i == 0 ? "⟲ Turn" : "⟳ Turn", shown: Self.shown(v),
+                          keycode: v == "_______" ? nil : v, transparentTip: "the layer below's key (_______)")
         }
     }
 
-    private func label(_ text: String) -> NSTextField {
-        let field = NSTextField(labelWithString: text)
-        field.font = Theme.label
-        return field
+    func editorLeds() -> [KeyEditorLed] {
+        guard let (layerName, target, _) = current, let layer = layer(layerName) else { return [] }
+        let cells = leds(layer, target)
+        return cells.enumerated().map { i, v in
+            KeyEditorLed(title: cells.count == 1 ? "" : ["Still", "⟲ Turning", "⟳ Turning"][i], selected: v, shown: ledTitle(v))
+        }
     }
 
-    private func secondary(_ text: String) -> NSTextField {
-        let field = NSTextField(wrappingLabelWithString: text)
-        field.font = Theme.label
-        field.textColor = Theme.secondaryText
-        field.preferredMaxLayoutWidth = 460
-        return field
+    /// Each look once as a swatch, the first name with it (transparent, off, the base effect, the keyboard's colours);
+    /// the names that look like one of them (BLACK, the keymap's TOG_NAV ...) in the popup.
+    func editorSwatches(led: Int) -> (main: [LedSwatch], named: [LedSwatch]) {
+        var names = colours.names
+        // the pedals' block has no base effect (the pedals' layer_block.c): transparent, off or a colour
+        if isPedal { names.removeAll { ["___b___", "___n___"].contains($0) } }
+        let help = ledHelp
+        var seen: Set<String> = []
+        var main: [LedSwatch] = [], named: [LedSwatch] = []
+        for n in names {
+            let l = look(n)
+            let key: String
+            switch l {
+            case .transparent: key = "t"
+            case .off: key = "o"
+            case .base: key = "b"
+            case .colour: key = colours.hueSat(n).map { "\($0)" } ?? n
+            }
+            let special = Self.specialTitles[n] != nil
+            let swatch = LedSwatch(id: n, title: special ? Self.specialTitles[n]! : n, tip: help[n] ?? n, look: l)
+            if seen.insert(key).inserted { main.append(swatch) } else { named.append(swatch) }
+        }
+        // a colour of its own (layers.json's [h, s]), after the names
+        if let current, let layer = layer(current.layer) {
+            let cells = leds(layer, current.target)
+            if led < cells.count, cells[led].hasPrefix("{") {
+                main.append(LedSwatch(id: cells[led], title: colours.title(cells[led]), tip: "a colour of its own, picked with +",
+                                      look: look(cells[led])))
+            }
+        }
+        return (main, named)
+    }
+
+    /// What the search lists on a base layer: the layer keys for each layer, the keymap's own names, then every QMK
+    /// keycode.
+    func editorCandidates(cell: Int) -> [KeycodeCandidate] {
+        var list: [KeycodeCandidate] = []
+        for layer in layerNames() where layer != "_APP" {
+            let t = layer.hasPrefix("_") ? String(layer.dropFirst()) : layer
+            list += [("MO", "held: \(t)"), ("TG", "toggles \(t) on and off"), ("TO", "switches to \(t)"),
+                     ("OSL", "the next key from \(t)"), ("TT", "held: \(t); tapped often, toggles it")]
+                .map { KeycodeCandidate(keycode: "\($0.0)(\(layer))", title: "\($0.0)(\(layer))", detail: $0.1, group: "Layer keys") }
+            list.append(KeycodeCandidate(keycode: "LT(\(layer), kc)", title: "LT(\(layer), kc)", detail: "held: \(t); tapped: a key",
+                                         group: "Layer keys"))
+        }
+        let own = isPedal ? "The pedals' own" : "The keymap's own"
+        list += (isPedal ? pedalKeymap : keymap).entries.map { KeycodeCandidate(keycode: $0.name, title: $0.name, detail: $0.detail, group: own) }
+        list += qmkKeycodeSections.flatMap { section in
+            section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description, group: "QMK keycodes") }
+        }
+        return list
+    }
+
+    func editorCheck(_ text: String, cell: Int) -> String? {
+        layerCellProblem(text, layers: layerNames(), keymap: isPedal ? pedalKeymap : keymap)
+    }
+
+    func editorSet(_ keycode: String?, cell: Int) {
+        setValue(keycode?.trimmingCharacters(in: .whitespaces) ?? "_______", row: cell)
+    }
+
+    func editorRecorded(_ keystroke: Keystroke, cell: Int) { setValue(keystroke.keycode, row: cell) }
+
+    func editorSetLed(_ id: String, led: Int) { setLed(id, row: led) }
+
+    func editorLedStart(led: Int) -> (hue: Int, sat: Int) {
+        guard let (layerName, target, _) = current, let layer = layer(layerName) else { return (0, 255) }
+        let cells = leds(layer, target)
+        guard led < cells.count, let hs = colours.hueSat(cells[led]) else { return (0, 255) }
+        return (hs[0] % 255, hs[1])
+    }
+
+    /// Custom…: the hue and saturation wheel an app profile's colours use (ColourPicker), saved in layers.json as
+    /// [h, s] (gen-layers.py's LED_HS), shown here as `{h, s, 255}`.
+    func editorSetLedCustom(hue: Int, sat: Int, led: Int) {
+        let (h, s) = Self.ledHueSat(hue, sat)
+        setLed("{\(h), \(s), 255}", row: led)
+    }
+
+    /// The part's key and leds as the firmware has them, in one change.
+    func editorUseFactory() {
+        guard let (layerName, target, name) = current, let base = factory(layerName) else { return }
+        let keys = values(base, target), ledCells = leds(base, target)
+        change(layerName, "Use Factory for \(name)") { l in
+            for (i, v) in keys.enumerated() { Self.put(key: v, row: i, target: target, in: &l) }
+            for (i, v) in ledCells.enumerated() { Self.put(led: v, row: i, target: target, in: &l) }
+        }
     }
 
     /// Why changing a cell needs care (the guards of step 4c): the keyboard's maintenance keys, the way to _MGMT, and
@@ -324,92 +290,5 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
             return "\(v) is a layer key: the layer's keys are only reachable through keys like it."
         }
         return nil
-    }
-
-    // MARK: search
-
-    @objc private func searchPressed(_ sender: NSButton) {
-        guard let (layerName, target, _) = current, let layer = layer(layerName) else { return }
-        let row = sender.tag
-        searchPopover?.close()
-        let entry = KeycodeEntry()
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = entry
-        entry.popover = popover
-        _ = entry.view
-        entry.candidates = candidates()
-        let names = layerNames()
-        let keymap = isPedal ? pedalKeymap : self.keymap
-        entry.check = { text in layerCellProblem(text, layers: names, keymap: keymap) }
-        entry.done = { [weak self] text in self?.setValue(text.trimmingCharacters(in: .whitespaces), row: row) }
-        searchPopover = popover
-        let anchor = row < valueViews.count ? valueViews[row] : sender
-        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
-        popover.contentViewController?.view.window?.makeFirstResponder(entry.field)
-        let value = values(layer, target)[row]
-        entry.fill(value == "_______" ? "" : value)
-    }
-
-    /// What the search lists on a base layer: the layer keys for each layer, the keymap's own names, then every QMK
-    /// keycode.
-    private func candidates() -> [KeycodeCandidate] {
-        var list: [KeycodeCandidate] = []
-        for layer in layerNames() where layer != "_APP" {
-            let t = layer.hasPrefix("_") ? String(layer.dropFirst()) : layer
-            list += [("MO", "held: \(t)"), ("TG", "toggles \(t) on and off"), ("TO", "switches to \(t)"),
-                     ("OSL", "the next key from \(t)"), ("TT", "held: \(t); tapped often, toggles it")]
-                .map { KeycodeCandidate(keycode: "\($0.0)(\(layer))", title: "\($0.0)(\(layer))", detail: $0.1) }
-            list.append(KeycodeCandidate(keycode: "LT(\(layer), kc)", title: "LT(\(layer), kc)", detail: "held: \(t); tapped: a key"))
-        }
-        list += (isPedal ? pedalKeymap : keymap).entries.map { KeycodeCandidate(keycode: $0.name, title: $0.name, detail: $0.detail) }
-        list += qmkKeycodeSections.flatMap { section in
-            section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description) }
-        }
-        return list
-    }
-
-    @objc private func transparentPressed(_ sender: NSButton) { setValue("_______", row: sender.tag) }
-
-    // MARK: record
-
-    @objc private func recordPressed(_ sender: NSButton) {
-        stopRecording()
-        recording = sender.tag
-        refresh()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            guard let self, let row = self.recording else { return event }
-            if event.type == .flagsChanged {
-                // a modifier let go with nothing pressed while it was down is recorded on its own
-                let code = Int(event.keyCode)
-                if modifierIsDown(virtualKey: code, flags: event.modifierFlags) {
-                    self.heldModifier = code
-                } else if self.heldModifier == code, let k = modifierKeystroke(virtualKey: code) {
-                    self.finishRecording(k.keycode, row: row)
-                }
-                return nil
-            }
-            self.heldModifier = nil
-            let mods = Modifiers(event.modifierFlags)
-            if event.keyCode == 53 && mods.isEmpty { // Esc
-                self.stopRecording()
-                self.refresh()
-                return nil
-            }
-            if let k = keystroke(virtualKey: Int(event.keyCode), modifiers: mods) { self.finishRecording(k.keycode, row: row) }
-            return nil
-        }
-    }
-
-    private func finishRecording(_ keycode: String, row: Int) {
-        stopRecording()
-        setValue(keycode, row: row)
-    }
-
-    func stopRecording() {
-        if let monitor = keyMonitor { NSEvent.removeMonitor(monitor) }
-        keyMonitor = nil
-        heldModifier = nil
-        recording = nil
     }
 }
