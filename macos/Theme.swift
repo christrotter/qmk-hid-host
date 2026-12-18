@@ -229,7 +229,7 @@ enum Theme {
     static var selection: NSColor { token(.selectedContentBackgroundColor) { $0.selection } }
     static var onSelection: NSColor { token(.alternateSelectedControlTextColor) { $0.onSelection } }
     static var accent: NSColor { token(.controlAccentColor) { $0.accent } }
-    static var onAccent: NSColor { token(.white) { $0.onAccent } } // text on an accent fill, e.g. the IN USE pill
+    static var onAccent: NSColor { token(.white) { $0.onAccent } } // text on an accent fill, e.g. a primary 8-bit button
     static var overridden: NSColor { token(.controlAccentColor) { $0.overridden } } // a board control the profile sets
     static var highlight: NSColor { token(.keyboardFocusIndicatorColor) { $0.highlight } } // the board's open or hovered control
     static let problem = NSColor.systemRed
@@ -276,7 +276,6 @@ enum Theme {
     static var field: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // text and search fields
     static var control: NSFont { isPixel ? pixel(19) : .systemFont(ofSize: NSFont.systemFontSize) } // popups and their menus
     static var alarm: NSFont { isPixel ? pixel(40) : .systemFont(ofSize: 26, weight: .heavy) } // Build & Flash's DO NOT UNPLUG
-    static var pill: NSFont { isPixel ? pixel(28) : .systemFont(ofSize: 18, weight: .heavy) } // IN USE
     static var tag: NSFont { isPixel ? pixel(14) : .systemFont(ofSize: 9, weight: .heavy) } // a list row's BASE LAYER / APP PROFILE / SITE
     static var boardLabel: NSFont { pixel(18) } // the board view's captions; the board is pixel art in every look
     static let mono = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)

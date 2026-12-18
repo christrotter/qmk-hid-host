@@ -35,17 +35,16 @@ private final class ProfileCell: NSTableCellView {
     let subtitle = NSTextField(labelWithString: "")
     let kind = NSTextField(labelWithString: "") // BASE LAYER, APP PROFILE or SITE
     let swatch = NSView()
-    let live = NSTextField(labelWithString: "IN USE")
     private let stripe = NSView()
 
-    /// The profile the keyboard is using now: an accent stripe down the row's edge and an "IN USE" pill, on the second
-    /// line in place of the kind and subtitle, so the narrow list still has room for the name.
+    /// The profile the keyboard is using now: the row tinted in the accent colour, an accent stripe down its left edge
+    /// and its name in bold, keeping the kind and subtitle (issue 43: the IN USE pill that hid them was too big).
     var isLive = false {
         didSet {
-            live.isHidden = !isLive
-            kind.isHidden = isLive
-            subtitle.isHidden = isLive
             stripe.isHidden = !isLive
+            toolTip = isLive ? "The keyboard is using this profile now" : nil
+            title.font = isLive ? Theme.heading : Theme.body
+            applyLayerColours()
         }
     }
 
@@ -59,7 +58,7 @@ private final class ProfileCell: NSTableCellView {
 
     // a selected row in an 8-bit look is the palette's selection colour, so its text takes the colour that reads on it.
     // the system look's labels already switch for themselves
-    override var backgroundStyle: NSView.BackgroundStyle { didSet { applyTextColours() } }
+    override var backgroundStyle: NSView.BackgroundStyle { didSet { applyTextColours(); applyLayerColours() } }
 
     func applyTextColours() {
         let selected = Theme.isPixel && backgroundStyle == .emphasized
@@ -70,11 +69,9 @@ private final class ProfileCell: NSTableCellView {
 
     /// Fonts and colours from the current look; the list sets them on every reload.
     func applyTheme() {
-        title.font = Theme.body
+        title.font = isLive ? Theme.heading : Theme.body
         subtitle.font = running ? Theme.small : Theme.smallItalic
         kind.font = Theme.tag
-        live.font = Theme.pill
-        live.textColor = Theme.onAccent
         swatch.layer?.cornerRadius = Theme.isPixel ? 0 : Theme.swatchSize / 2
         applyTextColours()
         applyLayerColours()
@@ -86,17 +83,14 @@ private final class ProfileCell: NSTableCellView {
         subtitle.lineBreakMode = .byTruncatingTail
         icon.imageScaling = .scaleProportionallyUpOrDown // so the symbol fallbacks fill the icon's size too
         swatch.wantsLayer = true
-        live.alignment = .center
-        live.wantsLayer = true
-        live.layer?.cornerRadius = 14
-        live.toolTip = "The keyboard is using this profile now"
+        wantsLayer = true // the live row's tint
         stripe.wantsLayer = true
-        stripe.layer?.cornerRadius = 1.5
+        stripe.layer?.cornerRadius = 2
         stripe.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stripe)
         kind.setContentHuggingPriority(.required, for: .horizontal)
         kind.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let line = NSStackView(views: [kind, subtitle, live])
+        let line = NSStackView(views: [kind, subtitle])
         line.spacing = 6
         line.alignment = .firstBaseline
         let text = NSStackView(views: [title, line])
@@ -116,10 +110,8 @@ private final class ProfileCell: NSTableCellView {
             icon.heightAnchor.constraint(equalToConstant: Theme.listIconSize),
             swatch.widthAnchor.constraint(equalToConstant: Theme.swatchSize),
             swatch.heightAnchor.constraint(equalToConstant: Theme.swatchSize),
-            live.widthAnchor.constraint(equalToConstant: 92),
-            live.heightAnchor.constraint(equalToConstant: 28),
             stripe.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stripe.widthAnchor.constraint(equalToConstant: 3),
+            stripe.widthAnchor.constraint(equalToConstant: 4),
             stripe.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             stripe.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
         ])
@@ -136,8 +128,10 @@ private final class ProfileCell: NSTableCellView {
     }
 
     private func applyLayerColours() {
-        live.layer?.backgroundColor = Theme.cgColor(Theme.accent, in: self)
-        stripe.layer?.backgroundColor = Theme.cgColor(Theme.accent, in: self)
+        // on a selected row the selection already marks it: no tint, and the stripe in the colour that reads on it
+        let selected = backgroundStyle == .emphasized
+        layer?.backgroundColor = isLive && !selected ? Theme.cgColor(Theme.accent.withAlphaComponent(0.18), in: self) : nil
+        stripe.layer?.backgroundColor = Theme.cgColor(selected ? Theme.onSelection : Theme.accent, in: self)
         swatch.layer?.backgroundColor = swatchColour.map { Theme.cgColor($0, in: self) } ?? NSColor.clear.cgColor
     }
 }
@@ -422,7 +416,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let sidebar = NSStackView(views: [scroll])
         sidebar.orientation = .vertical
         sidebar.edgeInsets = NSEdgeInsets(top: 10, left: 6, bottom: 10, right: 6)
-        // as narrow as a row fits: icon, the IN USE pill under the name, swatch; the divider drags it wider
+        // as narrow as a row fits: icon, the name, swatch; the divider drags it wider
         sidebar.widthAnchor.constraint(greaterThanOrEqualToConstant: 195).isActive = true
 
         saveButton.target = self
