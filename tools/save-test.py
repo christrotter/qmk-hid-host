@@ -31,6 +31,7 @@ STATUS = CONFIG / "layers-status.json"
 SYNC_STATUS = CONFIG / "sync-status.json"
 LAYER, PART, ROW, COL = "_QWERTY", "leds", 0, 0  # the cell the test changes: the top left key's led
 BASELINE_S = 10
+SETTLE_MAX_S = 120  # how long to wait for a baseline without a dip
 SETTLED_S = 5  # seconds at the baseline's rate that count as recovered
 COPY_START_S = 30  # how long after layers.bin to look for the copy to the other half
 
@@ -113,7 +114,8 @@ def watch(log, t0, target, normal, timeout):
         if not live:
             live = log.find(rf"live edit \d+: (\d+) cells on the keyboard in (\d+) ms \(layers\.json {target} ", t0)
         if not put:
-            put = log.find(rf"put layers\.bin on the keyboard \((\d+) cells, from layers\.json {target}\)", t0)
+            # or "already has": a put whose Commit reply came too late, found on the keyboard by the next check
+            put = log.find(rf"(?:put|already has) layers\.bin (?:on the keyboard )?\((\d+) cells, from layers\.json {target}\)", t0)
         if not put:
             continue
         rows = rows_since(t0)
@@ -185,10 +187,12 @@ def report(name, t0, seen, normal, log):
         print("  no dip")
     for d in found:
         low = [int(r["scans"]) for r in d]
-        total = lambda k: sum(float(r[k]) for r in d)
+        total = lambda k: sum(scans.num(r, k) for r in d)
+        run = max(scans.num(r, "storage_run_ms") for r in d)
         print(f"  dip {secs(t0, d[0]['t'])} to {secs(t0, d[-1]['t'])} after the save: {len(d)} s, low {min(low)}, "
-              f"mean {sum(low) / len(low):.0f} (normal {normal:.0f}); file thread {total('storage_ms'):.0f} ms, "
-              f"idle {total('idle_ms'):.0f} ms, other {total('other_ms'):.0f} ms; {total('pages'):.0f} pages, "
+              f"mean {sum(low) / len(low):.0f} (normal {normal:.0f}); file thread {total('storage_ms'):.0f} ms "
+              f"(longest run {run:.1f} ms), idle {total('idle_ms'):.0f} ms, other {total('other_ms'):.0f} ms; "
+              f"{total('reads'):.0f} flash reads ({total('read_kb'):.0f} KB), {total('pages'):.0f} pages, "
               f"{total('erases'):.0f} erases, {total('host_packets'):.0f} host packets, {total('split_rpcs'):.0f} rpcs")
     print("  host:")
     for t, text in log.lines:
@@ -249,11 +253,19 @@ def main():
     signal.signal(signal.SIGINT, put_back)
     signal.signal(signal.SIGTERM, put_back)
     print(f"{path}: {LAYER} {PART}[{ROW}][{COL}] {old} -> {new} and back; measuring the baseline for {BASELINE_S} s")
-    start = now()
-    time.sleep(BASELINE_S)
-    base = sorted(int(r["scans"]) for r in rows_since(start))
-    if len(base) < BASELINE_S // 2:
-        return fail(f"only {len(base)} s of telemetry in {BASELINE_S} s")
+    # a baseline with a dip in it (a copy still running after a flash, say) isn't one: wait for a quiet stretch
+    settle_until = time.monotonic() + SETTLE_MAX_S
+    while True:
+        start = now()
+        time.sleep(BASELINE_S)
+        base = sorted(int(r["scans"]) for r in rows_since(start))
+        if len(base) < BASELINE_S // 2:
+            return fail(f"only {len(base)} s of telemetry in {BASELINE_S} s")
+        if base[0] >= 0.95 * base[-1]:
+            break
+        if time.monotonic() > settle_until:
+            return fail(f"the scans didn't settle in {SETTLE_MAX_S} s (last {BASELINE_S} s: {base[0]}-{base[-1]}): the keyboard is busy; ./pipeline.sh scans")
+        print(f"  not settled ({base[0]}-{base[-1]} scans); measuring again")
     normal = base[len(base) // 2]
     print(f"baseline: {normal} scans (median of {len(base)} s, {base[0]}-{base[-1]})")
     log = Log()

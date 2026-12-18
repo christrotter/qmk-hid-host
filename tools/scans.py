@@ -6,8 +6,9 @@ how low and how long, where the main loop's time went, and what the host was doi
   tools/scans.py --all [M]     every second too, not only the dips
 
 A dip is a run of seconds under 95% of the window's normal scans (its 90th percentile) (gaps of up to 2 s joined). Times are local.
-Columns per second: scans, longest pass (ms), file thread / idle (main loop waiting) / other threads (ms), flash
-pages programmed / sectors erased, host file packets, file rpcs to the other half, copy (- unknown, = same, C copying,
+Columns per second: scans, longest pass (ms), file thread (ms) and its longest run without a break (ms), idle (main
+loop waiting) / other threads (ms), flash pages programmed / sectors erased, flash reads and KB read (firmware 5.24.0),
+host file packets, file rpcs to the other half, copy (- unknown, = same, C copying,
 ! failed). Exit codes: 0 ok, 1 no telemetry in the window.
 """
 
@@ -71,13 +72,19 @@ def read_events(since):
     return out
 
 
+def num(r, k):
+    # a column a file from an older host doesn't have (reads, read_kb, storage_run_ms: firmware 5.24.0) reads 0
+    return float(r.get(k) or 0)
+
+
 def row_text(r):
     return (f"{local(r['t'])}  {int(r['scans']):>5}  {int(r['longest_us']) / 1000:>5.1f}  {float(r['storage_ms']):>6.1f} "
-            f"{float(r['idle_ms']):>6.1f} {float(r['other_ms']):>6.1f}  {r['pages']:>4} {r['erases']:>3}  {r['host_packets']:>4} "
+            f"{num(r, 'storage_run_ms'):>5.1f} {float(r['idle_ms']):>6.1f} {float(r['other_ms']):>6.1f}  {r['pages']:>4} "
+            f"{r['erases']:>3}  {num(r, 'reads'):>5.0f} {num(r, 'read_kb'):>6.1f}  {r['host_packets']:>4} "
             f"{r['split_rpcs']:>4}  {COPY.get(r['copy'], r['copy'])}")
 
 
-HEAD = "time      scans longest   file   idle  other  page ers  host  rpc  copy"
+HEAD = "time      scans longest   file   run   idle  other  page ers  reads readKB  host  rpc  copy"
 
 
 def dips(rows, normal):
@@ -121,11 +128,12 @@ def main():
     for d in found:
         start, end = d[0]["t"], d[-1]["t"]
         scans = [int(r["scans"]) for r in d]
-        total = lambda k: sum(float(r[k]) for r in d)
+        total = lambda k: sum(num(r, k) for r in d)
         print()
         print(f"dip {local(start)}-{local(end)}: {len(d)} s, low {min(scans)}, mean {statistics.mean(scans):.0f} "
               f"(normal {normal:.0f}); file thread {total('storage_ms'):.0f} ms, idle {total('idle_ms'):.0f} ms, "
-              f"other {total('other_ms'):.0f} ms; {total('pages'):.0f} pages, {total('erases'):.0f} erases, "
+              f"other {total('other_ms'):.0f} ms; longest file thread run {max(num(r, 'storage_run_ms') for r in d):.1f} ms; "
+              f"{total('reads'):.0f} flash reads ({total('read_kb'):.0f} KB); {total('pages'):.0f} pages, {total('erases'):.0f} erases, "
               f"{total('host_packets'):.0f} host packets, {total('split_rpcs'):.0f} rpcs")
         for t, text in events:
             if start - timedelta(seconds=15) <= t <= end + timedelta(seconds=1):

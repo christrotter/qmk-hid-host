@@ -1069,6 +1069,9 @@ impl Worker {
                 tracing::info!("layers: put {KEYBOARD_FILE} on the keyboard ({} cells, from {LAYERS_FILE} {:08x})", built.entries, meta.crc);
                 self.layers.sent_at = Some(Instant::now());
                 info = self.layers.client.info();
+            } else {
+                // a put whose Commit reply came too late can have landed anyway: say so, as the put would have
+                tracing::info!("layers: the keyboard already has {KEYBOARD_FILE} ({} cells, from {LAYERS_FILE} {:08x})", built.entries, meta.crc);
             }
             self.layers.built_from = Some(key);
         }
