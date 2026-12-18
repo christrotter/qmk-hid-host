@@ -9,7 +9,8 @@ as a save from the app would, waits for it to land on both halves and the scan r
 file back byte for byte and measures that save too. The file is put back however the test ends, Ctrl-C included.
 
 For each save: the live edit (both halves, ms), when layers.bin was on the keyboard, the copy to the other half,
-and the dip (seconds under 95% of the baseline, its low, where the time went). Exit codes: 0 both saves landed and
+the scan floor (CLAUDE.md: every second at 1,000 or more, 800 only in a burst of 1-2 s), and the dip (seconds under
+95% of the baseline, its low, where the time went). Exit codes: 0 both saves landed, kept the floor and
 the scans came back, 1 not, or the keyboard wasn't ready (it says why).
 """
 
@@ -31,7 +32,8 @@ STATUS = CONFIG / "layers-status.json"
 SYNC_STATUS = CONFIG / "sync-status.json"
 LAYER, PART, ROW, COL = "_QWERTY", "leds", 0, 0  # the cell the test changes: the top left key's led
 BASELINE_S = 10
-SETTLE_MAX_S = 120  # how long to wait for a baseline without a dip
+SETTLE_MAX_S = 120
+FLOOR, BURST_FLOOR, BURST_S = 1000, 800, 2  # the scan floor (CLAUDE.md): 1,000 a second; 800 only in a burst of 1-2 s  # how long to wait for a baseline without a dip
 SETTLED_S = 5  # seconds at the baseline's rate that count as recovered
 COPY_START_S = 30  # how long after layers.bin to look for the copy to the other half
 
@@ -149,6 +151,24 @@ def watch(log, t0, target, normal, timeout):
             "failures": failures}
 
 
+def floor(rows):
+    """The scan floor (CLAUDE.md): every second at FLOOR or more; down to BURST_FLOOR only for up to BURST_S in a row."""
+    low = [int(r["scans"]) for r in rows]
+    if not low:
+        return False, "no telemetry"
+    run = longest = 0
+    for n in low:
+        run = run + 1 if n < FLOOR else 0
+        longest = max(longest, run)
+    under = sum(1 for n in low if n < FLOOR)
+    text = f"lowest {min(low)}, {under} s under {FLOOR} (at most {longest} in a row)"
+    if min(low) < BURST_FLOOR:
+        return False, f"{text}: BROKEN, under {BURST_FLOOR}"
+    if longest > BURST_S:
+        return False, f"{text}: BROKEN, under {FLOOR} for more than {BURST_S} s"
+    return True, f"{text}: kept"
+
+
 def report(name, t0, seen, normal, log):
     print()
     print(f"== {name} (saved {scans.local(t0)})")
@@ -182,6 +202,9 @@ def report(name, t0, seen, normal, log):
         ok = False
     end = seen["recovered"] or now()
     rows = [r for r in rows_since(t0 - timedelta(seconds=2)) if r["t"] <= end]
+    floor_ok, floor_text = floor(rows)
+    print(f"  scan floor: {floor_text}")
+    ok = ok and floor_ok
     found = scans.dips(rows, normal)
     if not found:
         print("  no dip")
