@@ -402,7 +402,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             lines.append("clockwise: \(layer.encoders[encoder][1])")
             if encoder < layer.encoderLeds.count {
                 let leds = layer.encoderLeds[encoder]
-                lines.append("leds: \(leds[0]), turning ⟲ \(leds[1]), ⟳ \(leds[2])")
+                lines.append("leds: \(colours.title(leds[0])), turning ⟲ \(colours.title(leds[1])), ⟳ \(colours.title(leds[2]))")
             }
         case .pedal(let cell, _):
             guard cell < layer.pedalKeys.count else { break }
@@ -411,7 +411,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
                 ? "\(own) (transparent: \(below!.pedalKeys[cell]) from \(below!.title))" : own)
         }
         switch part.kind {
-        case .key, .dpad, .pedal: if let led = ledName(part) { lines.append("led: \(led)") }
+        case .key, .dpad, .pedal: if let led = ledName(part) { lines.append("led: \(colours.title(led))") }
         default: break
         }
         if changed?(target(part)) == true { lines.append("changed from the factory layout") }

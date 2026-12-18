@@ -314,6 +314,20 @@ final class BaseLayers {
         return out
     }
 
+    /// A layers.json led as the editor names it: its colour name, or `{h, s, 255}` for `[h, s]`, a colour without one.
+    static func ledCell(_ value: Any) -> String? {
+        if let s = value as? String { return s }
+        guard let a = value as? [Int], a.count == 2, a.allSatisfy({ (0...255).contains($0) }) else { return nil }
+        return "{\(a[0]), \(a[1]), 255}"
+    }
+
+    /// An editor led as layers.json writes it: a name as it is, `{h, s, 255}` as `[h, s]` (gen-layers.py's LED_HS).
+    static func ledJSON(_ cell: String) -> Any {
+        guard cell.hasPrefix("{") else { return cell }
+        let numbers = cell.matches(of: #/\d+/#).compactMap { Int(cell[$0.range]) }
+        return numbers.count >= 2 ? Array(numbers.prefix(2)) : cell
+    }
+
     /// An overlay led as the editor names it: its colour name, or `{h, s, 255}` for one without.
     private static func ledText(_ value: Any) -> String? {
         if let s = value as? String { return s }
@@ -368,19 +382,20 @@ final class BaseLayers {
                 list[i]["colour"] = layer.colour?.json
                 guard !layer.host else { continue }
                 list[i]["keys"] = LayerFile.rows(layer.keys, Self.keyRows)
-                list[i]["leds"] = LayerFile.rows(layer.leds, Self.ledRows)
-                list[i]["dpad"] = LayerFile.rows(layer.dpad, [4, 4])
+                let json = { (cells: [String]) in cells.map(Self.ledJSON) }
+                list[i]["leds"] = LayerFile.rows(layer.leds, Self.ledRows).map(json)
+                list[i]["dpad"] = LayerFile.rows(layer.dpad, [4, 4]).map(json)
                 list[i]["encoders"] = layer.encoders
                 // optional in the file: kept if it was there, added once a colour isn't transparent
                 if list[i]["encoderLeds"] != nil || layer.encoderLeds.joined().contains(where: { $0 != "___t___" }) {
-                    list[i]["encoderLeds"] = layer.encoderLeds
+                    list[i]["encoderLeds"] = layer.encoderLeds.map(json)
                 }
                 // the pedals' parts the same way: kept if there, added once a cell isn't transparent
                 if list[i]["pedalKeys"] != nil || layer.pedalKeys.contains(where: { $0 != "_______" }) {
                     list[i]["pedalKeys"] = LayerFile.rows(layer.pedalKeys, [4, 4])
                 }
                 if list[i]["pedalLeds"] != nil || layer.pedalLeds.contains(where: { $0 != "___t___" }) {
-                    list[i]["pedalLeds"] = LayerFile.rows(layer.pedalLeds, [4, 4])
+                    list[i]["pedalLeds"] = LayerFile.rows(layer.pedalLeds, [4, 4]).map(json)
                 }
             }
             root["layers"] = list
@@ -484,8 +499,15 @@ final class BaseLayers {
             if layer["host"] as? Bool == true {
                 return BaseLayer(name: name, host: true, label: label, colour: colour, keys: [], leds: [], dpad: [], encoders: [], encoderLeds: [])
             }
+            // a led part's cells can be [h, s] too (a colour with no name), read as {h, s, 255}
+            func row(_ value: Any, led: Bool = true) -> [String]? {
+                guard let cells = value as? [Any] else { return nil }
+                let out = led ? cells.compactMap(ledCell) : cells.compactMap { $0 as? String }
+                return out.count == cells.count ? out : nil
+            }
             func flat(_ field: String, _ count: Int) throws -> [String] {
-                let cells = (layer[field] as? [[String]])?.flatMap { $0 } ?? []
+                let led = ["leds", "dpad", "pedalLeds"].contains(field)
+                let cells = (layer[field] as? [Any])?.compactMap { row($0, led: led) }.flatMap { $0 } ?? []
                 guard cells.count == count else { throw BadFile(errorDescription: "\(name): \(field) should have \(count) cells") }
                 return cells
             }
@@ -494,7 +516,7 @@ final class BaseLayers {
                 throw BadFile(errorDescription: "\(name): encoders should be \(encoderCount) [ccw, cw] pairs")
             }
             // optional: gen-layers.py takes a layer without it as all transparent
-            let encoderLeds = layer["encoderLeds"] as? [[String]]
+            let encoderLeds = (layer["encoderLeds"] as? [Any])?.compactMap { row($0) }
                 ?? Array(repeating: Array(repeating: "___t___", count: encoderLedCount), count: encoderCount)
             guard encoderLeds.count == encoderCount, encoderLeds.allSatisfy({ $0.count == encoderLedCount }) else {
                 throw BadFile(errorDescription: "\(name): encoderLeds should be \(encoderCount) [own, ccw, cw] triples")
@@ -572,6 +594,13 @@ struct LedColours {
         guard values.count == 3 else { return Theme.qmkColour(name).map { .hsv($0) } }
         if values[2] == 0 { return .off }
         return .hsv(NSColor(hue: values[0] / 255, saturation: values[1] / 255, brightness: max(values[2], 160) / 255, alpha: 1))
+    }
+
+    /// A led cell as a person reads it: its name, or a colour of its own (`{h, s, 255}`, layers.json's [h, s]) by its
+    /// hex code, as an app profile's custom colours are shown.
+    func title(_ cell: String) -> String {
+        guard cell.hasPrefix("{"), let hs = hueSat(cell) else { return cell }
+        return colourHex(hue: hs[0], sat: hs[1])
     }
 
     /// A colour name's hue and saturation, as the ledmaps take it (`{ HSV_CYAN }` gives 128, 255), or nil.

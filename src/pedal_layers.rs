@@ -71,9 +71,22 @@ pub struct Info {
     pub pending: bool,           // a committed block waiting for no pedal to be down
 }
 
-// a pedal led as layers.json writes one: a colour name (layer-names.json's), `{h, s, v}`, ___t___ or ___o___
+// a pedal led as layers.json writes one: a colour name (layer-names.json's), `[h, s]` (a colour with no name, the
+// app's Custom…), `{h, s, v}`, ___t___ or ___o___
 fn led(value: &Value, colours: &HashMap<String, (u8, u8)>) -> Result<(u8, u8), String> {
-    let text = value.as_str().ok_or("a pedal led is a colour name, as text")?.trim();
+    if let Some(a) = value.as_array() {
+        let part = |v: &Value| v.as_u64().filter(|n| *n <= 255).map(|n| n as u8);
+        return match a[..] {
+            [ref h, ref s] => match (part(h), part(s)) {
+                (Some(255), Some(255)) => Err(format!("{value} is the transparent led, not a colour")),
+                (Some(255), Some(0)) => Ok((0, 0)),
+                (Some(h), Some(s)) => Ok((h, s)),
+                _ => Err(format!("{value}: a led's hue and saturation are 0-255")),
+            },
+            _ => Err(format!("{value} isn't [h, s]")),
+        };
+    }
+    let text = value.as_str().ok_or("a pedal led is a colour name or [h, s]")?.trim();
     match text {
         "___t___" => return Ok(LED_TRANSPARENT),
         "___o___" => return Ok(LED_OFF),
@@ -333,6 +346,17 @@ mod tests {
         let block = compile(&doc, &names, &keyboard(1), &pedal_custom(), 2).unwrap();
         assert!(block.errors.is_empty(), "{:?}", block.errors);
         assert!(block.data.len() <= BLOCK_MAX);
+    }
+
+    // a led with no colour name, as the app's Custom… writes it
+    #[test]
+    fn hue_sat_leds() {
+        let none = HashMap::new();
+        assert_eq!(led(&json!([30, 200]), &none), Ok((30, 200)));
+        assert_eq!(led(&json!([255, 0]), &none), Ok((0, 0)), "no saturation: 255 0 would be off");
+        assert!(led(&json!([255, 255]), &none).is_err(), "the transparent led's value");
+        assert!(led(&json!([1, 256]), &none).is_err());
+        assert!(led(&json!([1, 2, 3]), &none).is_err());
     }
 
     #[test]

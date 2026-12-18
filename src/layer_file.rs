@@ -336,8 +336,9 @@ pub fn factory_merge(old: Option<&Value>, current: &Value, new: &Value) -> Facto
 }
 
 /// The old layers overlay (layers-overlay.json) applied to a layers.json, for the migration: its cells set in it, a
-/// led `[h, s, "NAME"]` by its name, `[h, s]` by the colour name with that value. A cell that can't be written in
-/// layers.json's terms (a colour with no name, a layer it doesn't have) is left out and returned, with why.
+/// led `[h, s, "NAME"]` by its name, `[h, s]` by the colour name with that value, or as `[h, s]` when no name has it
+/// (gen-layers.py takes a led `[h, s]`). A cell that can't be written in layers.json's terms (a layer it doesn't
+/// have) is left out and returned, with why.
 pub fn apply_overlay(doc: &Value, overlay: &Value, names: &Names) -> (Value, Vec<String>) {
     let mut set = BTreeMap::new();
     let mut left_out = Vec::new();
@@ -349,7 +350,8 @@ pub fn apply_overlay(doc: &Value, overlay: &Value, names: &Names) -> (Value, Vec
             Value::Array(a) if a.len() == 2 => {
                 let part = |v: &Value| v.as_u64().filter(|n| *n <= 255).map(|n| n as u8);
                 match (part(&a[0]), part(&a[1])) {
-                    (Some(h), Some(s)) => names.name_of((h, s)).map(|n| Value::String(n.to_string())),
+                    (Some(h), Some(s)) if (h, s) == (255, 255) || (h, s) == (254, 255) => None,
+                    (Some(h), Some(s)) => Some(names.name_of((h, s)).map(|n| Value::String(n.to_string())).unwrap_or(serde_json::json!([h, s]))),
                     _ => None,
                 }
             }
@@ -359,7 +361,7 @@ pub fn apply_overlay(doc: &Value, overlay: &Value, names: &Names) -> (Value, Vec
             Some(v) => {
                 set.insert(cell.clone(), v);
             }
-            None => left_out.push(format!("{cell}: {value} has no colour name in {NAMES_FILE}")),
+            None => left_out.push(format!("{cell}: {value} isn't a layers.json value")),
         }
     }
     let (doc, missed) = with_cells(doc, &set);
@@ -536,9 +538,9 @@ mod tests {
         let d = json!({
             "version": 1,
             "homeBase": { "id": "a1b2", "name": "ChrisPro" },
-            "layers": [ { "name": "_APP", "host": true }, { "name": "_X", "keys": [["KC_A", "LT(0,KC_N)"], ["KC_\"Q"]], "dpad": [["CYAN"]] } ]
+            "layers": [ { "name": "_APP", "host": true }, { "name": "_X", "keys": [["KC_A", "LT(0,KC_N)"], ["KC_\"Q"]], "dpad": [["CYAN", [20, 200]]] } ]
         });
-        let want = "{\n  \"version\": 1,\n  \"homeBase\": {\"name\": \"ChrisPro\", \"id\": \"a1b2\"},\n  \"layers\": [\n    {\n      \"name\": \"_APP\",\n      \"host\": true\n    },\n    {\n      \"name\": \"_X\",\n      \"keys\": [\n        [\"KC_A\", \"LT(0,KC_N)\"],\n        [\"KC_\\\"Q\"]\n      ],\n      \"dpad\": [\n        [\"CYAN\"]\n      ]\n    }\n  ]\n}\n";
+        let want = "{\n  \"version\": 1,\n  \"homeBase\": {\"name\": \"ChrisPro\", \"id\": \"a1b2\"},\n  \"layers\": [\n    {\n      \"name\": \"_APP\",\n      \"host\": true\n    },\n    {\n      \"name\": \"_X\",\n      \"keys\": [\n        [\"KC_A\", \"LT(0,KC_N)\"],\n        [\"KC_\\\"Q\"]\n      ],\n      \"dpad\": [\n        [\"CYAN\", [20, 200]]\n      ]\n    }\n  ]\n}\n";
         assert_eq!(String::from_utf8(format(&d)).unwrap(), want);
         assert_eq!(py_string("é"), "\"\\u00e9\"");
     }
@@ -590,6 +592,7 @@ mod tests {
                 "_QWERTY.encoderLeds.0.0": [128, 255, "CYAN"],
                 "_QWERTY.encoderLeds.0.1": [85, 255],
                 "_QWERTY.leds.0.0": [1, 2],
+                "_QWERTY.leds.0.1": [255, 255],
                 "_APP.keys.0.0": "KC_A",
             }
         });
@@ -598,10 +601,11 @@ mod tests {
         assert_eq!(c["_QWERTY.encoders.0.0"], json!("KC_TAB_R"));
         assert_eq!(c["_QWERTY.encoderLeds.0.0"], json!("CYAN"));
         assert_eq!(c["_QWERTY.encoderLeds.0.1"], json!("GREEN"), "[h, s] by the colour with that value");
-        assert_eq!(c["_QWERTY.leds.0.0"], json!("CYAN"), "a colour with no name stays as it was");
+        assert_eq!(c["_QWERTY.leds.0.0"], json!([1, 2]), "a colour with no name as [h, s], as gen-layers.py takes it");
+        assert_eq!(c["_QWERTY.leds.0.1"], json!("CYAN"), "[255, 255] is ___t___'s value, not a colour: left out");
         assert_eq!(left_out.len(), 2, "{left_out:?}");
         let (changed, layers) = changed_cells(&doc(), &out);
-        assert_eq!(changed.len(), 3);
+        assert_eq!(changed.len(), 4);
         assert_eq!(layers, vec!["_QWERTY".to_string()]);
     }
 }

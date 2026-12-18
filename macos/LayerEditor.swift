@@ -23,6 +23,8 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
 
     private var popover: NSPopover?
     private var searchPopover: NSPopover?
+    private var colourPopover: NSPopover?
+    private var ledPopups: [NSPopUpButton] = [] // each led row's popup, where Custom…'s wheel opens
     private var current: (layer: String, target: BoardTarget, name: String)?
     private let content = NSStackView()
     private var valueViews: [NSView] = [] // each row's keycode, where its search opens
@@ -54,6 +56,7 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
     func close() {
         stopRecording()
         searchPopover?.close()
+        colourPopover?.close()
         popover?.close()
     }
 
@@ -61,6 +64,7 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         guard notification.object as? NSPopover === popover else { return }
         stopRecording()
         searchPopover?.close()
+        colourPopover?.close()
         popover = nil
         current = nil
         onClose()
@@ -117,9 +121,44 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func ledChosen(_ sender: NSPopUpButton) {
-        guard let value = sender.titleOfSelectedItem else { return }
+        guard let value = sender.selectedItem?.representedObject as? String else { return }
         setLed(value, row: sender.tag)
     }
+
+    /// Custom…: the hue and saturation wheel an app profile's colours use (ColourPicker), saved in layers.json as
+    /// [h, s] (gen-layers.py's LED_HS), shown here as `{h, s, 255}`.
+    @objc private func customLed(_ sender: NSMenuItem) {
+        guard let (layerName, target, _) = current, let layer = layer(layerName), sender.tag < ledPopups.count else { return }
+        let popup = ledPopups[sender.tag]
+        let currentLed = leds(layer, target)[sender.tag]
+        // the system's popup selects Custom… before sending its action; show the led it had until one's picked
+        if let item = popup.itemArray.first(where: { $0.representedObject as? String == currentLed }) { popup.select(item) }
+        let start = colours.hueSat(currentLed).map { ($0[0] % 255, $0[1]) } ?? (0, 255)
+        colourPopover?.close()
+        let picker = ColourPicker(hue: start.0, sat: start.1)
+        let colourPopover = NSPopover()
+        colourPopover.behavior = .transient
+        colourPopover.contentViewController = picker
+        picker.popover = colourPopover
+        let row = sender.tag
+        picker.done = { [weak self] h, s in
+            let (h, s) = Self.ledHueSat(h, s)
+            self?.setLed("{\(h), \(s), 255}", row: row)
+        }
+        self.colourPopover = colourPopover
+        colourPopover.show(relativeTo: popup.bounds, of: popup, preferredEdge: .maxY)
+    }
+
+    /// A picked colour as a led can take it: [254, 255] is ___o___ (off) and [0, 0] ___b___ (the base effect) in the
+    /// keyboard's ledmaps (rgb_ledmaps.h), so they move a step to the colour that looks the same.
+    static func ledHueSat(_ h: Int, _ s: Int) -> (Int, Int) {
+        switch (h, s) {
+        case (254, 255): return (253, 255)
+        case (0, 0): return (1, 0)
+        default: return (h, s)
+        }
+    }
+
 
     // MARK: the popover
 
@@ -176,19 +215,37 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
         let ledCells = leds(layer, target)
         let factoryLeds = base.map { leds($0, target) }
         let encoder = if case .encoder = target { true } else { false }
+        ledPopups = []
         for (row, current) in ledCells.enumerated() {
             let popup = ThemedPopUpButton()
             var names = colours.names
             // the pedals' block has no base effect (the pedals' layer_block.c): transparent, off or a colour
             if isPedal { names.removeAll { ["___b___", "___n___"].contains($0) } }
-            if !names.contains(current) { names.insert(current, at: 0) }
+            let custom = current.hasPrefix("{")
+            if !names.contains(current), !custom { names.insert(current, at: 0) }
             let help = encoder ? Self.encoderLedHelp : Self.ledHelp
             for n in names {
                 popup.addItem(withTitle: n)
                 popup.lastItem?.image = swatch(n)
                 popup.lastItem?.toolTip = help[n]
+                popup.lastItem?.representedObject = n
             }
-            popup.selectItem(withTitle: current)
+            // a colour of its own (layers.json's [h, s]), after the names, as an app profile's colour popup has it
+            if custom {
+                let item = NSMenuItem(title: colours.title(current), action: nil, keyEquivalent: "")
+                item.image = swatch(current)
+                item.toolTip = "A colour of its own, picked with Custom…"
+                item.representedObject = current
+                popup.menu?.addItem(item)
+            }
+            popup.menu?.addItem(.separator())
+            let customItem = NSMenuItem(title: "Custom…", action: #selector(customLed(_:)), keyEquivalent: "")
+            customItem.target = self
+            customItem.tag = row
+            customItem.toolTip = "Pick any colour on a wheel, or type a hex code"
+            popup.menu?.addItem(customItem)
+            if let item = popup.itemArray.first(where: { $0.representedObject as? String == current }) { popup.select(item) }
+            ledPopups.append(popup)
             popup.target = self
             popup.action = #selector(ledChosen(_:))
             popup.tag = row
@@ -199,7 +256,7 @@ final class LayerEditController: NSObject, NSPopoverDelegate {
             if let was = factoryLeds?[row], was != current {
                 let reset = ThemedButton(title: "Use Factory", target: self, action: #selector(factoryLedPressed(_:)))
                 reset.tag = row
-                reset.toolTip = "Go back to the firmware's \(was)"
+                reset.toolTip = "Go back to the firmware's \(colours.title(was))"
                 views += [NSGridCell.emptyContentView, NSGridCell.emptyContentView, NSGridCell.emptyContentView, reset]
             }
             grid.addRow(with: views)
