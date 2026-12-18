@@ -44,6 +44,12 @@ const FORMAT_VERSION: u8 = 1;
 // built from every cell of the keyboard's layers.json, the header followed by that file's crc-32: the keyboard uses it
 // only while its layers.json is that file (firmware 5.18.0, layers-on-keyboard.md)
 const FORMAT_FROM_LAYERS: u8 = 2;
+// format 3 (firmware 5.22.0, _IDENT layers 6; the firmware's live-layer-edits.md, phase 3): format 2's header, then the
+// crc-32 of the factory layers.json (layers-factory.json, the one the keyboard's compiled layers are built from), and
+// only the cells that differ from it
+const FORMAT_SPARSE: u8 = 3;
+/// `_IDENT`'s layers byte from which the keyboard reads format 3
+pub const SPARSE_FROM_IDENT: u8 = 6;
 const KIND_KEY: u8 = 1;
 const KIND_LED: u8 = 2;
 const KIND_DPAD: u8 = 3;
@@ -242,6 +248,8 @@ pub fn compile(overlay: &Overlay, kb: &KeyboardLayers, custom: &CustomKeycodes) 
 /// is left out and reported. A cell that doesn't resolve but is the factory file's (`factory`) is left out without a
 /// word: the compiled layers are made from that file, so the keyboard has it anyway. That's how a keycode the host
 /// can't number (DRG_TOG: the keyboard's own, which the keycode request doesn't list) stays where the factory put it.
+/// With `sparse`, the crc-32 of the factory file's bytes, it's format 3: every cell the same as the factory file's is
+/// left out too, since the compiled layers have it (a factory file is needed)
 pub fn compile_layers(
     doc: &Value,
     factory: Option<&Value>,
@@ -249,18 +257,28 @@ pub fn compile_layers(
     kb: &KeyboardLayers,
     custom: &CustomKeycodes,
     source_crc: u32,
+    sparse: Option<u32>,
 ) -> Compiled {
     // the pedals' cells are for the pedals' own block (the pedals' layers-on-pedals.md), never the keyboard's file
     let mut cells = crate::layer_file::cells(doc);
     cells.retain(|cell, _| !crate::layer_file::is_pedal_cell(cell));
     let factory = factory.map(crate::layer_file::cells).unwrap_or_default();
+    let sparse = sparse.filter(|_| !factory.is_empty());
+    if sparse.is_some() {
+        cells.retain(|cell, value| factory.get(cell) != Some(value));
+    }
     let quiet = |cell: &str, value: &Value| factory.get(cell) == Some(value);
     let colours = names.colour_map();
     let named = |v: &Value| match v {
         Value::String(name) => colours.get(name).copied().ok_or_else(|| format!("no colour {name} in layer-names.json")),
         other => led(other),
     };
-    build(cells.iter(), &names.defines, &named, &quiet, kb, custom, Some(source_crc))
+    let mut built = build(cells.iter(), &names.defines, &named, &quiet, kb, custom, Some(source_crc));
+    if let Some(factory_crc) = sparse {
+        built.data[4] = FORMAT_SPARSE;
+        built.data.splice(20..20, factory_crc.to_be_bytes());
+    }
+    built
 }
 
 fn build<'a>(
@@ -324,7 +342,11 @@ fn build<'a>(
 
 /// A built layers.bin's cells
 pub fn entries(compiled: &Compiled) -> Vec<[u8; 6]> {
-    let header = if compiled.data.get(4) == Some(&FORMAT_FROM_LAYERS) { 20 } else { 16 };
+    let header = match compiled.data.get(4) {
+        Some(&FORMAT_SPARSE) => 24,
+        Some(&FORMAT_FROM_LAYERS) => 20,
+        _ => 16,
+    };
     compiled.data.get(header..).unwrap_or_default().chunks_exact(6).map(|e| e.try_into().unwrap()).collect()
 }
 
@@ -550,7 +572,7 @@ mod tests {
             { "name": "_APP", "host": true, "label": "APPS", "colour": "WHITE" },
             { "name": "_MOUSE", "label": "A LONGER ONE", "colour": "GREY" },
         ]});
-        let c = compile_layers(&doc, None, &names, &keyboard(), &CustomKeycodes::new(), 0);
+        let c = compile_layers(&doc, None, &names, &keyboard(), &CustomKeycodes::new(), 0, None);
         assert_eq!(c.errors, vec!["_MOUSE.colour: unknown colour GREY".to_string()]);
         let body: Vec<&[u8]> = c.data[20..].chunks(6).filter(|e| e[1] >= KIND_LAYER_COLOUR).collect();
         assert_eq!(body, vec![
@@ -570,10 +592,10 @@ mod tests {
             &[2, KIND_LAYER_LABEL, 3, 0, b'E', b'R'],
         ]);
         let old = KeyboardLayers { layer_fields: false, ..keyboard() };
-        let c = compile_layers(&doc, None, &names, &old, &CustomKeycodes::new(), 0);
+        let c = compile_layers(&doc, None, &names, &old, &CustomKeycodes::new(), 0, None);
         assert_eq!((c.entries, c.errors.len()), (2 * 18, 2), "only the encoder leds: {:?}", c.errors);
         assert!(c.errors.contains(&"5 layer labels and colours: need keyboard firmware 5.20.0 or later".to_string()));
-        let c = compile_layers(&doc, Some(&doc), &names, &old, &CustomKeycodes::new(), 0);
+        let c = compile_layers(&doc, Some(&doc), &names, &old, &CustomKeycodes::new(), 0, None);
         assert!(c.errors.is_empty(), "the factory's: the keyboard has them compiled in: {:?}", c.errors);
     }
 
@@ -624,7 +646,7 @@ mod tests {
         qwerty["pedalKeys"] = json!([row(4, "MS_BTN1"), row(4, "MS_BTN2")]);
         qwerty["pedalLeds"] = json!([row(4, "CYAN"), row(4, "CYAN")]);
         let doc = json!({ "version": 1, "layers": [qwerty, { "name": "_APP", "host": true }, layer("_NAV"), layer("_GONE")] });
-        let c = compile_layers(&doc, None, &names, &keyboard(), &CustomKeycodes::new(), 0xA1B2_C3D4);
+        let c = compile_layers(&doc, None, &names, &keyboard(), &CustomKeycodes::new(), 0xA1B2_C3D4, None);
         let per_layer = 74 + 58 + 8 + 12 + 18;
         assert_eq!(c.entries, 2 * per_layer);
         assert_eq!(c.errors.len(), per_layer, "every _GONE cell left out");
@@ -650,14 +672,14 @@ mod tests {
         let host = names["layers"].as_array().unwrap().iter().map(|l| l["host"] == true).collect();
         let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true };
         let names = crate::layer_file::Names::parse(&names);
-        let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0);
+        let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, None);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
         // the two the host can't number, LT(0, KC_YAY) and DRG_TOG, are the factory's: left out, unreported
         // and every layer's label (4 entries) and colour (1), _APP's too
         assert_eq!(c.entries, 6 * (74 + 58 + 8 + 12 + 18) - 2 + 7 * 5);
         // the same cells edited are reported
         let edited = crate::layer_file::with_cells(&doc, &BTreeMap::from([("_NAV.keys.0.0".to_string(), json!("DRG_TOG"))])).0;
-        let c = compile_layers(&edited, Some(&doc), &names, &kb, &custom, 0);
+        let c = compile_layers(&edited, Some(&doc), &names, &kb, &custom, 0, None);
         assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
     }
 
@@ -676,10 +698,30 @@ mod tests {
         let doc = |led: &str| json!({"layers": [{"name": "_QWERTY", "keys": [["KC_A"]], "leds": [[led]]}]});
         let kb = keyboard();
         let custom = CustomKeycodes::new();
-        let old = compile_layers(&doc("RED"), None, &names, &kb, &custom, 1);
-        let new = compile_layers(&doc("GREEN"), None, &names, &kb, &custom, 2);
+        let old = compile_layers(&doc("RED"), None, &names, &kb, &custom, 1, None);
+        let new = compile_layers(&doc("GREEN"), None, &names, &kb, &custom, 2, None);
         assert_eq!(entries(&old).len(), 2);
         assert_eq!(live_cells(&entries(&old), &entries(&new)), vec![[0, KIND_LED, 0, 0, 85, 255]]);
+    }
+
+    #[test]
+    fn format_3_has_only_the_cells_that_differ_from_the_factory_file() {
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "RED", "values": [0, 255] }, { "name": "GREEN", "values": [85, 255] } ] }));
+        let doc = |led: &str| json!({"layers": [{"name": "_QWERTY", "keys": [["KC_A", "KC_B"]], "leds": [["RED", led]]}]});
+        let (kb, custom) = (keyboard(), CustomKeycodes::new());
+        let factory = doc("RED");
+        let c = compile_layers(&doc("GREEN"), Some(&factory), &names, &kb, &custom, 0x0102_0304, Some(0xF0F1_F2F3));
+        assert_eq!(c.data[4], FORMAT_SPARSE);
+        assert_eq!(&c.data[16..24], &[1, 2, 3, 4, 0xF0, 0xF1, 0xF2, 0xF3], "the layers.json's crc, then the factory file's");
+        assert_eq!(c.entries, 1);
+        assert_eq!(&c.data[6..8], &[0, 1]);
+        assert_eq!(c.data[12..16], crate::sync::crc32(&c.data[24..]).to_be_bytes(), "the crc covers the entries only");
+        assert_eq!(entries(&c), vec![[0, KIND_LED, 1, 0, 85, 255]]);
+        // the factory file itself: no cells
+        assert_eq!(compile_layers(&factory, Some(&factory), &names, &kb, &custom, 0, Some(1)).entries, 0);
+        // no factory file to leave cells out against: format 2, every cell
+        let full = compile_layers(&doc("GREEN"), None, &names, &kb, &custom, 0, Some(1));
+        assert_eq!((full.data[4], full.entries), (FORMAT_FROM_LAYERS, 4));
     }
 
     #[test]

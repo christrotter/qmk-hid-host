@@ -1041,7 +1041,11 @@ impl Worker {
             let doc = self.keyboard_layers_doc(&meta)?;
             let names = Names::parse(&parse(&names_bytes).unwrap_or_default());
             let factory = factory_bytes.as_deref().and_then(parse);
-            let built = layers::compile_layers(&doc, factory.as_ref(), &names, keyboard, custom, meta.crc);
+            // format 3, the cells that differ from the factory file, to a keyboard that reads it (firmware 5.22.0)
+            use crate::ident::{Support, IDENTS, LAYERS};
+            let sparse = matches!(IDENTS.support(LAYERS), Support::Has(v) if v >= layers::SPARSE_FROM_IDENT);
+            let sparse = factory_bytes.as_deref().filter(|_| sparse).map(crc32);
+            let built = layers::compile_layers(&doc, factory.as_ref(), &names, keyboard, custom, meta.crc, sparse);
             for e in &built.errors {
                 tracing::warn!("layers: left out {e}");
             }
@@ -1052,7 +1056,9 @@ impl Worker {
             let local = self.store.read_local(LAYERS_FILE).map(|d| crc32(&d));
             let live = &mut self.layers.live;
             if live.target.is_none_or(|t| t == meta.crc) || local == Some(meta.crc) {
-                live.from = Some((meta.crc, layers::entries(&built)));
+                // every cell, as a live edit's are compared: in format 3 a cell back to its factory value is missing
+                let every = if sparse.is_some() { layers::compile_layers(&doc, factory.as_ref(), &names, keyboard, custom, meta.crc, None) } else { built.clone() };
+                live.from = Some((meta.crc, layers::entries(&every)));
                 live.target = None;
             }
             let have = self.client.meta(KEYBOARD_FILE)?;
@@ -1269,7 +1275,7 @@ impl Worker {
         let names = Names::parse(&names);
         let factory = std::fs::read(self.store.dir().join(FACTORY_FILE)).ok().and_then(|b| parse(&b));
         let started = Instant::now();
-        let new = layers::entries(&layers::compile_layers(&doc, factory.as_ref(), &names, &keyboard, &custom, target));
+        let new = layers::entries(&layers::compile_layers(&doc, factory.as_ref(), &names, &keyboard, &custom, target, None));
         let cells = layers::live_cells(&from, &new);
         if cells.is_empty() {
             self.layers.live.from = Some((target, new)); // nothing the keyboard shows changed (a pedal cell, the format)
