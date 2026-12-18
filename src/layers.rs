@@ -21,6 +21,21 @@ pub const STATUS_FILE: &str = "layers-status.json";
 const SOURCE_ID: [u8; 2] = [0xBA, 0xCE];
 const SUB_INFO: u8 = 0x01;
 const SUB_NAME: u8 = 0x02;
+// live edits (firmware 5.21.0, _IDENT layers 5; the firmware's live-layer-edits.md): a save's changed cells, shown on
+// both halves at once while layers.json and layers.bin follow
+const SUB_LIVE_BEGIN: u8 = 0x03;
+const SUB_LIVE_ENTRIES: u8 = 0x04;
+const SUB_LIVE_COMMIT: u8 = 0x05;
+const LIVE_WAIT: Duration = Duration::from_millis(250);
+const LIVE_ATTEMPTS: usize = 3; // the whole batch, each time with new ids
+const LIVE_PER_PACKET: usize = 4;
+/// the most cells one live edit carries (the firmware's LAYERS_LIVE_MAX_ENTRIES); a bigger save goes by the files alone
+pub const LIVE_MAX_CELLS: usize = 64;
+/// `_IDENT`'s layers byte from which the keyboard takes live edits
+pub const LIVE_FROM_IDENT: u8 = 5;
+pub const LIVE_OK: u8 = 0;
+const LIVE_BAD: u8 = 2;
+pub const LIVE_RESULTS: &[&str] = &["ok", "full", "bad", "refused", "other-firmware"];
 const REPLY_WAIT: Duration = Duration::from_millis(300);
 const ATTEMPTS: usize = 3;
 
@@ -71,6 +86,22 @@ pub struct Info {
     pub layout_id: u32,
     pub layers: u8,
     pub entries: u16,
+    // firmware 5.21.0 (0 before): live edits held, the newest one's number, and the crc-32 of the layers.json the
+    // keyboard's layers.bin in use was built from (0: none, or format 1)
+    pub live_batches: u8,
+    pub live_newest: u8,
+    pub from_crc: u32,
+}
+
+/// One live edit: the cells (layers.bin's entries) of the host's layers.json (`target`, its crc-32) that differ from
+/// the one it was compared with (`base`), for the keyboard with this layout id
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveBatch {
+    pub number: u8, // 1-255
+    pub target: u32,
+    pub base: u32,
+    pub layout_id: u32,
+    pub cells: Vec<[u8; 6]>,
 }
 
 /// layers-overlay.json: `{"version": 1, "defines": {name: expression}, "cells": {"_NAV.keys.3.4": "KC_A", ...}}`.
@@ -86,6 +117,7 @@ pub struct Overlay {
     pub cells: BTreeMap<String, Value>,
 }
 
+#[derive(Clone)]
 pub struct Compiled {
     pub data: Vec<u8>,
     pub entries: usize,
@@ -290,6 +322,54 @@ fn build<'a>(
     Compiled { data, entries: entries.len(), errors }
 }
 
+/// A built layers.bin's cells
+pub fn entries(compiled: &Compiled) -> Vec<[u8; 6]> {
+    let header = if compiled.data.get(4) == Some(&FORMAT_FROM_LAYERS) { 20 } else { 16 };
+    compiled.data.get(header..).unwrap_or_default().chunks_exact(6).map(|e| e.try_into().unwrap()).collect()
+}
+
+/// A live edit's cells: those of `new` that `old` hasn't got, or has with another value. A cell `new` lacks (one that
+/// no longer resolves) isn't sent: a live edit only sets cells, and the files bring the rest
+pub fn live_cells(old: &[[u8; 6]], new: &[[u8; 6]]) -> Vec<[u8; 6]> {
+    let had: HashMap<[u8; 4], [u8; 2]> = old.iter().map(|e| ([e[0], e[1], e[2], e[3]], [e[4], e[5]])).collect();
+    new.iter().filter(|e| had.get(&[e[0], e[1], e[2], e[3]]) != Some(&[e[4], e[5]])).copied().collect()
+}
+
+fn live_packet(sub: u8, id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 32];
+    p[0..2].copy_from_slice(&SOURCE_ID);
+    p[2] = LAYERS_TYPE;
+    p[3] = sub;
+    p[4..6].copy_from_slice(&id.to_be_bytes());
+    p[6..6 + payload.len()].copy_from_slice(payload);
+    p
+}
+
+fn live_begin_packet(id: u16, b: &LiveBatch) -> Vec<u8> {
+    let mut payload = vec![b.number];
+    for v in [b.target, b.base, b.layout_id] {
+        payload.extend_from_slice(&v.to_be_bytes());
+    }
+    payload.push(b.cells.len() as u8);
+    live_packet(SUB_LIVE_BEGIN, id, &payload)
+}
+
+// the cells, then the commit, whose reply the batch waits for
+fn live_cell_packets(id: u16, b: &LiveBatch) -> Vec<Vec<u8>> {
+    let mut packets: Vec<Vec<u8>> = b
+        .cells
+        .chunks(LIVE_PER_PACKET)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let mut payload = vec![b.number, (i * LIVE_PER_PACKET) as u8];
+            payload.extend(chunk.iter().flatten());
+            live_packet(SUB_LIVE_ENTRIES, id, &payload)
+        })
+        .collect();
+    packets.push(live_packet(SUB_LIVE_COMMIT, id, &[b.number]));
+    packets
+}
+
 /// Asks the keyboard about its layers (`_LAYERS`, 0x10, firmware 5.11.0). One request at a time, through the request
 /// layer (keyboard/requests.rs); each is sent up to ATTEMPTS times, with a new id. None when the keyboard doesn't
 /// answer: older firmware, or none connected; why is logged.
@@ -302,6 +382,43 @@ impl LayersClient {
     pub fn new(host_to_device: broadcast::Sender<Vec<u8>>) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         LayersClient { host_to_device, id: seed as u16 }
+    }
+
+    // packets made for a fresh id each attempt, the reply the one to the last packet's request
+    fn exchange(&mut self, policy: Policy, packets: impl Fn(u16) -> Vec<Vec<u8>>) -> Result<Vec<u8>, requests::RequestError> {
+        let id = &mut self.id;
+        let reply = requests::request(&self.host_to_device, &REPLIES, policy, Source::Feature(crate::ident::LAYERS), || {
+            *id = id.wrapping_add(1);
+            let packets = packets(*id);
+            let (sub, want) = (packets.last().unwrap()[3], *id);
+            let matches: Matcher = Box::new(move |d| d.len() >= 32 && d[2] == LAYERS_TYPE && d[3] == sub && u16::from_be_bytes([d[4], d[5]]) == want);
+            (packets, matches)
+        })?;
+        Ok(reply.data)
+    }
+
+    /// Sends a live edit (firmware 5.21.0): begin, the cells and commit, the whole batch again up to LIVE_ATTEMPTS
+    /// times while the keyboard doesn't answer or says cells are missing. The keyboard's result (LIVE_RESULTS), or
+    /// why there was none
+    pub fn live(&mut self, batch: &LiveBatch) -> Result<u8, String> {
+        let policy = Policy { wait: LIVE_WAIT, attempts: 1 };
+        let mut last = String::new();
+        for _ in 0..LIVE_ATTEMPTS {
+            match self.exchange(policy, |id| vec![live_begin_packet(id, batch)]) {
+                Ok(r) if r[6] != LIVE_OK => return Ok(r[6]),
+                Ok(_) => {}
+                Err(e) => {
+                    last = format!("begin: {e}");
+                    continue;
+                }
+            }
+            match self.exchange(policy, |id| live_cell_packets(id, batch)) {
+                Ok(r) if r[6] == LIVE_BAD => last = "the keyboard said cells were missing or unknown".to_string(),
+                Ok(r) => return Ok(r[6]),
+                Err(e) => last = format!("commit: {e}"),
+            }
+        }
+        Err(last)
     }
 
     fn request(&mut self, sub: u8, arg: u8) -> Option<Vec<u8>> {
@@ -335,7 +452,15 @@ impl LayersClient {
             tracing::warn!("layers: the keyboard's overlay format is {}, this host's {FORMAT_VERSION}", r[6]);
             return None;
         }
-        Some(Info { status: r[7], layout_id: u32::from_be_bytes([r[8], r[9], r[10], r[11]]), layers: r[12], entries: u16::from_be_bytes([r[13], r[14]]) })
+        Some(Info {
+            status: r[7],
+            layout_id: u32::from_be_bytes([r[8], r[9], r[10], r[11]]),
+            layers: r[12],
+            entries: u16::from_be_bytes([r[13], r[14]]),
+            live_batches: r[15],
+            live_newest: r[16],
+            from_crc: u32::from_be_bytes([r[17], r[18], r[19], r[20]]),
+        })
     }
 
     pub fn layers(&mut self, info: &Info) -> Option<KeyboardLayers> {
@@ -534,6 +659,46 @@ mod tests {
         let edited = crate::layer_file::with_cells(&doc, &BTreeMap::from([("_NAV.keys.0.0".to_string(), json!("DRG_TOG"))])).0;
         let c = compile_layers(&edited, Some(&doc), &names, &kb, &custom, 0);
         assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
+    }
+
+    #[test]
+    fn live_cells_are_the_changed_and_new_ones() {
+        let old = [[0, KIND_LED, 1, 0, 0, 255], [0, KIND_KEY, 2, 0, 0, 4], [1, KIND_LED, 1, 0, 85, 255]];
+        let new = [[0, KIND_LED, 1, 0, 0, 255], [0, KIND_KEY, 2, 0, 0, 5], [1, KIND_LED, 1, 0, 85, 255], [2, KIND_DPAD, 0, 0, 1, 2]];
+        assert_eq!(live_cells(&old, &new), vec![[0, KIND_KEY, 2, 0, 0, 5], [2, KIND_DPAD, 0, 0, 1, 2]]);
+        // a cell gone from new isn't sent
+        assert!(live_cells(&new, &old[..2]).iter().all(|e| e[1] == KIND_KEY));
+    }
+
+    #[test]
+    fn live_cells_from_two_layer_files() {
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "RED", "values": [0, 255] }, { "name": "GREEN", "values": [85, 255] } ] }));
+        let doc = |led: &str| json!({"layers": [{"name": "_QWERTY", "keys": [["KC_A"]], "leds": [[led]]}]});
+        let kb = keyboard();
+        let custom = CustomKeycodes::new();
+        let old = compile_layers(&doc("RED"), None, &names, &kb, &custom, 1);
+        let new = compile_layers(&doc("GREEN"), None, &names, &kb, &custom, 2);
+        assert_eq!(entries(&old).len(), 2);
+        assert_eq!(live_cells(&entries(&old), &entries(&new)), vec![[0, KIND_LED, 0, 0, 85, 255]]);
+    }
+
+    #[test]
+    fn live_packets() {
+        let cells: Vec<[u8; 6]> = (0..5).map(|i| [0, KIND_LED, i, 0, 85, 255]).collect();
+        let b = LiveBatch { number: 7, target: 0x11223344, base: 0x55667788, layout_id: 0xAABBCCDD, cells };
+        let begin = live_begin_packet(0x0102, &b);
+        assert_eq!(&begin[..6], &[0xBA, 0xCE, LAYERS_TYPE, SUB_LIVE_BEGIN, 1, 2]);
+        assert_eq!(&begin[6..20], &[7, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0xAA, 0xBB, 0xCC, 0xDD, 5]);
+        let rest = live_cell_packets(0x0102, &b);
+        assert_eq!(rest.len(), 3, "two packets of cells (4, then 1), then the commit");
+        assert_eq!(&rest[0][3..8], &[SUB_LIVE_ENTRIES, 1, 2, 7, 0]);
+        assert_eq!(&rest[0][8..14], &[0, KIND_LED, 0, 0, 85, 255]);
+        assert_eq!(&rest[0][26..32], &[0, KIND_LED, 3, 0, 85, 255]);
+        assert_eq!(&rest[1][6..8], &[7, 4]);
+        assert_eq!(&rest[1][8..14], &[0, KIND_LED, 4, 0, 85, 255]);
+        assert!(rest[1][14..].iter().all(|b| *b == 0));
+        assert_eq!(&rest[2][3..7], &[SUB_LIVE_COMMIT, 1, 2, 7]);
+        assert!(rest.iter().all(|p| p.len() == 32));
     }
 
     #[test]

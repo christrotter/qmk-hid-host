@@ -754,6 +754,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if layers.source == .layerFile {
             // on the keyboard once the host has built layers.bin from the layers.json this Mac has
             let mine = layers.savedURL.flatMap { try? Data(contentsOf: $0) }.map { String(format: "%08x", LayerFile.crc32($0)) }
+            // shown on the keyboard as a live edit (firmware 5.21.0) while its flash catches up
+            if let mine, layerStatus["built_from"] as? String != mine, (layerStatus["live"] as? [String: Any])?["target"] as? String == mine {
+                return ("Saved: \(fromFactory). On the keyboard now; saving it to the keyboard's flash.", false)
+            }
             if let mine, layerStatus["built_from"] as? String != mine, layerStatus["keyboard"] as? String != "offline" {
                 return ("Saved: \(fromFactory). Waiting for the host to put it on the keyboard (is it running?).", false)
             }

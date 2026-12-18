@@ -65,6 +65,9 @@ const HISTORY_LIMIT: usize = 5; // versions per profile; the menu-bar app's Prof
 const WHOLE_FILE: &str = "(whole file)";
 
 const TICK: Duration = Duration::from_millis(500); // how often the files are checked for changes
+// how often this Mac's layers.json is looked at (its mtime and size) for a save to send as a live edit (firmware 5.21.0;
+// the firmware's live-layer-edits.md): the files still go on TICK and DEBOUNCE
+const LIVE_TICK: Duration = Duration::from_millis(100);
 // a changed file is backed up this long after its last change. the menu-bar app writes profiles.json and its history
 // within milliseconds of each other, so they still go in one sync
 const DEBOUNCE: Duration = Duration::from_millis(1500);
@@ -163,6 +166,19 @@ struct LayersSync {
     names_pulled: bool,     // the factory and names files were checked since the keyboard connected
     not_taken: Vec<String>, // the last factory merge's changes not taken, because the layer file had changed those cells
     pedals: PedalsSync,
+    info: Option<layers::Info>, // the keyboard's last LAYERS_INFO, as layers-status.json last said
+    live: LiveSync,
+}
+
+// live edits (firmware 5.21.0): a save's changed cells, sent the moment this Mac's layers.json changes, compared with
+// the layers.json the keyboard shows (its layers.bin's, or the last live edit's)
+#[derive(Default)]
+struct LiveSync {
+    stamp: Option<(std::time::SystemTime, u64)>, // layers.json's mtime and size when last looked at
+    from: Option<(u32, Vec<[u8; 6]>)>,           // the layers.json the keyboard shows, by crc-32, as cells
+    target: Option<u32>,                          // the last live edit's layers.json, until a layers.bin is built from it
+    number: u8,                                   // the last batch's
+    last: Option<Value>,                          // the last live edit, for layers-status.json
 }
 
 // the pedals' layer block (pedal_layers.rs): built from the pedal parts of the keyboard's layers.json, written when the
@@ -236,6 +252,8 @@ impl LayersSync {
             names_pulled: false,
             not_taken: vec![],
             pedals,
+            info: None,
+            live: LiveSync { number: (seed >> 3) as u8, ..Default::default() },
         }
     }
 
@@ -249,6 +267,8 @@ impl LayersSync {
         self.built_from = None;
         self.names_pulled = false;
         self.pedals.reset();
+        self.live.from = None; // a keyboard's live edits are gone with its power
+        self.live.target = None;
     }
 }
 
@@ -399,8 +419,16 @@ impl Worker {
 
     fn run(mut self, rx: mpsc::Receiver<Event>) {
         self.status("idle", "waiting for the keyboard".to_string());
+        let mut ticked: Option<Instant> = None;
         loop {
-            match rx.recv_timeout(TICK) {
+            let event = rx.recv_timeout(LIVE_TICK);
+            // a save shown on the keyboard before anything else this pass, the file sync after its DEBOUNCE
+            self.live_task();
+            if matches!(event, Err(mpsc::RecvTimeoutError::Timeout)) && ticked.is_some_and(|t| t.elapsed() < TICK) {
+                continue;
+            }
+            ticked = Some(Instant::now());
+            match event {
                 Ok(Event::Connected) => {
                     self.connected = true;
                     self.check_all = true;
@@ -1019,6 +1047,14 @@ impl Worker {
             }
             self.layers.errors = built.errors.clone();
             self.layers.built_entries = built.entries;
+            // what live edits are compared with: this, unless a live edit since is newer than it
+            // (or after a merge: the keyboard's file is this Mac's now, though not the live edit's)
+            let local = self.store.read_local(LAYERS_FILE).map(|d| crc32(&d));
+            let live = &mut self.layers.live;
+            if live.target.is_none_or(|t| t == meta.crc) || local == Some(meta.crc) {
+                live.from = Some((meta.crc, layers::entries(&built)));
+                live.target = None;
+            }
             let have = self.client.meta(KEYBOARD_FILE)?;
             if self.layers.resend || !have.as_ref().is_some_and(|m| m.crc == crc32(&built.data) && m.size as usize == built.data.len()) {
                 self.layers.resend = false;
@@ -1187,6 +1223,87 @@ impl Worker {
         Ok(true)
     }
 
+    // live edits (firmware 5.21.0, the firmware's live-layer-edits.md): every LIVE_TICK, a look at this Mac's layers.json;
+    // when it changed, its cells that differ from what the keyboard shows go to the keyboard at once as a live edit,
+    // which both halves show until the layers.bin built from it reaches them. The files go as before
+    fn live_task(&mut self) {
+        if !self.connected || !layer_file_supported() {
+            return;
+        }
+        let path = self.store.local_path(LAYERS_FILE);
+        let stamp = std::fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        if stamp == self.layers.live.stamp {
+            return;
+        }
+        self.layers.live.stamp = stamp;
+        match self.live_step() {
+            Ok(None) => {}
+            Ok(Some(last)) => {
+                self.layers.live.last = Some(last);
+                let info = self.layers.info.clone();
+                self.write_layers_status(info.as_ref());
+            }
+            Err(why) => tracing::warn!("layers: no live edit: {why}"),
+        }
+    }
+
+    // a live edit for this Mac's layers.json if it changed; what happened, for layers-status.json
+    fn live_step(&mut self) -> Result<Option<Value>, String> {
+        use crate::ident::{Support, IDENTS, LAYERS};
+        let Some((from_crc, from)) = self.layers.live.from.clone() else { return Ok(None) }; // no layers.bin built yet
+        let Some(bytes) = self.store.read_local(LAYERS_FILE) else { return Ok(None) };
+        let target = crc32(&bytes);
+        if target == from_crc {
+            return Ok(None);
+        }
+        // at home base, while the keyboard's own changes wait for Bring Them In, saves wait too
+        if self.held.is_some() || self.pending.as_ref().is_some_and(|p| p.file == LAYERS_FILE) {
+            return Ok(None);
+        }
+        if !matches!(IDENTS.support(LAYERS), Support::Has(v) if v >= layers::LIVE_FROM_IDENT) {
+            return Ok(None); // older firmware, or no _IDENT answer: the files alone
+        }
+        let Some((keyboard, custom)) = self.layers.keyboard.clone() else { return Ok(None) };
+        let doc = parse(&bytes).ok_or(format!("this Mac's {LAYERS_FILE} isn't json"))?;
+        let names = std::fs::read(self.store.dir().join(NAMES_FILE)).ok().and_then(|b| parse(&b)).ok_or(format!("no {NAMES_FILE}"))?;
+        let names = Names::parse(&names);
+        let factory = std::fs::read(self.store.dir().join(FACTORY_FILE)).ok().and_then(|b| parse(&b));
+        let started = Instant::now();
+        let new = layers::entries(&layers::compile_layers(&doc, factory.as_ref(), &names, &keyboard, &custom, target));
+        let cells = layers::live_cells(&from, &new);
+        if cells.is_empty() {
+            self.layers.live.from = Some((target, new)); // nothing the keyboard shows changed (a pedal cell, the format)
+            return Ok(None);
+        }
+        if cells.len() > layers::LIVE_MAX_CELLS {
+            tracing::info!("layers: {} cells changed, more than a live edit takes ({}); the files bring them", cells.len(), layers::LIVE_MAX_CELLS);
+            return Ok(Some(serde_json::json!({"cells": cells.len(), "result": "too-many", "at": Store::now()})));
+        }
+        let live = &mut self.layers.live;
+        live.number = live.number % 255 + 1;
+        let batch = layers::LiveBatch { number: live.number, target, base: from_crc, layout_id: keyboard.layout_id, cells };
+        let result = self.layers.client.live(&batch);
+        let ms = started.elapsed().as_millis() as u64;
+        let result = match result {
+            Ok(r) => {
+                let name = layers::LIVE_RESULTS.get(r as usize).copied().unwrap_or("unknown");
+                if r == layers::LIVE_OK {
+                    tracing::info!("layers: live edit {}: {} cells on the keyboard in {ms} ms ({LAYERS_FILE} {target:08x} over {from_crc:08x})", batch.number, batch.cells.len());
+                    self.layers.live.from = Some((target, new));
+                    self.layers.live.target = Some(target);
+                } else {
+                    tracing::warn!("layers: live edit {}: the keyboard said {name}; the files bring it", batch.number);
+                }
+                name.to_string()
+            }
+            Err(why) => {
+                tracing::warn!("layers: live edit {}: {why}; the files bring it", batch.number);
+                "no-reply".to_string()
+            }
+        };
+        Ok(Some(serde_json::json!({"batch": batch.number, "cells": batch.cells.len(), "result": result, "ms": ms, "at": Store::now()})))
+    }
+
     // the layers overlay: asks a newly connected keyboard about its layers, builds layers.bin from layers-overlay.json
     // whenever either changes and pushes it if the keyboard's differs, and keeps layers-status.json current for the
     // menu-bar app
@@ -1286,6 +1403,7 @@ impl Worker {
     // layers-status.json, for the menu-bar app: what the keyboard is doing with the overlay, and what was built for it.
     // written only when it changes
     fn write_layers_status(&mut self, info: Option<&layers::Info>) {
+        self.layers.info = info.cloned();
         let keyboard = match (&self.layers.keyboard, info) {
             (None, _) if self.connected => "unsupported",
             (None, _) | (_, None) => "offline",
@@ -1307,6 +1425,14 @@ impl Worker {
             "built_from": self.layers.built_from.map(|b| format!("{:08x}", b.0)),
             // the pedals' layer block, from the same layers.json (pedal_layers.rs)
             "pedals": self.layers.pedals.status,
+            // live edits (firmware 5.21.0): `target` is the layers.json the last one was from, by crc-32, until a
+            // layers.bin is built from it (the app's "on the keyboard now"); `batches` and `newest` the keyboard's
+            "live": {
+                "target": self.layers.live.target.map(|t| format!("{t:08x}")),
+                "batches": info.map_or(0, |i| i.live_batches),
+                "newest": info.map_or(0, |i| i.live_newest),
+                "last": self.layers.live.last,
+            },
         });
         if self.layers.status.as_ref() == Some(&status) {
             return;
