@@ -331,6 +331,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         get { keyboardBoard.below }
         set {
             keyboardBoard.below = newValue
+            updateNote()
             rebuildActionMenus() // their Keep items name it
         }
     }
@@ -362,6 +363,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private let accessButton = ThemedButton(title: "Open Accessibility Settings", target: nil, action: nil)
     private let launchButton = ThemedButton(title: "Launch", target: nil, action: nil)
     let status = NSTextField(wrappingLabelWithString: "")
+    /// What the page is, under the fields: a base layer's page has the same line.
+    private let note = NSTextField(wrappingLabelWithString: "")
 
     init(name: String, profile: [String: Any], draft: Bool, file: ProfilesFile) {
         originalName = name
@@ -414,36 +417,34 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     // MARK: building
 
     private func build() {
-        let form = NSGridView(views: [])
-        func formRow(_ title: String, _ views: [NSView]) {
-            let label = self.label(title)
-            let stack = NSStackView(views: views)
-            stack.orientation = .horizontal
-            form.addRow(with: [label, stack])
-        }
+        // the label, name and colour in one row, then a line on what the page is, as a base layer's page has them
+        let form = NSStackView()
         nameField.placeholderString = "profile name"
         nameField.delegate = self
         labelField.placeholderString = "up to 8 characters"
         labelField.delegate = self
-        // the label first: it's what the keyboard's screens show (on the board above)
-        formRow("Display label:", [labelField, label("Profile name:"), nameField])
         fillColours(colour, none: "None")
         colour.target = self
         colour.action = #selector(changed(_:))
-        formRow("Layer colour:", [colour])
+        // the label first: it's what the keyboard's screens show (on the board above)
+        for v in [label("Display label:"), labelField, label("Profile name:"), nameField, label("Layer colour:"), colour] {
+            form.addArrangedSubview(v)
+        }
+        form.setCustomSpacing(20, after: labelField)
+        form.setCustomSpacing(20, after: nameField)
+        form.alignment = .firstBaseline
+        form.spacing = 8
+        note.textColor = Theme.secondaryText
+        labels.append(note)
         urlField.placeholderString = "https://… (the app's keyboard shortcuts page, optional)"
         urlField.delegate = self
-        form.column(at: 0).xPlacement = .trailing
-        form.rowAlignment = .firstBaseline
-        // the pane's spare height goes below the editor, not between the form's rows
         form.setContentHuggingPriority(.defaultHigh, for: .vertical)
-        form.setContentHuggingPriority(.defaultHigh, for: .horizontal) // or the label column takes the pane's spare width
         listGrid.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         listGrid.setContentHuggingPriority(.defaultHigh, for: .vertical)
         listGrid.rowAlignment = .none
         listGrid.yPlacement = .center
         for field in [nameField, labelField, urlField] { field.font = Theme.field }
-        nameField.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        nameField.widthAnchor.constraint(equalToConstant: 200).isActive = true
         labelField.widthAnchor.constraint(equalToConstant: 120).isActive = true
         urlField.widthAnchor.constraint(equalToConstant: 380).isActive = true
 
@@ -510,7 +511,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         }
         boards.orientation = .vertical
         boards.alignment = .centerX
-        boards.spacing = 16
+        boards.spacing = 12 // as the base layer page's keyboard and pedals
         keyboardBoard.translatesAutoresizingMaskIntoConstraints = false
         keyboardBoard.heightAnchor.constraint(equalTo: keyboardBoard.widthAnchor, multiplier: 1 / keyboardBoard.aspect).isActive = true
         // the pane's width when there's room, narrower (and so shorter) when the pane is too short for it. Below the split's
@@ -546,10 +547,14 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
 
         view.orientation = .vertical
         view.alignment = .leading
-        view.spacing = 12
-        view.edgeInsets = NSEdgeInsets(top: Theme.paneInset, left: Theme.paneInset, bottom: 8, right: Theme.paneInset)
-        for v in [form, boards, status] as [NSView] { view.addView(v, in: .top) }
-        boards.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.paneInset).isActive = true
+        // the base layer page's margins and gaps (ProfilesWindow's buildLayerPage), so the two pages line up
+        view.spacing = 8
+        view.edgeInsets = NSEdgeInsets(top: 8, left: Theme.windowInset, bottom: 8, right: Theme.windowInset)
+        for v in [form, note, boards, status] as [NSView] { view.addView(v, in: .top) }
+        view.setCustomSpacing(12, after: boards)
+        note.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.windowInset).isActive = true
+        boards.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.windowInset).isActive = true
+        updateNote()
         view.addView(shortcutsSection(), in: .bottom)
         view.addView(matchBar(), in: .bottom)
     }
@@ -692,15 +697,24 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         applyMatchColours()
         shortcutStatus.textColor = Theme.secondaryText
         status.textColor = Theme.secondaryText
+        note.textColor = Theme.secondaryText
         board.needsDisplay = true
         keyboardBoard.needsDisplay = true
     }
 
     /// Tells the window, and redraws the board, whenever the profile changes.
     private func notifyChange() {
+        updateNote()
         board.needsDisplay = true
         keyboardBoard.needsDisplay = true
         onChange?()
+    }
+
+    private func updateNote() {
+        let title = name.isEmpty ? "This profile" : name
+        let below = bottomLayer.map { " Faint labels are keys it leaves alone, showing \($0.title)'s." } ?? ""
+        let text = "\(title): profiles.json, the keys it sets notched. Click a key, dpad, encoder or pedal to change it." + below
+        if note.stringValue != text { note.stringValue = text }
     }
 
     // MARK: board

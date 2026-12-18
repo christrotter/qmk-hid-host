@@ -592,7 +592,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             // the keyboard, its own shape, as wide as the page when the page is tall enough for it and the pedals
             layerBoard.topAnchor.constraint(equalTo: layerNote.bottomAnchor, constant: 8),
             layerBoard.centerXAnchor.constraint(equalTo: layerPage.centerXAnchor),
-            layerBoard.widthAnchor.constraint(lessThanOrEqualTo: layerPage.widthAnchor, constant: -20),
+            layerBoard.widthAnchor.constraint(lessThanOrEqualTo: layerPage.widthAnchor, constant: -2 * Theme.windowInset),
             layerBoardShape,
             // the pedals under it, at their share of its width
             layerPedals.topAnchor.constraint(equalTo: layerBoard.bottomAnchor, constant: 12),
@@ -601,7 +601,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerPedalsShape,
             layerPedals.bottomAnchor.constraint(lessThanOrEqualTo: layerPage.bottomAnchor, constant: -10),
         ])
-        let fill = layerBoard.widthAnchor.constraint(equalTo: layerPage.widthAnchor, constant: -20)
+        let fill = layerBoard.widthAnchor.constraint(equalTo: layerPage.widthAnchor, constant: -2 * Theme.windowInset)
         fill.priority = .init(240) // below the split's holding priorities, as the profile editor's board
         fill.isActive = true
         layerPedals.isHidden = !Devices.hasPedals
