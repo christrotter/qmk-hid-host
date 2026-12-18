@@ -705,8 +705,19 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     /// A colour as a swatch's id: "" for none, a QMK name, or a colour of its own by its hex code.
     private static func swatchId(_ value: Any?) -> String { colourChoice(value)?.title ?? "" }
 
+    /// A swatch's id as the editor shows it: Transparent, or the colour's hex code (QMK's names are blocks, not words).
     private static func colourTitle(_ id: String) -> String {
-        id.isEmpty ? "Transparent" : id.hasPrefix("#") ? id : id.capitalized
+        if id.isEmpty { return "Transparent" }
+        if id.hasPrefix("#") { return id }
+        if let hs = customHueSat(id) { return colourHex(hue: hs[0], sat: hs[1]) }
+        return Theme.qmkColour(id).map(colourHex) ?? id
+    }
+
+    /// A custom palette block's id, `hs:h,s`, as [h, s]: kept exact, where a hex code would round.
+    private static func customHueSat(_ id: String) -> [Int]? {
+        guard id.hasPrefix("hs:") else { return nil }
+        let hs = id.dropFirst(3).split(separator: ",").compactMap { Int($0) }
+        return hs.count == 2 ? hs : nil
     }
 
     func editorHeader() -> KeyEditorHeader {
@@ -743,23 +754,34 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         let targets = openLeds
         return targets.enumerated().map { n, t in
             let id = Self.swatchId(ledValue(t))
-            return KeyEditorLed(title: targets.count == 1 ? "" : ["Still", "⟲ Turning", "⟳ Turning"][n], selected: id,
-                                shown: Self.colourTitle(id))
+            let shown = Self.colourTitle(id)
+            // a colour of its own that looks like a block (RED picked as #FF0000) rings that block
+            let block = editorSwatches(led: n).first { $0.id == id || $0.title == shown }
+            return KeyEditorLed(title: targets.count == 1 ? "" : ["Still", "⟲ Turning", "⟳ Turning"][n], selected: block?.id ?? id,
+                                shown: shown)
         }
     }
 
-    /// Transparent (the keyboard's own colours), QMK's colour names, and a colour of its own if the led has one.
-    func editorSwatches(led: Int) -> (main: [LedSwatch], named: [LedSwatch]) {
+    /// Transparent (the keyboard's own colours), QMK's colours as blocks (saved by name), then the custom palette and
+    /// the led's own colour (saved as [h, s]), each look once.
+    func editorSwatches(led: Int) -> [LedSwatch] {
         let encoder = openSlotName.map(encoders.contains) ?? false
         var list = [LedSwatch(id: "", title: "Transparent", tip: encoder ? "the encoder's usual colours (the firmware's config.h)"
                                 : "the keyboard's own colour", look: .transparent)]
-        list += colourNames.map { LedSwatch(id: $0, title: $0.capitalized, tip: $0, look: .colour(Theme.qmkColour($0) ?? .gray)) }
+        var seen: Set<String> = []
+        func add(_ id: String, tip: String?, palette: [Int]? = nil) {
+            let title = Self.colourTitle(id)
+            guard seen.insert(title).inserted else { return }
+            list.append(LedSwatch(id: id, title: title, tip: tip ?? title, look: .colour(Theme.qmkColour(title) ?? .gray), palette: palette))
+        }
+        colourNames.forEach { add($0, tip: nil) }
+        let mine = "a colour of your own, picked with +"
+        CustomLedColours.all.forEach { add("hs:\($0[0]),\($0[1])", tip: mine, palette: $0) }
         let targets = openLeds
         if led < targets.count, let hs = colourChoice(ledValue(targets[led]))?.hueSat {
-            let hex = colourHex(hue: hs[0], sat: hs[1])
-            list.append(LedSwatch(id: hex, title: hex, tip: "a colour of its own, picked with +", look: .colour(Theme.qmkColour(hex) ?? .gray)))
+            add(colourHex(hue: hs[0], sat: hs[1]), tip: mine)
         }
-        return (list, [])
+        return list
     }
 
     /// What the search lists for a row: the app's menu shortcuts, then the pedal's mouse and modifier keys or the
@@ -817,6 +839,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         guard led < targets.count else { return }
         let now = ledValue(targets[led])
         if id.isEmpty { return setLedValue(nil, targets[led]) }
+        if let hs = Self.customHueSat(id) { return setLedValue(hs, targets[led]) }
         if id.hasPrefix("#") {
             // a colour of its own: the one it has, or one typed as hex
             if Self.swatchId(now) == id { return }

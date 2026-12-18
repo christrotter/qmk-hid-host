@@ -3,7 +3,8 @@ import AppKit
 // The popover a board part opens, one design for a base layer's part and an app profile's slot (issue 44, option B of
 // the mockups): the part as a keycap with its name and what it does, the cell being edited when it has more than one
 // (an encoder's two turns), a search box with the list of what it can do under it, narrowed as you type, Record and
-// Transparent beside it, and its led as a row of swatches. The base layer (LayerEditController) and the app profile
+// Transparent beside it, and its led as a row of colour blocks (no names: the named colours are the default blocks, and
+// + adds one of your own, kept for every led after; improvements.md, 2026-12-18). The base layer (LayerEditController) and the app profile
 // (ProfileForm) each say what's there and take the changes, through KeyEditorSource; the editor holds no data of its own.
 
 /// A led colour as a swatch shows it.
@@ -17,9 +18,10 @@ enum SwatchLook {
 /// A colour a led can be set to.
 struct LedSwatch {
     let id: String // what KeyEditorSource.editorSetLed gets back
-    let title: String // its name, shown when it's chosen
+    let title: String // shown when it's chosen: Transparent, Off ... or the colour's hex code
     let tip: String
     let look: SwatchLook
+    var palette: [Int]? = nil // the custom palette's [h, s] it came from, which a right-click removes
 }
 
 /// One keycode cell: a key's, or one of an encoder's turns.
@@ -56,9 +58,9 @@ protocol KeyEditorSource: AnyObject {
     func editorHeader() -> KeyEditorHeader
     func editorCells() -> [KeyEditorCell]
     func editorLeds() -> [KeyEditorLed]
-    /// The colours a led can take: a swatch each, then any by name that would look like one of them (the keymap's
-    /// TOG_NAV ...), offered in a popup.
-    func editorSwatches(led: Int) -> (main: [LedSwatch], named: [LedSwatch])
+    /// The colours a led can take, each look once: the defaults, then the custom palette (CustomLedColours) and the
+    /// led's own colour if it's neither.
+    func editorSwatches(led: Int) -> [LedSwatch]
     func editorCandidates(cell: Int) -> [KeycodeCandidate]
     func editorCheck(_ text: String, cell: Int) -> String?
     func editorSet(_ keycode: String?, cell: Int)
@@ -91,7 +93,6 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
     private let ledTitle = NSTextField(labelWithString: "")
     private let ledControl = ThemedSegmentedControl()
     private let swatches = SwatchGrid()
-    private let named = ThemedPopUpButton()
     private let accessoryHolder = NSStackView()
     private var built = false
     private var cell = 0, led = 0
@@ -99,14 +100,12 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
     private var heldModifier: Int?
     private var colourPopover: NSPopover?
     private var themeObserver: NSObjectProtocol?
-    private var menuObservers: [NSObjectProtocol] = []
 
     private var width: CGFloat { Theme.isPixel ? 500 : 440 }
 
     deinit {
         stopRecording()
         themeObserver.map(NotificationCenter.default.removeObserver)
-        menuObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
     /// Opens the editor by a part, in a popover of its own: one closing after this was asked for (the last part's) is
@@ -184,26 +183,30 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
             self.reload()
         }
         swatches.onCustom = { [weak self] anchor in self?.customColour(anchor) }
-        named.target = self
-        named.action = #selector(namedChosen)
+        swatches.onRemove = { [weak self] swatch in
+            guard let self, let source = self.source, let hs = swatch.palette else { return }
+            // a led of this part that has it goes back to transparent, so the block goes now, not at the next pick; which
+            // ones is asked before the removal, while the block is still the one they ring (a profile's own colour has
+            // another id once the palette's block is gone)
+            let using = source.editorLeds().enumerated().filter { $0.element.selected == swatch.id }.map(\.offset)
+            CustomLedColours.remove(hs)
+            for i in using {
+                if let transparent = source.editorSwatches(led: i).first(where: { if case .transparent = $0.look { true } else { false } }) {
+                    source.editorSetLed(transparent.id, led: i)
+                }
+            }
+            self.reload()
+        }
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
-        for v in [header, warningsField, cellControl, search.view, ledTitle, ledControl, swatches, named, accessoryHolder] as [NSView] {
+        for v in [header, warningsField, cellControl, search.view, ledTitle, ledControl, swatches, accessoryHolder] as [NSView] {
             stack.addArrangedSubview(v)
         }
         stack.setCustomSpacing(14, after: search.view)
         stack.setCustomSpacing(6, after: ledTitle)
         widthConstraints()
-        // the named colours' 8-bit menu is a window of its own, and a click in it would close a transient popover
-        for (name, behavior) in [(ThemedPopUpButton.menuWillOpen, NSPopover.Behavior.applicationDefined),
-                                 (ThemedPopUpButton.menuDidClose, .transient)] {
-            menuObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                guard let self, note.object as? NSView === self.named else { return }
-                self.popover?.behavior = behavior
-            })
-        }
         themeObserver = NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
             self?.restyle()
         }
@@ -297,7 +300,6 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         ledTitle.isHidden = !hasLeds
         ledControl.isHidden = leds.count < 2
         swatches.isHidden = !hasLeds
-        named.isHidden = true
         guard hasLeds else { return }
         let l = leds[led]
         ledTitle.stringValue = leds.count == 1 ? "LED · \(l.shown)" : "LEDs · \(l.title): \(l.shown)"
@@ -306,25 +308,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
             for (i, x) in leds.enumerated() { ledControl.setLabel(x.title, forSegment: i) }
             ledControl.selectedSegment = led
         }
-        let (main, byName) = source.editorSwatches(led: led)
-        swatches.set(main, selected: l.selected)
-        named.isHidden = byName.isEmpty
-        if !byName.isEmpty {
-            named.removeAllItems()
-            named.addItem(withTitle: "The keymap's colours by name")
-            named.lastItem?.representedObject = nil
-            for s in byName {
-                named.addItem(withTitle: s.title)
-                named.lastItem?.image = SwatchGrid.image(s.look)
-                named.lastItem?.toolTip = s.tip
-                named.lastItem?.representedObject = s.id
-            }
-            if let item = named.itemArray.first(where: { $0.representedObject as? String == l.selected }) {
-                named.select(item)
-            } else {
-                named.selectItem(at: 0)
-            }
-        }
+        swatches.set(source.editorSwatches(led: led), selected: l.selected)
     }
 
     static func short(_ text: String, _ n: Int) -> String { text.count > n ? text.prefix(n - 1) + "…" : text }
@@ -339,12 +323,6 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
 
     @objc private func ledChosen() {
         led = ledControl.selectedSegment
-        reload()
-    }
-
-    @objc private func namedChosen() {
-        guard let id = named.selectedItem?.representedObject as? String else { return reload() }
-        source?.editorSetLed(id, led: led)
         reload()
     }
 
@@ -370,6 +348,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         picker.popover = p
         let index = led
         picker.done = { [weak self] h, s in
+            CustomLedColours.add(hue: h, sat: s)
             self?.source?.editorSetLedCustom(hue: h, sat: s, led: index)
             self?.reload()
         }
@@ -496,10 +475,33 @@ final class KeycapView: NSView {
 
 // MARK: - the swatches
 
-/// A led's colours as a row of swatches (wrapping), the chosen one ringed, then + for a colour of its own.
+/// The colours picked with +, as QMK's hue and saturation, newest first: blocks after the defaults in every key editor,
+/// a base layer's and an app profile's, kept in the app's defaults until removed (a block's right-click).
+enum CustomLedColours {
+    private static let key = "customLedColours"
+
+    static var all: [[Int]] {
+        (UserDefaults.standard.array(forKey: key) as? [[Int]] ?? []).filter { $0.count == 2 && $0.allSatisfy((0...255).contains) }
+    }
+
+    static func add(hue: Int, sat: Int) {
+        let list = [[hue, sat]] + all.filter { $0 != [hue, sat] }
+        UserDefaults.standard.set(list, forKey: key)
+    }
+
+    static func remove(_ hs: [Int]) {
+        UserDefaults.standard.set(all.filter { $0 != hs }, forKey: key)
+    }
+}
+
+/// A led's colours as rows of swatches (wrapping), the chosen one ringed, then + for a colour of its own, then empty
+/// blocks (each also a +) to fill four rows at least.
 final class SwatchGrid: NSView {
     var onPick: (String) -> Void = { _ in }
     var onCustom: (NSView) -> Void = { _ in }
+    var onRemove: (LedSwatch) -> Void = { _ in }
+    private static let minRows = 4
+    private var swatchCount = 0
     var width: CGFloat = 440 { didSet { layoutSwatches() } }
     private var buttons: [SwatchButton] = []
     private static let size: CGFloat = 24, gap: CGFloat = 6
@@ -513,23 +515,51 @@ final class SwatchGrid: NSView {
             b.setAccessibilityLabel(s.title)
             b.isChosen = s.id == selected
             b.onPress = { [weak self] in self?.onPick(s.id) }
+            if s.palette != nil {
+                let menu = NSMenu()
+                let item = NSMenuItem(title: "Remove from Palette", action: #selector(SwatchButton.removePressed), keyEquivalent: "")
+                item.target = b
+                menu.addItem(item)
+                b.menu = menu
+                b.onRemove = { [weak self] in self?.onRemove(s) }
+                b.toolTip = (b.toolTip ?? "") + " (right-click to remove)"
+            }
             return b
         }
-        let plus = SwatchButton(look: nil)
-        plus.toolTip = "Custom…: any colour, on a wheel or as a hex code"
-        plus.setAccessibilityLabel("Custom colour")
-        plus.onPress = { [weak self, weak plus] in
-            guard let self, let plus else { return }
-            self.onCustom(plus)
-        }
-        buttons.append(plus)
+        swatchCount = buttons.count
+        buttons.append(customButton(empty: false))
         buttons.forEach(addSubview)
         layoutSwatches()
     }
 
+    private func customButton(empty: Bool) -> SwatchButton {
+        let b = SwatchButton(look: nil, empty: empty)
+        b.toolTip = "Custom…: any colour, on a wheel or as a hex code"
+        b.setAccessibilityLabel("Custom colour")
+        b.onPress = { [weak self, weak b] in
+            guard let self, let b else { return }
+            self.onCustom(b)
+        }
+        return b
+    }
+
+    private var perRow: Int { max(1, Int((width + Self.gap) / (Self.size + Self.gap))) }
+
     private func layoutSwatches() {
+        // the swatches and + first, then empty blocks to the end of the last row, four rows at least
+        let filled = swatchCount + 1
+        let rows = max(Self.minRows, (filled + perRow - 1) / perRow)
+        let empties = buttons.dropFirst(filled)
+        if empties.count != rows * perRow - filled {
+            empties.forEach { $0.removeFromSuperview() }
+            buttons.removeLast(empties.count)
+            for _ in 0..<(rows * perRow - filled) {
+                let b = customButton(empty: true)
+                buttons.append(b)
+                addSubview(b)
+            }
+        }
         let step = Self.size + Self.gap
-        let perRow = max(1, Int((width + Self.gap) / step))
         for (i, b) in buttons.enumerated() {
             b.frame = NSRect(x: CGFloat(i % perRow) * step + 3, y: CGFloat(i / perRow) * step + 3, width: Self.size, height: Self.size)
         }
@@ -537,28 +567,22 @@ final class SwatchGrid: NSView {
     }
 
     override var intrinsicContentSize: NSSize {
-        let step = Self.size + Self.gap
-        let perRow = max(1, Int((width + Self.gap) / step))
         let rows = max(1, (buttons.count + perRow - 1) / perRow)
-        return NSSize(width: width, height: CGFloat(rows) * step + 2)
+        return NSSize(width: width, height: CGFloat(rows) * (Self.size + Self.gap) + 2)
     }
 
-    /// A swatch as a menu item's image.
-    static func image(_ look: SwatchLook) -> NSImage {
-        NSImage(size: NSSize(width: 12, height: 12), flipped: false) { r in
-            SwatchButton.paint(look, in: r, pixel: false)
-            return true
-        }
-    }
 }
 
 final class SwatchButton: NSButton {
     let look: SwatchLook? // nil: the + for a custom colour
+    let empty: Bool // with no look: an empty block, a + without its cross
     var isChosen = false { didSet { needsDisplay = true } }
     var onPress: () -> Void = {}
+    var onRemove: () -> Void = {}
 
-    init(look: SwatchLook?) {
+    init(look: SwatchLook?, empty: Bool = false) {
         self.look = look
+        self.empty = empty
         super.init(frame: .zero)
         isBordered = false
         title = ""
@@ -569,6 +593,8 @@ final class SwatchButton: NSButton {
     required init?(coder: NSCoder) { fatalError() }
 
     @objc private func pressed() { onPress() }
+
+    @objc func removePressed() { onRemove() }
 
     static func paint(_ look: SwatchLook, in r: NSRect, pixel: Bool) {
         let shape = NSBezierPath(roundedRect: r, xRadius: pixel ? 0 : 4, yRadius: pixel ? 0 : 4)
@@ -611,8 +637,12 @@ final class SwatchButton: NSButton {
             let shape = NSBezierPath(roundedRect: r, xRadius: pixel ? 0 : 4, yRadius: pixel ? 0 : 4)
             Theme.panelBackground.setFill()
             shape.fill()
-            Theme.line.setStroke()
+            (empty ? Theme.line.withAlphaComponent(0.5) : Theme.line).setStroke()
             shape.stroke()
+            if empty {
+                if isHighlighted { drawRing(pixel) }
+                return
+            }
             let plus = NSBezierPath()
             plus.move(to: NSPoint(x: r.midX, y: r.minY + 5))
             plus.line(to: NSPoint(x: r.midX, y: r.maxY - 5))
@@ -622,12 +652,14 @@ final class SwatchButton: NSButton {
             Theme.text.setStroke()
             plus.stroke()
         }
-        if isChosen || isHighlighted {
-            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: pixel ? 0 : 6, yRadius: pixel ? 0 : 6)
-            ring.lineWidth = 2
-            (isChosen ? Theme.accent : Theme.line).setStroke()
-            ring.stroke()
-        }
+        if isChosen || isHighlighted { drawRing(pixel) }
+    }
+
+    private func drawRing(_ pixel: Bool) {
+        let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: pixel ? 0 : 6, yRadius: pixel ? 0 : 6)
+        ring.lineWidth = 2
+        (isChosen ? Theme.accent : Theme.line).setStroke()
+        ring.stroke()
     }
 }
 

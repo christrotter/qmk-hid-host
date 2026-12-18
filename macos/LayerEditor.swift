@@ -119,9 +119,17 @@ final class LayerEditController: NSObject, KeyEditorSource {
 
     private static let specialTitles = ["___t___": "Transparent", "___o___": "Off", "___b___": "Base effect"]
 
-    /// A led cell's name as the editor shows it: transparent, off and the base effect in words, a colour of its own by
-    /// its hex code, the rest by the firmware's name.
-    private func ledTitle(_ cell: String) -> String { Self.specialTitles[cell] ?? colours.title(cell) }
+    /// A led cell as the editor shows it: transparent, off and the base effect in words, a colour by its hex code,
+    /// whether layers.json names it (`RED`, the keymap's `TOG_NAV`) or has it as [h, s]; a name it can't follow as is.
+    private func ledTitle(_ cell: String) -> String {
+        if let t = Self.specialTitles[cell] { return t }
+        switch look(cell) {
+        case .transparent: return colours.colour(cell) == nil ? cell : "Transparent"
+        case .off: return "Off"
+        case .base: return "Base effect"
+        case .colour: return colours.hueSat(cell).map { colourHex(hue: $0[0], sat: $0[1]) } ?? cell
+        }
+    }
 
     private func look(_ cell: String) -> SwatchLook {
         switch colours.colour(cell) {
@@ -183,41 +191,40 @@ final class LayerEditController: NSObject, KeyEditorSource {
         guard let (layerName, target, _) = current, let layer = layer(layerName) else { return [] }
         let cells = leds(layer, target)
         return cells.enumerated().map { i, v in
-            KeyEditorLed(title: cells.count == 1 ? "" : ["Still", "⟲ Turning", "⟳ Turning"][i], selected: v, shown: ledTitle(v))
+            // a name that looks like another's block (TOG_NAV as CHART) rings that block
+            let shown = ledTitle(v)
+            let block = editorSwatches(led: i).first { $0.id == v || $0.title == shown }
+            return KeyEditorLed(title: cells.count == 1 ? "" : ["Still", "⟲ Turning", "⟳ Turning"][i], selected: block?.id ?? v, shown: shown)
         }
     }
 
-    /// Each look once as a swatch, the first name with it (transparent, off, the base effect, the keyboard's colours);
-    /// the names that look like one of them (BLACK, the keymap's TOG_NAV ...) in the popup.
-    func editorSwatches(led: Int) -> (main: [LedSwatch], named: [LedSwatch]) {
+    /// Each look once as a block: transparent, off and the base effect, the firmware's and the keymap's colours (the
+    /// first name with a look is what a block saves, so layers.json keeps its names), then the custom palette and the
+    /// led's own colour, saved as [h, s].
+    func editorSwatches(led: Int) -> [LedSwatch] {
         var names = colours.names
         // the pedals' block has no base effect (the pedals' layer_block.c): transparent, off or a colour
         if isPedal { names.removeAll { ["___b___", "___n___"].contains($0) } }
-        let help = ledHelp
-        var seen: Set<String> = []
-        var main: [LedSwatch] = [], named: [LedSwatch] = []
-        for n in names {
-            let l = look(n)
-            let key: String
-            switch l {
-            case .transparent: key = "t"
-            case .off: key = "o"
-            case .base: key = "b"
-            case .colour: key = colours.hueSat(n).map { "\($0)" } ?? n
-            }
-            let special = Self.specialTitles[n] != nil
-            let swatch = LedSwatch(id: n, title: special ? Self.specialTitles[n]! : n, tip: help[n] ?? n, look: l)
-            if seen.insert(key).inserted { main.append(swatch) } else { named.append(swatch) }
-        }
-        // a colour of its own (layers.json's [h, s]), after the names
+        var own: [String] = []
         if let current, let layer = layer(current.layer) {
             let cells = leds(layer, current.target)
-            if led < cells.count, cells[led].hasPrefix("{") {
-                main.append(LedSwatch(id: cells[led], title: colours.title(cells[led]), tip: "a colour of its own, picked with +",
-                                      look: look(cells[led])))
-            }
+            if led < cells.count, cells[led].hasPrefix("{") { own.append(cells[led]) }
         }
-        return (main, named)
+        let custom = CustomLedColours.all.map { hs -> (String, [Int]?) in
+            let (h, s) = Self.ledHueSat(hs[0], hs[1])
+            return ("{\(h), \(s), 255}", hs)
+        }
+        let help = ledHelp
+        var seen: Set<String> = []
+        var list: [LedSwatch] = []
+        // (cell, mine, the palette entry it came from)
+        for (n, mine, hs) in names.map({ ($0, false, nil as [Int]?) }) + (custom + own.map { ($0, nil) }).map({ ($0.0, true, $0.1) }) {
+            let title = ledTitle(n)
+            guard colours.colour(n) != nil || mine, seen.insert(title).inserted else { continue }
+            list.append(LedSwatch(id: n, title: title, tip: help[n] ?? (mine ? "a colour of your own, picked with +" : title), look: look(n),
+                                  palette: hs))
+        }
+        return list
     }
 
     /// What the search lists on a base layer: the layer keys for each layer, the keymap's own names, then every QMK

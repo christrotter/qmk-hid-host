@@ -9,7 +9,12 @@ import AppKit
 
 /// A custom colour's popup title: its hex code at full brightness, e.g. "#FF8000".
 func colourHex(hue: Int, sat: Int) -> String {
-    let c = NSColor(hue: CGFloat(hue) / 255, saturation: CGFloat(sat) / 255, brightness: 1, alpha: 1).usingColorSpace(.sRGB)!
+    colourHex(NSColor(hue: CGFloat(hue) / 255, saturation: CGFloat(sat) / 255, brightness: 1, alpha: 1))
+}
+
+/// A colour's hex code, as a swatch's title.
+func colourHex(_ colour: NSColor) -> String {
+    let c = colour.usingColorSpace(.sRGB) ?? colour
     return String(format: "#%02X%02X%02X", Int((c.redComponent * 255).rounded()), Int((c.greenComponent * 255).rounded()),
                   Int((c.blueComponent * 255).rounded()))
 }
