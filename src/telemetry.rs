@@ -1,4 +1,4 @@
-// The keyboard's scan telemetry (_TELEMETRY, 0x15; firmware 5.23.0, the flash reads 5.24.0; _IDENT byte 16; the
+// The keyboard's scan telemetry (_TELEMETRY, 0x15; firmware 5.23.0, the flash reads 5.24.0, the cache 5.25.0; _IDENT byte 16; the
 // firmware's telemetry.c): once a second, while the host's heartbeat runs, the keyboard's master half sends its scans for that second and where its
 // main loop's time went. The read thread appends each to a csv beside the host's log, so a scan dip can be timed
 // against this host's log (`pipeline.sh scans`). Not relayed.
@@ -12,7 +12,7 @@ const FORMAT: u8 = 1;
 const MAX_BYTES: u64 = 5_000_000; // a file this big is moved to .1, .1 to .2 and so on: a day is ~4 MB
 const KEEP: usize = 10; // files in all, this one and .1 to .9; the oldest goes, so at most ~50 MB
 pub const HEADER: &str =
-    "time,device,second,scans,longest_us,storage_ms,idle_ms,other_ms,pages,erases,host_packets,split_rpcs,copy,reads,read_kb,storage_run_ms\n";
+    "time,device,second,scans,longest_us,storage_ms,idle_ms,other_ms,pages,erases,host_packets,split_rpcs,copy,reads,read_kb,storage_run_ms,cache_hit_pct\n";
 static HEADER_CHECKED: AtomicBool = AtomicBool::new(false); // a file from an older host, with other columns, is moved to .1 first
 
 /// One second of the keyboard's telemetry
@@ -33,6 +33,7 @@ pub struct Second {
     pub reads: u16,          // flash reads (littlefs's)
     pub read_kb: f32,        // what they read
     pub storage_run_ms: f32, // the file thread's longest run without a switch: how long it kept the main loop out at once
+    pub cache_hit_pct: Option<u8>, // 5.25.0: littlefs's reads the line cache answered; None with no reads (255)
 }
 
 pub fn parse(d: &[u8]) -> Option<Second> {
@@ -55,12 +56,13 @@ pub fn parse(d: &[u8]) -> Option<Second> {
         reads: u(25),
         read_kb: u(27) as f32 * 16.0 / 1024.0,
         storage_run_ms: u(29) as f32 / 10.0,
+        cache_hit_pct: (d[31] != 255).then_some(d[31]),
     })
 }
 
 pub fn csv_line(time: &str, device: &str, s: &Second) -> String {
     format!(
-        "{time},{device},{},{},{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{:.1},{:.1}\n",
+        "{time},{device},{},{},{},{:.1},{:.1},{:.1},{},{},{},{},{},{},{:.1},{:.1},{}\n",
         s.second,
         s.scans,
         s.longest_us,
@@ -74,7 +76,8 @@ pub fn csv_line(time: &str, device: &str, s: &Second) -> String {
         s.copy,
         s.reads,
         s.read_kb,
-        s.storage_run_ms
+        s.storage_run_ms,
+        s.cache_hit_pct.map(|p| p.to_string()).unwrap_or_default()
     )
 }
 
@@ -161,10 +164,15 @@ mod tests {
                 copy: 2,
                 reads: 5000,
                 read_kb: 1.0,
-                storage_run_ms: 400.0
+                storage_run_ms: 400.0,
+                cache_hit_pct: Some(0)
             }
         );
-        assert_eq!(csv_line("t", "kb", &s), "t,kb,258,3100,1000,12.3,0.5,0.0,42,1,16,100,2,5000,1.0,400.0\n");
+        assert_eq!(csv_line("t", "kb", &s), "t,kb,258,3100,1000,12.3,0.5,0.0,42,1,16,100,2,5000,1.0,400.0,0\n");
+        d[31] = 255;
+        assert_eq!(parse(&d).unwrap().cache_hit_pct, None, "no reads that second");
+        d[31] = 87;
+        assert!(csv_line("t", "kb", &parse(&d).unwrap()).ends_with(",400.0,87\n"));
         assert_eq!(HEADER.matches(',').count(), csv_line("t", "kb", &s).matches(',').count());
         d[3] = 2;
         assert!(parse(&d).is_none(), "another format isn't read");

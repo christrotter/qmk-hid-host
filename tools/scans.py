@@ -7,9 +7,9 @@ how low and how long, where the main loop's time went, and what the host was doi
 
 A dip is a run of seconds under 95% of the window's normal scans (its 90th percentile) (gaps of up to 2 s joined). Times are local.
 Columns per second: scans, longest pass (ms), file thread (ms) and its longest run without a break (ms), idle (main
-loop waiting) / other threads (ms), flash pages programmed / sectors erased, flash reads and KB read (firmware 5.24.0),
+loop waiting) / other threads (ms), flash pages programmed / sectors erased, flash reads and KB read (firmware 5.24.0; from 5.25.0 the chip's, after the line cache),
 host file packets, file rpcs to the other half, copy (- unknown, = same, C copying,
-! failed). Exit codes: 0 ok, 1 no telemetry in the window.
+! failed), the share of littlefs's reads the line cache answered (5.25.0). Exit codes: 0 ok, 1 no telemetry in the window.
 """
 
 import csv
@@ -81,10 +81,10 @@ def row_text(r):
     return (f"{local(r['t'])}  {int(r['scans']):>5}  {int(r['longest_us']) / 1000:>5.1f}  {float(r['storage_ms']):>6.1f} "
             f"{num(r, 'storage_run_ms'):>5.1f} {float(r['idle_ms']):>6.1f} {float(r['other_ms']):>6.1f}  {r['pages']:>4} "
             f"{r['erases']:>3}  {num(r, 'reads'):>5.0f} {num(r, 'read_kb'):>6.1f}  {r['host_packets']:>4} "
-            f"{r['split_rpcs']:>4}  {COPY.get(r['copy'], r['copy'])}")
+            f"{r['split_rpcs']:>4}  {COPY.get(r['copy'], r['copy']):<4}  {r.get('cache_hit_pct') or '':>4}")
 
 
-HEAD = "time      scans longest   file   run   idle  other  page ers  reads readKB  host  rpc  copy"
+HEAD = "time      scans longest   file   run   idle  other  page ers  reads readKB  host  rpc  copy  hit%"
 
 
 def dips(rows, normal):
