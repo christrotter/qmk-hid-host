@@ -1,52 +1,56 @@
 import AppKit
 
-/// The mk22's case, from its definition's `case` (devices/arcboard_mk22.json): measured off a top-down render of the right
-/// half (docs/board/mk22-right-top-view.png, in its pixels, about 6 to the mm), the left half its mirror.
+/// The mk22's case, from its definition's `case` (devices/arcboard_mk22.json), in the pixels of a top-down render of the
+/// right half (docs/board/mk22-right-top-view.png, about 6 to the mm), the left half its mirror. The parts were measured
+/// off the render; the case and the ring were traced from a top-down photo of the finished board, warped onto the render
+/// by the fins, the screen and the dpad, and fitted round the render's parts (the photo's keywell is tented, so its keys
+/// don't line up).
 struct KeyboardCase {
     typealias Ring = (centre: NSPoint, outer: CGFloat, inner: CGFloat, from: CGFloat, to: CGFloat)
+    typealias Circle = (centre: NSPoint, radius: CGFloat)
 
     let dpadCentre: NSPoint
     // the dpad's round cap sitting on the trackball: the four directions are its quarters, the press its centre
     let dpadCap: CGFloat, dpadPress: CGFloat // radii
-    let trackball: (centre: NSPoint, radius: CGFloat)
-    /// The ring encoder's arc (both halves have the same, mirrored): the first ring part's.
+    let trackball: Circle
+    /// The ring encoder's arc (both halves have the same, mirrored): the first ring part's. Only its bottom shows, set in
+    /// the housing's rim; the shell covers the rest.
     let ring: Ring
     // the screen's glass, blacked out (the board doesn't show what's on it)
     let display: NSRect
-    // the keywell's frame: the well the keys sit in
-    let frame: [NSPoint]
-    // the shell, as three bodies drawn as one: the neck holding the fins, the screen and the top encoders; the keywell's
-    // surround; and the housing round the ring. The render has no shell, so these follow the photos round its parts.
-    let neck: [NSPoint], surround: [NSPoint]
-    let housing: (centre: NSPoint, radius: CGFloat)
-    // under the shell, cut off by the board's edges: the palm rest over the thumbs' outer side, the wing along the outer edge
-    let palmRest: [NSPoint], wing: [NSPoint]
-    // the indicator fins, back to front (the front one, nearest the screen, is the layer fin), on their tray
+    // the grey shell: the neck holding the fins and the screen, the band along the top, the keywell's surround, and the rim
+    // down the housing's inner side to the ring
+    let shell: [NSPoint]
+    // the black faceplate inside the shell: the fins' recess, the column with the screen and the top encoders, and the
+    // keywell's tray, down to the thumbs
+    let face: [NSPoint]
+    // the round housing's black base, its rim showing under the ring; and the bowl inside it the thumbs sit in
+    let housing: Circle, bowl: Circle
+    // the wing along the outer edge, under the shell, cut off by the board's edge (the palm rest isn't drawn)
+    let wing: [NSPoint]
+    // the indicator fins, back to front (the front one, nearest the screen, is the layer fin)
     let fins: [BoardElement]
-    let finTray: [NSPoint]
 
     init(_ device: DeviceDefinition) {
-        let shell = device.case
-        dpadCentre = shell.dpad?.centre ?? .zero
-        dpadCap = shell.dpad?.radius ?? 0
-        dpadPress = shell.dpad?.press ?? 0
-        trackball = (shell.trackball?.centre ?? .zero, shell.trackball?.radius ?? 0)
+        let c = device.case
+        dpadCentre = c.dpad?.centre ?? .zero
+        dpadCap = c.dpad?.radius ?? 0
+        dpadPress = c.dpad?.press ?? 0
+        trackball = (c.trackball?.centre ?? .zero, c.trackball?.radius ?? 0)
         if let r = device.parts.first(where: { $0.kind == "ring" }), let radii = r.radii, let arc = r.arc {
             ring = (r.centre, radii[1], radii[0], arc[0], arc[1])
         } else {
             ring = (.zero, 0, 0, 0, 0)
         }
-        display = DeviceDefinition.rect(shell.display)
-        frame = DeviceDefinition.points(shell.frame)
-        neck = DeviceDefinition.points(shell.neck)
-        surround = DeviceDefinition.points(shell.surround)
-        housing = (shell.housing?.centre ?? .zero, shell.housing?.radius ?? 0)
-        palmRest = DeviceDefinition.points(shell.palmRest)
-        wing = DeviceDefinition.points(shell.wing)
-        fins = (shell.fins ?? []).map {
+        display = DeviceDefinition.rect(c.display)
+        shell = DeviceDefinition.points(c.shell)
+        face = DeviceDefinition.points(c.face)
+        housing = (c.housing?.centre ?? .zero, c.housing?.radius ?? 0)
+        bowl = (c.bowl?.centre ?? .zero, c.bowl?.radius ?? 0)
+        wing = DeviceDefinition.points(c.wing)
+        fins = (c.fins ?? []).map {
             BoardElement(centre: NSPoint(x: $0.at[0], y: $0.at[1]), size: NSSize(width: $0.size[0], height: $0.size[1]), rotation: $0.rot)
         }
-        finTray = DeviceDefinition.points(shell.finTray)
     }
 }
 
@@ -82,58 +86,60 @@ extension DeviceBoardView {
         return p
     }
 
-    /// The parts that aren't controls: the palm rest and wing, the shell, the keywell's frame, the screen and the trackball.
+    /// The parts that aren't controls: the wing, the housing, the shell and its faceplate, the bowl, the fins,
+    /// the screen and the trackball, in that order.
     func drawKeyboardCase() {
         let g = geometry
         let colours = self.shell
         let shell = colours.body, shellEdge = colours.edge, well = colours.well, under = colours.under
-        func polygon(_ points: [NSPoint], left: Bool) -> NSBezierPath {
+        // a polygon with its corners rounded (each at most half its shorter side), as the printed case's are
+        func polygon(_ points: [NSPoint], left: Bool, radius: CGFloat) -> NSBezierPath {
+            let q = points.map { place($0, left: left) }, n = q.count, r = radius * scale
             let p = NSBezierPath()
-            for (i, point) in points.enumerated() {
-                let q = place(point, left: left)
-                if i == 0 { p.move(to: q) } else { p.line(to: q) }
+            guard n > 2 else { return p }
+            func mid(_ a: NSPoint, _ b: NSPoint) -> NSPoint { NSPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2) }
+            p.move(to: mid(q[n - 1], q[0]))
+            for i in 0..<n {
+                let corner = q[i], next = q[(i + 1) % n], prev = q[(i + n - 1) % n]
+                let shorter = min(hypot(corner.x - prev.x, corner.y - prev.y), hypot(next.x - corner.x, next.y - corner.y))
+                p.appendArc(from: corner, to: mid(corner, next), radius: min(r, shorter / 2))
             }
             p.close()
             return p
         }
+        func disc(_ circle: KeyboardCase.Circle, left: Bool) -> NSBezierPath {
+            let c = place(circle.centre, left: left), r = circle.radius * scale
+            return NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+        }
+        func fill(_ path: NSBezierPath, _ colour: NSColor, edge: NSColor, width: CGFloat = 1) {
+            colour.setFill()
+            path.fill()
+            edge.setStroke()
+            path.lineWidth = width
+            path.stroke()
+        }
+        let underEdge = under.blended(withFraction: 0.3, of: shellEdge) ?? shellEdge
         let extent = device.extent
         for left in [true, false] {
-            // each half shows only its own part: the palm rest, wing and housing are cut off at its edges
+            // each half shows only its own part: the wing and housing are cut off at its edges
             NSGraphicsContext.saveGraphicsState()
             let inner = place(NSPoint(x: extent[0], y: extent[1]), left: left)
             let outer = place(NSPoint(x: extent[2], y: extent[3]), left: left)
             NSBezierPath(rect: NSRect(x: min(inner.x, outer.x), y: inner.y, width: abs(outer.x - inner.x), height: outer.y - inner.y)).addClip()
 
-            for points in [g.palmRest, g.wing] {
-                let p = polygon(points, left: left)
-                under.setFill()
-                p.fill()
-                under.blended(withFraction: 0.3, of: shellEdge)?.setStroke()
-                p.lineWidth = 1
-                p.stroke()
-            }
-            let h = g.housing
-            let hc = place(h.centre, left: left)
-            let bodies = [polygon(g.neck, left: left), polygon(g.surround, left: left),
-                          NSBezierPath(ovalIn: NSRect(x: hc.x - h.radius * scale, y: hc.y - h.radius * scale, width: 2 * h.radius * scale,
-                                                      height: 2 * h.radius * scale))]
-            // every body's outline first, then every fill over them, so only the outline of the whole shows
-            shellEdge.setStroke()
-            for body in bodies {
-                body.lineWidth = 3
-                body.stroke()
-            }
-            shell.setFill()
-            bodies.forEach { $0.fill() }
-            // the keywell and the bowl inside the ring, darker
-            well.setFill()
-            polygon(g.frame, left: left).fill()
-            let ring = g.ring, rc = place(ring.centre, left: left), bowl = ring.inner * scale
-            NSBezierPath(ovalIn: NSRect(x: rc.x - bowl, y: rc.y - bowl, width: 2 * bowl, height: 2 * bowl)).fill()
+            // under the shell: the wing, and the housing's black base, whose rim shows round the ring
+            fill(polygon(g.wing, left: left, radius: 40), under, edge: underEdge)
+            fill(disc(g.housing, left: left), under, edge: underEdge)
+            // the grey shell, then the black faceplate inside it and the bowl the thumbs sit in
+            fill(polygon(g.shell, left: left, radius: 60), shell, edge: shellEdge, width: 3)
+            let face = polygon(g.face, left: left, radius: 24)
+            // black on the real board, against the grey shell: halfway from the well to the palm rest's near-black, the bowl too
+            (well.blended(withFraction: 0.5, of: under) ?? well).setFill()
+            face.fill()
+            disc(g.bowl, left: left).fill()
 
             // the fins: the front one in the layer's colour, as the firmware's layer fin; the others light only for a held
             // shift, cmd or the automouse, so they're unlit here
-            polygon(g.finTray, left: left).fill()
             let unlit = shell.blended(withFraction: 0.35, of: .white) ?? shell
             for (i, fin) in g.fins.enumerated() {
                 let colour = i == g.fins.count - 1 ? finColour : unlit

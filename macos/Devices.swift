@@ -53,8 +53,8 @@ struct DeviceDefinition: Decodable {
     /// The parts that aren't pressed: the shell and what's drawn on it. Each device has its own.
     struct Case: Decodable {
         // the mk22
-        var frame, neck, surround, palmRest, wing, finTray: [[CGFloat]]?
-        var housing, trackball, dpad: Circle?
+        var shell, face, wing: [[CGFloat]]?
+        var housing, bowl, trackball, dpad: Circle?
         var fins: [Fin]?
         var display: [CGFloat]?
         // the pedals
