@@ -358,11 +358,20 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private let colour = ThemedPopUpButton()
     private let urlField = NSTextField()
     private let matchLabel = NSTextField(labelWithString: "")
-    private let matchTitle = NSTextField(labelWithString: "For")
-    private let shortcutStatus = NSTextField(wrappingLabelWithString: "")
+    private let matchTitle = NSTextField(labelWithString: "For:")
+    private let shortcutStatus = NSTextField(labelWithString: "")
     private let accessButton = ThemedButton(title: "Open Accessibility Settings", target: nil, action: nil)
     private let launchButton = ThemedButton(title: "Launch", target: nil, action: nil)
-    let status = NSTextField(wrappingLabelWithString: "")
+    /// Recording's and the shortcuts page's messages: the window shows it in its save section, with its own.
+    let status = NSTextField(labelWithString: "")
+    var onStatus: (() -> Void)?
+    private func setStatus(_ text: String) {
+        status.stringValue = text
+        onStatus?()
+    }
+    /// For:, the shortcuts page and the shortcut lookup: the window puts it in its save section, on the row with
+    /// Revert / Discard / Save, as a base layer's status line, so the pane holds only the fields, the note and the board.
+    private(set) lazy var infoBar: NSView = buildInfoBar()
     /// What the page is, under the fields: a base layer's page has the same line.
     private let note = NSTextField(wrappingLabelWithString: "")
 
@@ -375,6 +384,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         custom = file.customKeycodes()
         super.init()
         build()
+        applyTheme() // the labels' fonts: label() sets its own, the rest only follow a change of look
         prefill()
         baseline = snapshot()
         lookUpShortcuts()
@@ -435,8 +445,9 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         form.alignment = .firstBaseline
         form.spacing = 8
         note.textColor = Theme.secondaryText
+        note.font = Theme.label
         labels.append(note)
-        urlField.placeholderString = "https://… (the app's keyboard shortcuts page, optional)"
+        urlField.placeholderString = "https://… (optional)"
         urlField.delegate = self
         form.setContentHuggingPriority(.defaultHigh, for: .vertical)
         listGrid.setContentHuggingPriority(.defaultHigh, for: .horizontal)
@@ -446,7 +457,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         for field in [nameField, labelField, urlField] { field.font = Theme.field }
         nameField.widthAnchor.constraint(equalToConstant: 200).isActive = true
         labelField.widthAnchor.constraint(equalToConstant: 120).isActive = true
-        urlField.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        urlField.widthAnchor.constraint(equalToConstant: 240).isActive = true
 
         let grid = listGrid
         grid.addRow(with: [bold("Control"), bold("Does"), bold("LED"), NSView()])
@@ -550,52 +561,39 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         // the base layer page's margins and gaps (ProfilesWindow's buildLayerPage), so the two pages line up
         view.spacing = 8
         view.edgeInsets = NSEdgeInsets(top: 8, left: Theme.windowInset, bottom: 8, right: Theme.windowInset)
-        for v in [form, note, boards, status] as [NSView] { view.addView(v, in: .top) }
+        for v in [form, note, boards] as [NSView] { view.addView(v, in: .top) }
         view.setCustomSpacing(12, after: boards)
         note.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.windowInset).isActive = true
         boards.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.windowInset).isActive = true
         updateNote()
-        view.addView(shortcutsSection(), in: .bottom)
-        view.addView(matchBar(), in: .bottom)
     }
 
-    /// The app's shortcuts, at the bottom of the pane above For:: its shortcuts page, and how the lookup of its menu
-    /// shortcuts went, with Launch and Accessibility when they'd help.
-    private func shortcutsSection() -> NSView {
-        let open = ThemedButton(title: "Open", target: self, action: #selector(openShortcutsPage))
-        let page = NSStackView(views: [label("Shortcuts page:"), urlField, open])
-        page.alignment = .firstBaseline
-        let lookup = NSStackView(views: [shortcutStatus, launchButton, accessButton])
-        let section = NSStackView(views: [page, lookup])
-        section.orientation = .vertical
-        section.alignment = .leading
-        section.spacing = 8
-        return section
-    }
-
-    /// What the profile is for, at the bottom of the pane: set when it's made and seldom changed after.
-    private func matchBar() -> NSView {
+    /// For: (what the profile is for, set when it's made and seldom changed after), the app's shortcuts page, and how
+    /// the lookup of its menu shortcuts went, with Launch and Accessibility when they'd help: one row.
+    private func buildInfoBar() -> NSView {
         let change = ThemedButton(title: "Change…", target: self, action: #selector(changeMatch))
         change.toolTip = "Pick the app (and Chrome tab) this profile is for, with the crosshair"
-        matchTitle.font = Theme.sectionHeading
+        let open = ThemedButton(title: "Open", target: self, action: #selector(openShortcutsPage))
+        open.toolTip = "Open the app's keyboard shortcuts page"
         labels.append(matchLabel)
+        matchTitle.font = Theme.label
         matchLabel.lineBreakMode = .byTruncatingMiddle
         matchLabel.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        let line = NSBox()
-        line.boxType = .separator
-        let row = NSStackView(views: [matchTitle, matchLabel, change])
+        shortcutStatus.lineBreakMode = .byTruncatingTail
+        shortcutStatus.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        shortcutStatus.toolTip = nil
+        let row = NSStackView(views: [matchTitle, matchLabel, change, label("Shortcuts page:"), urlField, open,
+                                      shortcutStatus, launchButton, accessButton])
         row.alignment = .firstBaseline
-        let bar = NSStackView(views: [line, row])
-        bar.orientation = .vertical
-        bar.alignment = .leading
-        bar.spacing = 8
-        line.widthAnchor.constraint(equalTo: bar.widthAnchor).isActive = true
+        row.spacing = 8
+        row.setCustomSpacing(20, after: change)
+        row.setCustomSpacing(20, after: open)
         applyMatchColours()
-        return bar
+        applyTheme()
+        return row
     }
 
     private func applyMatchColours() {
-        matchTitle.textColor = Theme.secondaryText
         matchLabel.textColor = Theme.secondaryText
     }
 
@@ -693,7 +691,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         headings.forEach { $0.font = Theme.heading }
         labels.forEach { $0.font = Theme.label }
         for field in [nameField, labelField, urlField] { field.font = Theme.field }
-        matchTitle.font = Theme.sectionHeading
+        matchTitle.font = Theme.label
         applyMatchColours()
         shortcutStatus.textColor = Theme.secondaryText
         status.textColor = Theme.secondaryText
@@ -875,7 +873,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     private func returnBorrowed() {
         if let index = recordingRow, borrowed.contains(where: { $0.view === rows[index].record }) {
             stopRecording()
-            status.stringValue = ""
+            setStatus("")
         }
         for (cell, view) in borrowed {
             popoverGrid?.cell(for: view)?.contentView = nil
@@ -1092,7 +1090,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         let p = profile()
         let id = appMatches(p).first?["bundleId"] ?? (appMatches(p).isEmpty ? chromeBundleId : nil)
         guard let id, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
-            status.stringValue = "Can't find the app to launch."
+            setStatus("Can't find the app to launch.")
             return
         }
         let config = NSWorkspace.OpenConfiguration()
@@ -1126,7 +1124,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             showKeycodeEntry(row: pick.row, text: pick.keycode)
         } else {
             choose(pick.keycode, row: pick.row)
-            status.stringValue = ""
+            setStatus("")
         }
     }
 
@@ -1153,7 +1151,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         }
         entry.done = { [weak self] text in
             self?.choose(text, row: index)
-            self?.status.stringValue = ""
+            self?.setStatus("")
         }
         entryPopover = popover
         popover.show(relativeTo: rows[index].action.bounds, of: rows[index].action, preferredEdge: .maxY)
@@ -1186,7 +1184,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
     @objc private func openShortcutsPage() {
         let text = urlField.stringValue.trimmingCharacters(in: .whitespaces)
         guard let url = URL(string: text), url.scheme?.hasPrefix("http") == true else {
-            status.stringValue = "The shortcuts page needs a full http(s) address."
+            setStatus("The shortcuts page needs a full http(s) address.")
             return
         }
         NSWorkspace.shared.open(url)
@@ -1203,7 +1201,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         stopRecording()
         recordingRow = sender.tag
         sender.title = "Press keys…"
-        status.stringValue = "Press the shortcut on any keyboard, or a modifier on its own to hold it; Esc cancels."
+        setStatus("Press the shortcut on any keyboard, or a modifier on its own to hold it; Esc cancels.")
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self, let index = self.recordingRow else { return event }
             if event.type == .flagsChanged {
@@ -1220,11 +1218,11 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
             let mods = Modifiers(event.modifierFlags)
             if event.keyCode == 53 && mods.isEmpty { // Esc
                 self.stopRecording()
-                self.status.stringValue = ""
+                self.setStatus("")
                 return nil
             }
             guard let k = keystroke(virtualKey: Int(event.keyCode), modifiers: mods) else {
-                self.status.stringValue = "That key can't be used here; try another."
+                self.setStatus("That key can't be used here; try another.")
                 return nil
             }
             self.finishRecording(k, row: index)
@@ -1237,7 +1235,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, NSPopoverDelegate {
         rows[index].selection = k.keycode
         stopRecording()
         rebuildActionMenus()
-        status.stringValue = "Recorded \(k.display) as \(k.keycode)."
+        setStatus("Recorded \(k.display) as \(k.keycode).")
         notifyChange()
     }
 

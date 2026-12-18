@@ -184,7 +184,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var lastFront: (bundleId: String?, name: String?, domain: String?) = (nil, nil, nil)
     private var observers: [NSObjectProtocol] = []
     private let undo = UndoManager()
-    private let saveButton = ThemedButton(title: "Save", target: nil, action: nil)
+    private let saveButton = ThemedButton(title: "Save Profile", target: nil, action: nil)
     private let discardButton = ThemedButton(title: "Discard Changes", target: nil, action: nil)
     private let revertButton = ThemedButton(title: "Revert to Previous", target: nil, action: nil)
     private let message = NSTextField(labelWithString: "")
@@ -232,6 +232,12 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var bandShowing: Band = .none
     private var laterIncoming: String? // the incoming changes Later was clicked for; shown again when they change
     private var profileViews: [NSView] = [] // the editor, and the save section's message and buttons
+    /// The save section's message row: the window's message and the profile's (recording, the shortcuts page), shown
+    /// only on a profile and only while there is one, so the section is as tall as a base layer's.
+    private let messageBar = NSStackView()
+    private let formStatus = NSTextField(labelWithString: "")
+    /// Where the selected profile's info bar (For:, its shortcuts page and lookup) goes, on the status line.
+    private let infoSlot = NSStackView()
     private let layerBar = NSStackView() // the layer's message and buttons, in the save section in place of the profile's
     private var split: NSSplitView?
     private var dividerPlaced = false
@@ -435,11 +441,19 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         undoButton.action = #selector(undoClicked)
         undoButton.toolTip = "⌘Z"
         undoButton.isHidden = true
-        let messageBar = NSStackView(views: [message, undoButton, NSView()])
-        let buttons = NSStackView(views: [revertButton, NSView(), discardButton, saveButton])
-        // the save section, across the whole bottom of the tab under the list and the editor: messages, the keyboard
-        // backup, and the selected profile's Revert / Discard / Save
-        let bottom = NSStackView(views: [messageBar, layerBar, backupBar, buttons])
+        messageBar.setViews([message, undoButton, formStatus, NSView()], in: .leading)
+        messageBar.alignment = .firstBaseline
+        messageBar.spacing = 8
+        messageBar.setCustomSpacing(20, after: undoButton)
+        // the selected profile's status line, as a base layer's (layerBar): its For:, shortcuts page and lookup on the left,
+        // Revert / Discard / Save on the right
+        let buttons = NSStackView(views: [infoSlot, NSView(), revertButton, discardButton, saveButton])
+        buttons.alignment = .centerY
+        buttons.spacing = 10
+        infoSlot.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        // the save section, across the whole bottom of the tab under the list and the editor: messages (a profile's,
+        // shown only when there's one), the status line and its buttons, then the keyboard backup
+        let bottom = NSStackView(views: [messageBar, layerBar, buttons, backupBar])
         bottom.orientation = .vertical
         bottom.alignment = .width
         bottom.spacing = 8
@@ -453,17 +467,14 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let rule = NSBox()
         rule.boxType = .separator
         rule.heightAnchor.constraint(equalToConstant: 1).isActive = true
-        let detailScroll = NSScrollView()
-        detailScroll.documentView = detail
-        detailScroll.hasVerticalScroller = true
-        detailScroll.drawsBackground = false
+        // no scroll view: the profile's page fits the pane as a base layer's does, its board narrowing to fit
         detail.translatesAutoresizingMaskIntoConstraints = false
-        let right = NSStackView(views: [detailScroll, layerPage])
+        let right = NSStackView(views: [detail, layerPage])
         right.orientation = .vertical
         right.alignment = .width
         right.spacing = 0
         // the editor the pane's full width: without this it sat centred, or right, in the pane
-        for v in [detailScroll, layerPage] {
+        for v in [detail, layerPage] {
             v.leadingAnchor.constraint(equalTo: right.leadingAnchor).isActive = true
             v.trailingAnchor.constraint(equalTo: right.trailingAnchor).isActive = true
         }
@@ -491,16 +502,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         rule.topAnchor.constraint(equalTo: split.bottomAnchor).isActive = true
         bottom.topAnchor.constraint(equalTo: rule.bottomAnchor).isActive = true
         bottom.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
-        profileViews = [detailScroll, messageBar, buttons]
+        profileViews = [detail, buttons]
         buildLayerPage()
         self.root = root
-        detail.topAnchor.constraint(equalTo: detailScroll.contentView.topAnchor).isActive = true
-        detail.leadingAnchor.constraint(equalTo: detailScroll.contentView.leadingAnchor).isActive = true
-        detail.widthAnchor.constraint(equalTo: detailScroll.contentView.widthAnchor).isActive = true
-        detail.heightAnchor.constraint(greaterThanOrEqualTo: detailScroll.contentView.heightAnchor).isActive = true
-        let fit = detail.heightAnchor.constraint(equalTo: detailScroll.contentView.heightAnchor)
-        fit.priority = .init(500) // taller only when the editor needs it, then it scrolls
-        fit.isActive = true
         self.split = split
         updateButtons()
         applyTheme()
@@ -1101,6 +1105,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
         layerEditor.close()
         profileViews.forEach { $0.isHidden = !isApp }
+        updateMessageBar()
         layerPage.isHidden = isApp
         layerBar.isHidden = isApp
         if !isApp { selectShownRow() } // a profile's row is selected by select(), which follows
@@ -1164,6 +1169,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         message.textColor = problem ? Theme.problem : Theme.secondaryText
         undoButton.isHidden = !undoable
         if undoable { undoButton.title = "Undo \(undo.undoActionName)" }
+        updateMessageBar()
     }
 
     @objc private func undoClicked() {
@@ -1398,6 +1404,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let form = forms[name] ?? makeForm(entry)
         forms[name] = form
         place(form.view)
+        infoSlot.setViews([form.infoBar], in: .leading)
+        updateMessageBar()
         updateButtons()
     }
 
@@ -1410,6 +1418,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
         form.onChangeMatch = { [weak self] in self?.changeMatch() }
         form.onLaunch = { [weak self] _ in self?.refreshList() }
+        form.onStatus = { [weak self] in self?.updateMessageBar() }
         form.bottomLayer = layers.layers.first { !$0.host }
         return form
     }
@@ -1425,8 +1434,18 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         ])
     }
 
+    /// The message row shows on a profile while the window or the profile has something to say.
+    private func updateMessageBar() {
+        formStatus.stringValue = form?.status.stringValue ?? ""
+        formStatus.font = Theme.label
+        formStatus.textColor = Theme.secondaryText
+        let showing = shownBaseLayer == nil
+        messageBar.isHidden = !showing || (message.stringValue.isEmpty && undoButton.isHidden && formStatus.stringValue.isEmpty)
+    }
+
     private func showDetailMessage(_ text: String) {
         detail.subviews.forEach { $0.removeFromSuperview() }
+        infoSlot.setViews([], in: .leading)
         let label = NSTextField(wrappingLabelWithString: text)
         label.textColor = Theme.secondaryText
         let stack = NSStackView(views: [label])
