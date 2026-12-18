@@ -26,7 +26,7 @@ struct KeyboardCase {
     let face: [NSPoint]
     // the round housing's black base, its rim showing under the ring; and the bowl inside it the thumbs sit in
     let housing: Circle, bowl: Circle
-    // the wing along the outer edge, under the shell, cut off by the board's edge (the palm rest isn't drawn)
+    // the wing along the outer edge, under the shell, shown whole: it stands out past the shell at the top and the side (the palm rest isn't drawn)
     let wing: [NSPoint]
     // the indicator fins, back to front (the front one, nearest the screen, is the layer fin)
     let fins: [BoardElement]
@@ -121,7 +121,7 @@ extension DeviceBoardView {
         let underEdge = under.blended(withFraction: 0.3, of: shellEdge) ?? shellEdge
         let extent = device.extent
         for left in [true, false] {
-            // each half shows only its own part: the wing and housing are cut off at its edges
+            // each half shows only its own part: the housing is cut off at its edges
             NSGraphicsContext.saveGraphicsState()
             let inner = place(NSPoint(x: extent[0], y: extent[1]), left: left)
             let outer = place(NSPoint(x: extent[2], y: extent[3]), left: left)
