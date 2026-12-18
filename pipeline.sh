@@ -9,6 +9,11 @@
 #                             with a profile, then Finder) and checks wled's layer segment follows, then refocuses your app
 #   ./pipeline.sh status      what's installed and running: host, keyboards, last profile, wled, errors this run
 #   ./pipeline.sh logs [N]    last N lines of the host log (default 50)
+#   ./pipeline.sh scans [--all] [M]
+#                             the keyboard's scan telemetry over the last M minutes (default 10): each dip, how low and
+#                             how long, where the time went, and the host's log lines around it (tools/scans.py)
+#   ./pipeline.sh savetest    a layer save measured end to end: changes one led in this Mac's layers.json, waits for
+#                             it on both halves and the scans to recover, puts it back, measures that too (tools/save-test.py)
 #   ./pipeline.sh render [baseline]
 #                             draws the menu-bar app's board views offscreen (tools/render-board) and compares them with
 #                             the baseline; with baseline, saves this render as the new baseline instead
@@ -24,7 +29,7 @@ OUT_DIR="$REPO/target/pipeline"
 LOG_FILE="${LOG_FILE:-$HOME/Library/Logs/$NAME.log}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/Documents/$NAME}"
 
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 2; }
 
 # run <stage> <command...>: runs the command with its output saved to target/pipeline/<stage>.log.
@@ -294,6 +299,8 @@ case "$cmd" in
         [[ "$lines" =~ ^[0-9]+$ ]] || die "logs: N must be a number"
         [ -f "$LOG_FILE" ] || { echo "error: no log at $LOG_FILE" >&2; exit 1; }
         tail -n "$lines" "$LOG_FILE" ;;
+    scans) exec python3 tools/scans.py "$@" ;;
+    savetest) mkdir -p target/pipeline; python3 -u tools/save-test.py "$@" | tee target/pipeline/savetest.log ;;
     -h|--help|help) usage ;;
     *) usage >&2; exit 2 ;;
 esac

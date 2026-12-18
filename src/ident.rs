@@ -63,7 +63,7 @@ pub const LAYER_STATE: usize = 15;
 pub const LAYER_STATE_TYPE: u8 = 0x14;
 
 // each feature's name in the log and firmware-status.json, and the keyboard firmware it first came in
-const FEATURES: [(&str, &str); 16] = [
+const FEATURES: [(&str, &str); 17] = [
     ("profiles", "3.0.0"),
     ("keycodes", "3.0.0"),
     ("files", "3.4.0"),
@@ -80,6 +80,7 @@ const FEATURES: [(&str, &str); 16] = [
     ("flash-run", "5.16.0"),
     ("pedal-layers", "5.19.0 with the pedals' 1.4.0"),
     ("layer-state", "5.19.0"),
+    ("telemetry", "5.23.0"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]

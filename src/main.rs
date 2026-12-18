@@ -14,6 +14,7 @@ mod pedal_layers;
 mod profiles;
 mod providers;
 mod sync;
+mod telemetry;
 
 use config::load_config;
 use keyboard::Keyboard;

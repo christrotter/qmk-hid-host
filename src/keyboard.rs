@@ -188,6 +188,7 @@ fn handle_packet(wled: &std::sync::mpsc::Sender<[u8; 32]>, name: &String, data: 
         }
         8 => start_screensaver(name),
         PALETTE_TYPE => save_keyboard_palette(&keyboard_palette_path(), name, data),
+        crate::telemetry::TELEMETRY_TYPE => crate::telemetry::record(name, data),
         crate::firmware::FIRMWARE_TYPE if data[3] == FLASH_OTHER => flash_other_progress(&flash_other_status_path(), name, data),
         _ => {}
     }

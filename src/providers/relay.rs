@@ -65,6 +65,10 @@ impl Provider for RelayProvider {
                     if data.get(2) == Some(&crate::keyboard::PALETTE_TYPE) {
                         continue;
                     }
+                    // nor is the keyboard's scan telemetry, which the host writes to a csv (telemetry.rs)
+                    if data.get(2) == Some(&crate::telemetry::TELEMETRY_TYPE) {
+                        continue;
+                    }
                     // nor are the pedals' layer block replies, which are for the sync worker (pedal_layers.rs)
                     if data.get(2) == Some(&crate::pedal_layers::PEDAL_LAYERS_TYPE) {
                         continue;
