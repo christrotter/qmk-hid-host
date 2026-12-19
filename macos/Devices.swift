@@ -96,7 +96,8 @@ enum Devices {
     /// which draws the repo's definitions, the defaults).
     static var useConfigFolder = true
 
-    /// Posted when the keyboard or the pedals shown change: a choice in Settings, or another device seen.
+    /// Posted when the keyboard or the pedals shown change, or a template starts or stops being edited: a choice in
+    /// Settings, or another device seen.
     static let didChange = Notification.Name("DevicesDidChange")
 
     /// The definitions drawn by default, before any device is seen.
@@ -108,6 +109,8 @@ enum Devices {
     private(set) static var keyboard = resolve("keyboard") ?? .missing(defaults["keyboard"]!)
     private(set) static var pedals = resolve("pedals") ?? .missing(defaults["pedals"]!)
     private(set) static var hasPedals = choice("pedals") != none
+    /// The board template being edited (Settings' Keyboard row), by id: `BoardTemplates.editing`.
+    private(set) static var templateId = BoardTemplates.editing?.id
     /// Every slot a profile can set on the devices shown (editorSlots).
     private(set) static var slots = buildSlots()
 
@@ -162,6 +165,8 @@ enum Devices {
     private static func resolve(_ kind: String) -> DeviceDefinition? {
         var id = choice(kind)
         if id == automatic || id == none { id = automaticId(kind) }
+        // a template is drawn on its device
+        if id.hasPrefix(BoardTemplates.choicePrefix) { id = BoardTemplates.editing?.device ?? automaticId(kind) }
         let definition = load(id)
         // a definition gone (a copy taken out of the config folder) falls back to the default
         if definition.kind == kind { return definition }
@@ -172,10 +177,12 @@ enum Devices {
     /// Picks the devices again; posts `didChange` when the ones shown changed.
     static func refresh() {
         let k = resolve("keyboard") ?? keyboard, p = resolve("pedals") ?? pedals, has = choice("pedals") != none
-        guard k.id != keyboard.id || p.id != pedals.id || has != hasPedals else { return }
+        let template = BoardTemplates.editing?.id
+        guard k.id != keyboard.id || p.id != pedals.id || has != hasPedals || template != templateId else { return }
         keyboard = k
         pedals = p
         hasPedals = has
+        templateId = template
         slots = buildSlots()
         NotificationCenter.default.post(name: didChange, object: nil)
     }

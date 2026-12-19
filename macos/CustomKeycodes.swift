@@ -188,7 +188,8 @@ struct CustomKeycode {
     }
 }
 
-/// layers.json's keycodes, this Mac's copy (HomeBase.layersFile), with the keyboard's factory file's to compare with.
+/// layers.json's keycodes, this Mac's copy (HomeBase.layersFile), with the keyboard's factory file's to compare with; or
+/// the board template's being edited (BoardTemplates.editing), with the template as last committed.
 final class CustomKeycodeStore {
     static let shared = CustomKeycodeStore()
     static let didChange = Notification.Name("CustomKeycodesDidChange")
@@ -210,7 +211,10 @@ final class CustomKeycodeStore {
     var fixedFile: URL?
     private var stamp: [Date?] = []
 
-    private var file: URL? { fixedFile ?? HomeBase.layersFile }
+    private var file: URL? { fixedFile ?? BaseLayers.layersFile }
+    /// The template being edited, never for the renders.
+    private var editing: BoardTemplate? { fixedFile == nil ? BoardTemplates.editing : nil }
+    private var stampFile: URL?
     private var configDir: URL { HomeBase.configDir }
 
     private static func modified(_ url: URL?) -> Date? {
@@ -229,9 +233,11 @@ final class CustomKeycodeStore {
         let namesFile = fixedFile.map { $0.deletingLastPathComponent().appendingPathComponent(BaseLayers.namesName) }
             ?? configDir.appendingPathComponent(BaseLayers.namesName)
         let template = fixedFile == nil ? FirmwareRepo.templateFile : nil
-        let now = [file, factoryFile, template, namesFile].map(Self.modified)
-        guard now != stamp || keycodes.isEmpty && problem == nil else { return false }
+        let editing = editing
+        let now = [file, factoryFile, template, namesFile, editing == nil ? nil : BoardTemplates.gitIndex].map(Self.modified)
+        guard now != stamp || file != stampFile || keycodes.isEmpty && problem == nil else { return false }
         stamp = now
+        stampFile = file
         guard let doc = Self.read(file) else {
             problem = file == nil ? (FirmwareRepo.problem ?? "No layers.json.") : "Can't read \(file!.path)."
             keycodes = [:]
@@ -243,8 +249,15 @@ final class CustomKeycodeStore {
         layerNames = (doc["layers"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
         // the keyboard's factory file, else the repo's template (the firmware's board-templates.md)
         factory = fixedFile == nil ? (Self.read(factoryFile) ?? Self.read(template))?["keycodes"] as? [String: [String: Any]] : nil
+        if let editing {
+            // a template's: against itself as last committed, so its unreleased edits show
+            let committed = BoardTemplates.committed(editing).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            factory = committed?["keycodes"] as? [String: [String: Any]] ?? keycodes
+        }
         let names: KeymapNames
-        if let n = Self.read(namesFile) {
+        if editing != nil, let repo = FirmwareRepo.url {
+            names = KeymapNames(repo: repo)
+        } else if let n = Self.read(namesFile) {
             names = KeymapNames(names: n)
         } else if let repo = FirmwareRepo.url, FirmwareRepo.problem == nil, fixedFile == nil {
             names = KeymapNames(repo: repo)
@@ -272,7 +285,8 @@ final class CustomKeycodeStore {
             out.append(layer["name"] as? String ?? "?")
         }
         out += keycodes.filter { $0.key != name && names($0.value) }.map(\.key).sorted()
-        if let profiles = Self.read(fixedFile == nil ? configDir.appendingPathComponent("profiles.json") : nil)?["profiles"] as? [String: Any] {
+        // a template's keycodes aren't the profiles' business: they name the board's
+        if editing == nil, let profiles = Self.read(fixedFile == nil ? configDir.appendingPathComponent("profiles.json") : nil)?["profiles"] as? [String: Any] {
             out += profiles.filter { names($0.value) }.map { "the \($0.key) profile" }.sorted()
         }
         return out
@@ -292,7 +306,7 @@ final class CustomKeycodeStore {
     }
 
     private var profilesFile: ProfilesFile? {
-        fixedFile == nil ? ProfilesFile(configPath: configDir.appendingPathComponent("qmk-hid-host.json").path) : nil
+        fixedFile == nil && editing == nil ? ProfilesFile(configPath: configDir.appendingPathComponent("qmk-hid-host.json").path) : nil
     }
 
     /// What deleting a keycode everywhere took away, for its undo.
@@ -369,7 +383,7 @@ final class CustomKeycodeStore {
         root["layers"] = layers
         map[name] = nil
         root["keycodes"] = map
-        do { try LayerFile.format(root).write(to: url, options: .atomic) } catch {
+        do { try LayerFile.write(root, to: url) } catch {
             throw KeycodeError(message: "Can't write \(url.lastPathComponent): \(error.localizedDescription)")
         }
         stamp = []
@@ -388,7 +402,7 @@ final class CustomKeycodeStore {
         map[removal.name] = removal.entry
         root["keycodes"] = map
         if let layers = removal.layers { root["layers"] = layers }
-        do { try LayerFile.format(root).write(to: url, options: .atomic) } catch {
+        do { try LayerFile.write(root, to: url) } catch {
             throw KeycodeError(message: "Can't write \(url.lastPathComponent): \(error.localizedDescription)")
         }
         stamp = []
@@ -482,7 +496,7 @@ final class CustomKeycodeStore {
         var map = root["keycodes"] as? [String: Any] ?? [:]
         map[name] = entry
         root["keycodes"] = map
-        do { try LayerFile.format(root).write(to: url, options: .atomic) } catch {
+        do { try LayerFile.write(root, to: url) } catch {
             throw KeycodeError(message: "Can't write \(url.lastPathComponent): \(error.localizedDescription)")
         }
         stamp = []

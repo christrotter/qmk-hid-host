@@ -44,6 +44,45 @@ enum LayerFile {
         }
     }
 
+    /// The template's own fields, in gen-layers.py's order (TEMPLATE_FIELDS).
+    static let templateFields = ["format", "id", "name", "version", "device"]
+
+    /// Writes a board (layers.json) or a board template (template.json, which has `format`) as gen-layers.py's
+    /// `--format` / `--format-board` would. A template's `colours` are kept as the file on disk has them: their names'
+    /// order is the editor's, which JSONSerialization doesn't keep, and nothing here edits them.
+    static func write(_ root: [String: Any], to url: URL) throws {
+        guard root["format"] != nil else {
+            try format(root).write(to: url, options: .atomic)
+            return
+        }
+        let disk = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        try formatTemplate(root, colours: colourLines(disk)).write(to: url, options: .atomic)
+    }
+
+    /// A template's `"colours": {...}` lines as written, or none.
+    static func colourLines(_ text: String) -> [String] {
+        let lines = text.components(separatedBy: "\n")
+        guard let start = lines.firstIndex(of: "  \"colours\": {"), let end = lines[start...].firstIndex(of: "  }") else { return [] }
+        return Array(lines[start...end])
+    }
+
+    /// A template as gen-layers.py's canonical_template writes it: its own fields, the layers and keycodes as a board's,
+    /// then `colours` (the lines given).
+    static func formatTemplate(_ root: [String: Any], colours: [String]) -> Data {
+        var board = root
+        for key in templateFields + ["colours", "template", "homeBase"] { board[key] = nil }
+        board["version"] = 1
+        var body = String(decoding: format(board), as: UTF8.self).components(separatedBy: "\n")
+        // drop the board's "{", its version, and the closing "}" and the empty line after it
+        body = Array(body.dropFirst(2).dropLast(2))
+        let head = templateFields.map { "  \"\($0)\": \(pyValue(root[$0] ?? NSNull()))," }
+        if !colours.isEmpty, !body.isEmpty {
+            body[body.count - 1] += ","
+            body += colours
+        }
+        return (["{"] + head + body + ["}", ""]).joined(separator: "\n").data(using: .utf8)!
+    }
+
     /// The whole file, from its JSON (JSONSerialization's), template as id then version, homeBase as name then id.
     static func format(_ root: [String: Any]) -> Data {
         var lines = ["{", "  \"version\": \((root["version"] as? Int) ?? 1),"]

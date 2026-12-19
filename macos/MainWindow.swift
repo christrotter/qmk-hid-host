@@ -73,6 +73,11 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
     private var bandBlink: Timer?
     private var bandBlinkOn = true
     private var bandHeight: NSLayoutConstraint?
+    /// Under it, while a board template is being edited (board-templates.md): what the tabs show, and that the
+    /// keyboard isn't changed.
+    private let templateBand = NSStackView()
+    private let templateText = NSTextField(labelWithString: "")
+    private var templateHeight: NSLayoutConstraint?
     private var toolbar: NSToolbar?
     private var containerUnderBar: NSLayoutConstraint?
     private var containerAtTop: NSLayoutConstraint?
@@ -201,8 +206,17 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         bandHeight = band.heightAnchor.constraint(equalToConstant: 0)
         bandHeight?.isActive = true
 
+        templateBand.orientation = .horizontal
+        templateBand.edgeInsets = NSEdgeInsets(top: 4, left: Theme.windowInset, bottom: 4, right: Theme.windowInset)
+        templateBand.wantsLayer = true
+        templateText.lineBreakMode = .byTruncatingTail
+        templateText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        templateBand.addView(templateText, in: .leading)
+        templateHeight = templateBand.heightAnchor.constraint(equalToConstant: 0)
+        templateHeight?.isActive = true
+
         let root = NSView()
-        for v in [bar, band, container] as [NSView] {
+        for v in [bar, band, templateBand, container] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
             v.leadingAnchor.constraint(equalTo: root.leadingAnchor).isActive = true
@@ -213,7 +227,8 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         // the band, then the page, start under the bar in an 8-bit look, at the top otherwise; applyTheme picks
         containerUnderBar = band.topAnchor.constraint(equalTo: bar.bottomAnchor)
         containerAtTop = band.topAnchor.constraint(equalTo: root.topAnchor)
-        container.topAnchor.constraint(equalTo: band.bottomAnchor).isActive = true
+        templateBand.topAnchor.constraint(equalTo: band.bottomAnchor).isActive = true
+        container.topAnchor.constraint(equalTo: templateBand.bottomAnchor).isActive = true
         window.contentView = root
         window.center()
         window.setFrameAutosaveName("main")
@@ -225,6 +240,17 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         }
         applyTheme()
         setFirmwareMismatch(pendingMismatch, flashing: pendingFlash)
+        followTemplate()
+        NotificationCenter.default.addObserver(forName: Devices.didChange, object: nil, queue: .main) { [weak self] _ in self?.followTemplate() }
+    }
+
+    /// The template band, shown while Settings has a board template picked as the keyboard.
+    private func followTemplate() {
+        let template = BoardTemplates.editing
+        templateText.stringValue = template.map { "Editing the template \($0.name) \($0.version). The keyboard isn't changed." } ?? ""
+        templateText.toolTip = template.map { "The Keyboard and Keycodes tabs show and save \($0.repoPath). Pick the keyboard again in Settings to edit the board." }
+        templateBand.isHidden = template == nil
+        templateHeight?.constant = template == nil ? 0 : 32
     }
 
     private func applyTheme() {
@@ -249,6 +275,9 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         band.layer?.backgroundColor = Theme.cgColor(.systemRed, in: band)
         bandText.font = Theme.heading
         bandText.textColor = .white
+        templateBand.layer?.backgroundColor = Theme.cgColor(.systemOrange, in: templateBand)
+        templateText.font = Theme.heading
+        templateText.textColor = .black
     }
 
     /// Shows the band: the flash of the other half while it runs (or has just failed), with its progress, blinking

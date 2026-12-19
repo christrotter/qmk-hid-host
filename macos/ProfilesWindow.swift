@@ -215,6 +215,13 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let layerSave = ThemedButton(title: "Save Layers", target: nil, action: nil)
     private let layerDiscard = ThemedButton(title: "Discard Changes", target: nil, action: nil)
     private let layerReset = ThemedButton(title: "Reset Layer", target: nil, action: nil)
+    // a board template's Release (board-templates.md, phase 3): the next version and a changelog line, shown only while
+    // a template is being edited
+    private let releaseBump = ThemedSegmentedControl(labels: BoardTemplates.Bump.allCases.map(\.title), trackingMode: .selectOne,
+                                                     target: nil, action: nil)
+    private let releaseNote = NSTextField()
+    private let releaseButton = ThemedButton(title: "Release", target: nil, action: nil)
+    private var releaseBumpTouched = false // the person picked one: the suggestion doesn't move it
     // the host's layers-status.json: what the keyboard did with the layers; read every 2 s while the tab shows, with
     // sync-status.json for the band, and the layer files reread if they changed
     private var layerStatus: [String: Any] = [:]
@@ -576,7 +583,17 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerMessage.textColor = Theme.secondaryText
         layerMessage.lineBreakMode = .byTruncatingTail
         layerMessage.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        for v in [layerMessage, layerReset, layerDiscard, layerSave] { layerBar.addArrangedSubview(v) }
+        releaseBump.target = self
+        releaseBump.action = #selector(releaseBumpPicked)
+        releaseBump.toolTip = "The next version: major when layers are added, removed or reordered, minor when keys or keycodes change, patch for leds, colours and labels"
+        releaseNote.placeholderString = "What changed, for the changelog"
+        releaseNote.target = self
+        releaseNote.action = #selector(releaseTemplate)
+        releaseNote.widthAnchor.constraint(greaterThanOrEqualToConstant: 220).isActive = true
+        releaseButton.target = self
+        releaseButton.action = #selector(releaseTemplate)
+        releaseButton.toolTip = "Write the next version into the template and its line into CHANGELOG.md; commit them yourself"
+        for v in [layerMessage, releaseBump, releaseNote, releaseButton, layerReset, layerDiscard, layerSave] { layerBar.addArrangedSubview(v) }
         layerBar.alignment = .centerY
         layerBar.spacing = 10
         layerMessage.setContentHuggingPriority(.init(1), for: .horizontal)
@@ -681,7 +698,16 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             if board === layerBoard { layerBoardShape = shape } else { layerPedalsShape = shape }
         }
         for (name, form) in forms where !form.isDirty { forms[name] = nil }
-        if shownBaseLayer == nil { select(selectedName, force: true, reveal: false) }
+        // a template started or stopped being edited: its layers, or the board's
+        reloadLayers()
+        if layers.template != nil, shownBaseLayer == nil, let first = layers.layers.first(where: { !$0.host }) {
+            showLayer(first.name)
+        } else if shownBaseLayer == nil {
+            select(selectedName, force: true, reveal: false)
+        }
+        refreshList()
+        updateBand()
+        updateLayerBar()
     }
 
     /// The base layer showing, as edited so far; nil on APP.
@@ -721,6 +747,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerSave.wantsAttention = dirty
         layerDiscard.isEnabled = dirty
         layerReset.isEnabled = shownBaseLayer.map { shown in shown != layers.factory.first { $0.name == shown.name } } ?? false
+        updateRelease()
         updateLayerFields()
         layers.layers.filter { !$0.host }.forEach { refreshLayerRow($0.name) }
         if layerMessageIsProblem { return } // a save's result or problem stays until the next change
@@ -735,8 +762,14 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
-    /// What the keyboard is doing with the saved layers, from the host's layers-status.json.
+    /// What the keyboard is doing with the saved layers, from the host's layers-status.json; or, editing a template, its
+    /// changes since it was last committed.
     private func keyboardLayerStatus() -> (String, Bool) {
+        if let template = layers.template {
+            let saved = layers.layers.reduce(0) { $0 + layers.changeCount($1.name) }
+            let since = saved == 0 ? "no changes since its last commit" : saved == 1 ? "1 change since its last commit" : "\(saved) changes since its last commit"
+            return ("The template \(template.name) \(template.version): \(since). The keyboard isn't changed.", false)
+        }
         if let why = cantEditLayers { return (why, false) }
         let saved = layers.layers.reduce(0) { $0 + layers.changeCount($1.name) }
         let applied = layerStatus["applied"] as? Int ?? 0
@@ -846,7 +879,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// Why the base layers can't be changed on this Mac now, or nil: away without the keyboard, or while the keyboard's
     /// newer layers wait for an answer.
     private var cantEditLayers: String? {
-        guard layers.source == .layerFile, layers.problem == nil else { return nil }
+        guard layers.source == .layerFile, layers.problem == nil, layers.template == nil else { return nil }
         if syncStatus["incoming"] is [String: Any] { return "Answer the keyboard's changes above first: saves wait until then." }
         if !HomeBase.isOn, ["offline", nil].contains(layerStatus["keyboard"] as? String) {
             return "Connect the keyboard to change its layers: this Mac is away, so they're saved on the keyboard."
@@ -895,6 +928,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     /// What the band should say now.
     private func currentBand() -> Band {
+        // editing a template: the window's band says so, and the board's questions wait
+        if layers.template != nil { return .none }
         if !HomeBase.decided, FirmwareRepo.problem != nil { return .ask }
         if let h = HomeBase.handedOver, UserDefaults.standard.string(forKey: Self.handoverSeenKey) != h.at { return .handedOver(name: h.name, at: h.at) }
         if let incoming {
@@ -993,7 +1028,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     /// At home base, with no Mac named in layers.json yet, this one is: the first Mac to be the home base writes it.
     private func claimHomeBaseIfNone() {
-        guard HomeBase.isOn, layers.source == .layerFile, layers.problem == nil, layers.homeBase == nil, layerDrafts.isEmpty,
+        guard HomeBase.isOn, layers.source == .layerFile, layers.problem == nil, layers.template == nil, layers.homeBase == nil, layerDrafts.isEmpty,
               incoming == nil, let me = HomeBase.me else { return }
         try? layers.claimHomeBase(name: me.name, id: me.id)
     }
@@ -1003,6 +1038,57 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard let shown = shownBaseLayer, let factory = layers.factory.first(where: { $0.name == shown.name }) else { return }
         layerEditor.close()
         setLayerDraft(shown.name, factory, action: "Reset \(shown.title)")
+    }
+
+    /// Release's controls: shown while a template is edited, the bump the change suggests until one is picked, on once
+    /// there are saved changes since the last commit, none unsaved, and a changelog line.
+    private func updateRelease() {
+        let template = layers.template
+        for v in [releaseBump, releaseNote, releaseButton] as [NSView] { v.isHidden = template == nil }
+        layerSave.toolTip = template == nil ? "Save your layer changes; the host puts them on the keyboard, no flashing  ⌘S"
+            : "Save into the template's template.json; the keyboard isn't changed  ⌘S"
+        layerReset.toolTip = template == nil
+            ? "Put this layer back to the template the keyboard's firmware was built with; Save Layers to put that on the keyboard"
+            : "Put this layer back to the template as last committed"
+        guard let template else { return }
+        let changes = layers.layers.reduce(0) { $0 + layers.changeCount($1.name) }
+        let committed = BoardTemplates.committed(template).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        // released and not yet committed: the next release waits for the commit
+        let uncommitted = committed.map { $0["version"] as? String != template.version } ?? false
+        if !releaseBumpTouched {
+            let current = (try? Data(contentsOf: template.url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            releaseBump.selectedSegment = BoardTemplates.suggestedBump(committed: committed, current: current).rawValue
+        }
+        let bump = BoardTemplates.Bump(rawValue: releaseBump.selectedSegment) ?? .patch
+        releaseButton.title = BoardTemplates.next(template.version, bump).map { "Release \($0)" } ?? "Release"
+        releaseButton.isEnabled = changes > 0 && layerDrafts.isEmpty && !uncommitted
+        releaseButton.toolTip = uncommitted ? "\(template.version) is released but not committed: commit board-templates/\(template.id) first"
+            : "Write the next version into the template and its line into CHANGELOG.md; commit them yourself"
+    }
+
+    @objc private func releaseBumpPicked() {
+        releaseBumpTouched = true
+        updateRelease()
+    }
+
+    /// The template's next version and its changelog line; the commit is the person's.
+    @objc private func releaseTemplate() {
+        guard let template = layers.template, releaseButton.isEnabled else { return }
+        let bump = BoardTemplates.Bump(rawValue: releaseBump.selectedSegment) ?? .patch
+        do {
+            let version = try BoardTemplates.release(template, bump: bump, note: releaseNote.stringValue)
+            releaseNote.stringValue = ""
+            releaseBumpTouched = false
+            // the band and Settings name the version
+            NotificationCenter.default.post(name: Devices.didChange, object: nil)
+            reloadLayers()
+            sayLayers("Released \(template.name) \(version). Commit board-templates/\(template.id) to make it the version a build and the dots go by.",
+                      problem: false, notice: true)
+        } catch {
+            sayLayers("Not released: \(error.localizedDescription)", problem: true)
+        }
+        layerMessageIsProblem = true // the result stays until the next change
+        updateRelease()
     }
 
     private var layerMessageIsProblem = false
@@ -1236,7 +1322,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         rows = []
         if let problem = layers.problem, query.isEmpty { rows.append(.header("No base layers: \(problem)")) }
         rows += layers.layers.filter { !$0.host && (query.isEmpty || $0.title.lowercased().contains(query)) }.map { .layer($0.name) }
-        rows += sorted(visible).map { .entry($0) }
+        // a template has no app profiles: they're the board's, and reach the keyboard
+        if layers.template == nil { rows += sorted(visible).map { .entry($0) } }
         table.reloadData()
         selectShownRow()
     }

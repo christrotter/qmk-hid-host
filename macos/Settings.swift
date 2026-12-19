@@ -140,7 +140,7 @@ final class SettingsWindow: NSObject, TabPage {
             popup.target = self
             popup.action = #selector(deviceChanged(_:))
         }
-        keyboardDevice.toolTip = "The keyboard the Keyboard tab draws; Automatic is the one last connected"
+        keyboardDevice.toolTip = "The keyboard the Keyboard tab draws; Automatic is the one last connected. A template edits the keyboard's defaults in the repo: nothing on the keyboard changes"
         pedalDevice.toolTip = "The foot pedals drawn under it; None hides them, and a profile's pedal slots are kept as they are"
         deviceNote.preferredMaxLayoutWidth = 460
         editJSON.target = self
@@ -378,6 +378,10 @@ final class SettingsWindow: NSObject, TabPage {
         let seen = Devices.detected(kind) == nil ? "default" : "last connected"
         add("Automatic: \(autoName) (\(seen))", Devices.automatic)
         for d in definitions { add(d.name, d.id) }
+        // the board templates, picked like a device: editing one changes nothing on the keyboard (board-templates.md)
+        if kind == "keyboard" {
+            for t in BoardTemplates.available { add(t.title, BoardTemplates.choicePrefix + t.id) }
+        }
         if none { add("None", Devices.none) }
         let choice = Devices.choice(kind)
         popup.selectItem(at: max(0, popup.itemArray.firstIndex { $0.representedObject as? String == choice } ?? 0))

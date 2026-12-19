@@ -173,8 +173,14 @@ final class BaseLayers {
         (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 
-    /// The file a save writes: layers.json, or the overlay.
-    var savedURL: URL? { source == .layerFile ? HomeBase.layersFile : overlayFile }
+    /// The board template being edited instead of the board (board-templates.md), as last read.
+    private(set) var template: BoardTemplate?
+
+    /// The layers file shown and saved: the template being edited, else this Mac's layers.json.
+    static var layersFile: URL? { BoardTemplates.editing?.url ?? HomeBase.layersFile }
+
+    /// The file a save writes: layers.json (or the template), or the overlay.
+    var savedURL: URL? { source == .layerFile ? Self.layersFile : overlayFile }
 
     /// Which file the host builds the keyboard's layers from, as its layers-status.json says: the overlay only with
     /// firmware older than 5.18.0.
@@ -189,24 +195,31 @@ final class BaseLayers {
     /// anything was reread.
     @discardableResult
     func reloadIfChanged() -> Bool {
-        let source = readSource()
+        let template = BoardTemplates.editing
+        // a template is a layer file, whatever the keyboard runs
+        let source = template == nil ? readSource() : .layerFile
         let configDir = configDir ?? HomeBase.configDir
         let factoryFile = configDir.appendingPathComponent(Self.factoryName)
         let namesFile = configDir.appendingPathComponent(Self.namesName)
-        let files: [URL?] = [HomeBase.layersFile, FirmwareRepo.layersFile, FirmwareRepo.templateFile, factoryFile, namesFile, overlayFile]
-        let stamp = ["\(source)", "\(HomeBase.isOn)"] + files.map { url in
+        let files: [URL?] = [HomeBase.layersFile, FirmwareRepo.layersFile, FirmwareRepo.templateFile, factoryFile, namesFile, overlayFile,
+                             template?.url, template == nil ? nil : BoardTemplates.gitIndex]
+        let stamp = ["\(source)", "\(HomeBase.isOn)", template?.id ?? "-"] + files.map { url in
             url.map { "\($0.path) \(Self.modified($0)?.timeIntervalSince1970 ?? 0)" } ?? "-"
         }
         guard stamp != loaded else { return false }
         loaded = stamp
         self.source = source
+        self.template = template
         problem = nil
         factory = []
         layers = []
         homeBase = nil
         let have = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
-        // the names: the keyboard's, else the repo's headers
-        if have(namesFile), let data = try? Data(contentsOf: namesFile), let names = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        // the names: the keyboard's, else the repo's; a template's always the repo's, whose firmware it is
+        if template != nil, let repo = FirmwareRepo.url {
+            colours = LedColours(repo: repo)
+            keymap = KeymapNames(repo: repo)
+        } else if have(namesFile), let data = try? Data(contentsOf: namesFile), let names = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             colours = LedColours(names: names)
             keymap = KeymapNames(names: names)
         } else if let repo = FirmwareRepo.url, FirmwareRepo.problem == nil {
@@ -225,6 +238,13 @@ final class BaseLayers {
                 overlay = overlayFile.flatMap { try? Data(contentsOf: $0) }
                     .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
                 layers = factory.map(applied)
+            case .layerFile where template != nil:
+                let file = template!.url
+                let data = try Data(contentsOf: file)
+                doc = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+                layers = try Self.parse(data)
+                // the change dots: against the template as last committed, so its unreleased edits show
+                factory = BoardTemplates.committed(template!).flatMap { try? Self.parse($0) } ?? layers
             case .layerFile:
                 guard let file = HomeBase.layersFile else { throw BadFile(errorDescription: FirmwareRepo.problem ?? "no firmware repo") }
                 guard have(file) else {
@@ -371,7 +391,7 @@ final class BaseLayers {
     /// it was; or, with older firmware, into the overlay. Throws a message to show; rereads the files after.
     func save(_ edited: [String: BaseLayer]) throws {
         // the Keycodes tab writes the same file's keycodes; a change to only those isn't one to refuse over
-        let disk = source == .layerFile ? HomeBase.layersFile.flatMap { try? Data(contentsOf: $0) }
+        let disk = source == .layerFile ? Self.layersFile.flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
         let onlyKeycodes = disk.map { d in
             var a = d, b = doc
@@ -385,7 +405,7 @@ final class BaseLayers {
         switch source {
         case .overlay: try saveOverlay(edited)
         case .layerFile:
-            guard let url = HomeBase.layersFile else { throw BadFile(errorDescription: "No layers.json to save to.") }
+            guard let url = Self.layersFile else { throw BadFile(errorDescription: "No layers.json to save to.") }
             var root = doc
             root["keycodes"] = disk?["keycodes"] ?? doc["keycodes"]
             var list = root["layers"] as? [[String: Any]] ?? []
@@ -413,7 +433,7 @@ final class BaseLayers {
                 }
             }
             root["layers"] = list
-            try LayerFile.format(root).write(to: url, options: .atomic)
+            try LayerFile.write(root, to: url)
         }
         reloadIfChanged()
     }
@@ -421,7 +441,7 @@ final class BaseLayers {
     /// Names this Mac as the keyboard's home base in layers.json (homeBase); the host pushes it, and the Mac that was the
     /// home base turns away on its next sync.
     func claimHomeBase(name: String, id: String) throws {
-        guard source == .layerFile, let url = HomeBase.layersFile, !doc.isEmpty else { return }
+        guard source == .layerFile, template == nil, let url = HomeBase.layersFile, !doc.isEmpty else { return }
         var root = doc
         root["homeBase"] = ["name": name, "id": id]
         try LayerFile.format(root).write(to: url, options: .atomic)
@@ -503,7 +523,8 @@ final class BaseLayers {
     }
 
     static func parse(_ data: Data) throws -> [BaseLayer] {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any], root["version"] as? Int == 1,
+        // a board (version 1) or a board template (format 1)
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any], root["version"] as? Int == 1 || root["format"] as? Int == 1,
               let list = root["layers"] as? [[String: Any]] else {
             throw BadFile(errorDescription: "expected {\"version\": 1, \"layers\": [...]}")
         }
