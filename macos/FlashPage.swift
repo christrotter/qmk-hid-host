@@ -334,6 +334,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     }
 
     private func log(_ text: String) {
+        LogStore.flash.append("\(ISO8601DateFormatter.string(from: Date(), timeZone: TimeZone(identifier: "UTC")!, formatOptions: [.withInternetDateTime, .withFractionalSeconds]))  \(text)")
         guard let logView else { return }
         let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         logView.textStorage?.append(NSAttributedString(string: "\(stamp)  \(text)\n", attributes: [.font: Theme.mono, .foregroundColor: Theme.editorText]))

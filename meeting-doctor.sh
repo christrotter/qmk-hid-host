@@ -20,7 +20,16 @@ LOG_FILE="${LOG_FILE:-$HOME/Library/Logs/$NAME.log}"
 DOMAIN="gui/$(id -u)"
 REPORT="$HOME/Library/Logs/qmk-meeting-doctor-$(date '+%Y%m%d-%H%M%S').txt"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+# its reports keep to the log rule (CLAUDE.md, "Diagnostic output"): the newest 10 files, 50 MB at most, oldest go first
+prune_reports() {
+    local total=0 n=0 f size
+    for f in $(ls -t "$HOME/Library/Logs"/qmk-meeting-doctor-* 2>/dev/null); do
+        size=$(stat -f %z "$f")
+        n=$((n + 1)); total=$((total + size))
+        if [ "$n" -gt 10 ] || [ "$total" -gt 50000000 ]; then rm -f "$f"; fi
+    done
+}
+trap 'rm -rf "$WORK"; prune_reports' EXIT
 exec > >(tee "$REPORT") 2>&1
 
 bundle_ids=(zoom:us.zoom.xos teams:com.microsoft.teams2 slack:com.tinyspeck.slackmacgap meet:com.google.Chrome)

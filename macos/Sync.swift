@@ -237,6 +237,7 @@ final class SyncMonitor {
         case "incoming": lines = ["Keyboard backup: the keyboard's layers are newer; answer in the Keyboard tab"]
         case "no-storage": lines = ["Keyboard backup: no storage on the keyboard"]
         case "offline": lines = ["Keyboard backup: keyboard not answering"]
+        case "paused": lines = ["Keyboard backup: paused while the firmware is flashed"]
         default: lines = ["Keyboard backup: error, \(s.detail)"]
         }
         if let pull = s.lastPull, s.state != "pulled" {

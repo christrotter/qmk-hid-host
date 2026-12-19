@@ -306,7 +306,7 @@ rm -rf "${OLD_APP:?}"
 # SuccessfulExit false: restart the app after a crash, but let Quit quit.
 # ProcessType Interactive: background jobs can have their timers and CPU throttled.
 mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$PLIST")"
-# The log is kept across installs (the menu-bar app appends and rotates it to .log.1 at 5 MB); this line marks where
+# The log is kept across installs (the menu-bar app appends and rotates it at 5 MB, .1.log to .9.log); this line marks where
 # this install's run starts, for the failure check below.
 echo "[install] $(date '+%Y-%m-%d %H:%M:%S') $(paste -sd ' ' "$stamp")" >>"$LOG_FILE"
 log_from="$(wc -l <"$LOG_FILE")"

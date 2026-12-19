@@ -925,7 +925,12 @@ final class FlashRun {
             }
         case .overlay:
             let layers = layersKeyboardState(dir: dir)
-            if ["applied", "none"].contains(layers ?? "") || layers == nil {
+            if layers == "paused" {
+                // the host leaves the keyboard's files alone during a run (issue 48) and checks the layers after it
+                log("The host checks the layers on the keyboard once the flash is over")
+                finishStep()
+                afterHalf()
+            } else if ["applied", "none"].contains(layers ?? "") || layers == nil {
                 finishStep()
                 afterHalf()
             } else if elapsed > 15 {

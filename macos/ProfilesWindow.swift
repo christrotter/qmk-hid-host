@@ -765,6 +765,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
                 text = "The keyboard refused these layers: no key would be QK_BOOT or reach _MGMT. It's using the factory layout."; problem = true
             case "safe-start": text = "Safe start: the keyboard is using the factory layout until it's plugged in again."; problem = true
             case "offline": text = HomeBase.isOn ? "Saved: \(fromFactory). On the keyboard when it connects." : "The keyboard's layers, as last seen."
+            case "paused": text = "Saved: \(fromFactory). A firmware flash is under way; the host checks the layers once it's over."
             default: text = "Saved: \(fromFactory)."
             }
             if let (pedals, bad) = pedalsLayerStatus() {
@@ -793,6 +794,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             case "safe-start": text = "Safe start: the keyboard is ignoring your changes until it's plugged in again."; problem = true
             case "unsupported": text = "Saved, but the keyboard's firmware is older than 5.11.0, so it can't use them yet."; problem = true
             case "offline": text = "Saved. On the keyboard when one connects."
+            case "paused": text = "Saved. A firmware flash is under way; the host checks the layers once it's over."
             default: text = "Saved."
             }
         }

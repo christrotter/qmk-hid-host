@@ -59,9 +59,16 @@ func stripColors(_ line: String) -> String {
 }
 
 /// Keeps recent lines for the log window and appends them to a file. Main thread only.
+/// A log file in ~/Library/Logs, as every log type keeps them (CLAUDE.md, "Diagnostic output"): past `maxFileSize` it
+/// moves to `<name>.1.log`, each older one up one, and the oldest (`.9`) goes: 10 files and ~50 MB at most.
 final class LogStore {
     static let maxLines = 5000
     static let maxFileSize: UInt64 = 5_000_000
+    static let keep = 10 // files in all, this one and .1 to .9
+
+    /// The Build & Flash tab's log: every line of its log pane, the builds' and the flash runs' (uf2conv,
+    /// flash-other.swift), with UTC times as the host's log
+    static let flash = LogStore(path: NSHomeDirectory() + "/Library/Logs/qmk-hid-host-flash.log")
     private(set) var lines: [String] = []
     var onAppend: ((String) -> Void)?
     private let url: URL
@@ -89,11 +96,19 @@ final class LogStore {
         _ = try? handle?.seekToEnd()
     }
 
+    /// The n-th older file: qmk-hid-host.1.log for 1
+    func older(_ n: Int) -> URL {
+        url.deletingPathExtension().appendingPathExtension("\(n)").appendingPathExtension(url.pathExtension)
+    }
+
     private func rotate() {
         try? handle?.close()
-        let old = URL(fileURLWithPath: url.path + ".1")
-        try? FileManager.default.removeItem(at: old)
-        try? FileManager.default.moveItem(at: url, to: old)
+        let files = FileManager.default
+        try? files.removeItem(at: older(Self.keep - 1))
+        for n in stride(from: Self.keep - 2, through: 1, by: -1) where files.fileExists(atPath: older(n).path) {
+            try? files.moveItem(at: older(n), to: older(n + 1))
+        }
+        try? files.moveItem(at: url, to: older(1))
         open()
     }
 }

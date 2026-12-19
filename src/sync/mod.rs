@@ -287,6 +287,7 @@ struct Worker {
     home: HomeBase,
     recheck: bool, // compare every file again after this pass (this Mac stopped being the home base mid-pass)
     last_pull: Option<PullInfo>,
+    paused: bool, // a flash run is on: no file sync, layers or pedal block until it's over (issue 48)
     pass: Option<Progress>,                 // while a pass moves files: bytes moved by its finished transfers, and in all
     last_status: RefCell<(String, String)>, // written again without the progress when the pass ends
 }
@@ -358,6 +359,7 @@ impl Worker {
             home,
             recheck: false,
             last_pull: None,
+            paused: false,
             pass: None,
             last_status: RefCell::new((String::new(), String::new())),
         }
@@ -513,6 +515,30 @@ impl Worker {
         // Build & Flash (firmware.rs): between passes, so its requests never land mid-sync, and before the wait after a
         // failed one, so a flash isn't held up by a sync that keeps failing
         self.firmware.task(self.connected, now);
+        // a flash run (the app's Build & Flash, flash_run.rs): nothing through the keyboard's files while it's on.
+        // flash-other.swift stages the other half's image through the keyboard's one write slot, and a BEGIN of ours
+        // (layers.bin after the new image's factory file, a backup) replaces its open write (issue 48). Every file is
+        // compared once it's over
+        if crate::providers::flash_run::flash_run_active() {
+            if !self.paused {
+                self.paused = true;
+                tracing::info!("sync: paused for the flash run");
+                self.status("paused", "a firmware flash is under way".to_string());
+                let info = self.layers.info.clone();
+                self.write_layers_status(info.as_ref());
+            }
+            return;
+        }
+        if self.paused {
+            self.paused = false;
+            tracing::info!("sync: the flash run is over; checking every file");
+            self.check_all = true;
+            self.retry_at = None;
+            self.retry_wait = RETRY_FIRST;
+            self.status(if self.connected { "syncing" } else { "offline" }, "after the flash".to_string());
+            let info = self.layers.info.clone();
+            self.write_layers_status(info.as_ref());
+        }
         if !self.connected || self.retry_at.is_some_and(|t| now < t) {
             return;
         }
@@ -1416,6 +1442,7 @@ impl Worker {
     fn write_layers_status(&mut self, info: Option<&layers::Info>) {
         self.layers.info = info.cloned();
         let keyboard = match (&self.layers.keyboard, info) {
+            _ if self.paused => "paused",
             (None, _) if self.connected => "unsupported",
             (None, _) | (_, None) => "offline",
             (Some(_), Some(i)) => layers::STATUS_NAMES.get(i.status as usize).copied().unwrap_or("unknown"),
