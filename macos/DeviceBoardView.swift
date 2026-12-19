@@ -317,6 +317,11 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         var led: NSColor?
         var set = false
         var faint = false
+        /// The led isn't the shown layer's (or profile's) own: it comes from a layer below, or the keymap's default. Drawn
+        /// dimmed and hatched.
+        var inherited = false
+        /// An app profile sets this slot: its keycode, or a led of its own.
+        var marks: Bool { self.set || (led != nil && !inherited) }
     }
 
     func led(_ name: String) -> NSColor? {
@@ -324,33 +329,88 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         return nil
     }
 
+    /// A part's led as the keyboard lights it, and where that comes from.
+    struct StackLed {
+        var colour: NSColor? // nil: off, or left to the base effect
+        var inherited = false
+        var from: String? // the layer it comes from, or the default's name, when inherited
+    }
+
+    /// The keymap config.h's colour for each encoder below the bottom layer, in the encoders' order.
+    private static let encoderDefaults = ["LEFT_ENC1_COLOUR", "LEFT_ENC2_COLOUR", "LEFT_RING_COLOUR",
+                                          "RIGHT_ENC1_COLOUR", "RIGHT_ENC2_COLOUR", "RIGHT_RING_COLOUR"]
+
+    /// The layers a led is looked for in, top first: the shown layer, then the bottom one; in app mode only the bottom
+    /// one, as the profile's own colour is its slot's.
+    private var ledStack: [BaseLayer] {
+        var out: [BaseLayer] = []
+        for layer in (appMode ? [below] : [shown, below]).compactMap({ $0 }) where !out.contains(where: { $0.name == layer.name }) {
+            out.append(layer)
+        }
+        return out
+    }
+
+    /// A part's led as the firmware finds it (`rgb_ledmaps.c`'s `layer_stack_color`, `encoder_leds.c`'s
+    /// `enc_leds_colour`): the first layer down the stack that sets it, `___t___` going on down; an encoder with nothing
+    /// set, or `___b___`, gets config.h's colour. Anything not the shown layer's own is `inherited`.
+    func stackLed(_ part: Part) -> StackLed {
+        var encoder: Int?
+        if case .wheel(let e) = part.kind { encoder = e }
+        if case .ring(let e) = part.kind { encoder = e }
+        func fallback() -> StackLed {
+            guard let encoder, encoder < Self.encoderDefaults.count, case .hsv(let colour)? = colours.colour(Self.encoderDefaults[encoder])
+            else { return StackLed() }
+            return StackLed(colour: colour, inherited: true, from: "the keymap's \(Self.encoderDefaults[encoder])")
+        }
+        for (depth, layer) in ledStack.enumerated() {
+            guard let cell = ledName(part, in: layer) else { continue }
+            switch colours.colour(cell) {
+            case .transparent?: continue
+            case .off?: return StackLed()
+            case .hsv(let colour)?:
+                let inherited = appMode || depth > 0
+                return StackLed(colour: colour, inherited: inherited, from: inherited ? "\(colours.title(cell)) from \(layer.title)" : nil)
+            case .base?, nil: return fallback()
+            }
+        }
+        return fallback()
+    }
+
     private func appearance(of part: Part) -> Look {
         if appMode {
+            let under = stackLed(part)
             if let slot = part.slot, let state = slotState?(slot) {
-                if state.set || state.led != nil { return Look(label: state.label, led: state.led, set: state.set) }
-                return Look(label: state.label, faint: !state.named)
+                if let led = state.led { return Look(label: state.label, led: led, set: state.set) }
+                return Look(label: state.label, led: under.colour, set: state.set, faint: !state.set && !state.named, inherited: true)
             }
-            return Look(label: belowLabel(part) ?? "", faint: true)
+            return Look(label: belowLabel(part) ?? "", led: under.colour, faint: true, inherited: true)
         }
         if case .pedal(let cell, _) = part.kind {
             guard let layer = shown, cell < layer.pedalKeys.count else { return fixtureLook(part, cell: cell) }
-            let own = keyLabel(layer.pedalKeys[cell]), colour = led(layer.pedalLeds[cell])
-            if own.isEmpty, let below, below.name != layer.name { return Look(label: keyLabel(below.pedalKeys[cell]), led: colour, faint: true) }
-            return Look(label: own, led: colour)
+            let own = keyLabel(layer.pedalKeys[cell]), led = stackLed(part)
+            if own.isEmpty, let below, below.name != layer.name {
+                return Look(label: keyLabel(below.pedalKeys[cell]), led: led.colour, faint: true, inherited: led.inherited)
+            }
+            return Look(label: own, led: led.colour, inherited: led.inherited)
         }
         guard let layer = shown else { return Look(label: "") }
-        let led = ledName(part).flatMap { self.led($0) }
+        let led = stackLed(part)
         switch part.kind {
         case .key(let index, _), .dpad(let index, _, _):
             let own = keyLabel(layer.keys[index])
-            if own.isEmpty, below?.name != layer.name, let under = belowLabel(part) { return Look(label: under, led: led, faint: true) }
-            return Look(label: own, led: led)
+            if own.isEmpty, below?.name != layer.name, let under = belowLabel(part) {
+                return Look(label: under, led: led.colour, faint: true, inherited: led.inherited)
+            }
+            return Look(label: own, led: led.colour, inherited: led.inherited)
         case .ring:
-            return Look(label: "", led: led) // unlabelled: its turns are in the tooltip
+            return Look(label: "", led: led.colour, inherited: led.inherited) // unlabelled: its turns are in the tooltip
         case .wheel(let encoder):
             let turns = layer.encoders[encoder].map(keyLabel)
-            if turns.allSatisfy(\.isEmpty), below?.name != layer.name, let under = belowLabel(part) { return Look(label: under, led: led, faint: true) }
-            return Look(label: "⟲ \(turns[0].isEmpty ? "–" : turns[0])  ⟳ \(turns[1].isEmpty ? "–" : turns[1])", led: led)
+            if turns.allSatisfy(\.isEmpty), below?.name != layer.name, let under = belowLabel(part) {
+                return Look(label: under, led: led.colour, faint: true, inherited: led.inherited)
+            }
+            return Look(label: "⟲ \(turns[0].isEmpty ? "–" : turns[0])  ⟳ \(turns[1].isEmpty ? "–" : turns[1])", led: led.colour,
+                        inherited: led.inherited)
         case .pedal:
             return Look(label: "")
         }
@@ -367,8 +427,10 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         }
     }
 
-    private func ledName(_ part: Part) -> String? {
-        guard let layer = shown else { return nil }
+    private func ledName(_ part: Part) -> String? { shown.flatMap { ledName(part, in: $0) } }
+
+    /// A part's led cell in a layer, as layers.json has it; nil for a part without one.
+    private func ledName(_ part: Part, in layer: BaseLayer) -> String? {
         switch part.kind {
         case .key(_, let led?): return led < layer.leds.count ? layer.leds[led] : nil
         case .dpad(_, let led?, _): return led < layer.dpad.count ? layer.dpad[led] : nil
@@ -385,6 +447,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
                 // a ring's name, which a profile can give it ("volume"), is shown only here
                 if isRing(part), state.named { lines[0] += ": \(state.label)" }
                 if !state.summary.isEmpty { lines.append(state.summary) }
+                if state.led == nil, let from = stackLed(part).from { lines.append("led: \(from)") }
             }
             return lines.joined(separator: "\n")
         }
@@ -404,6 +467,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
                 let leds = layer.encoderLeds[encoder]
                 lines.append("leds: \(colours.title(leds[0])), turning ⟲ \(colours.title(leds[1])), ⟳ \(colours.title(leds[2]))")
             }
+            if let from = stackLed(part).from { lines.append("lit: \(from)") }
         case .pedal(let cell, _):
             guard cell < layer.pedalKeys.count else { break }
             let own = layer.pedalKeys[cell]
@@ -411,7 +475,11 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
                 ? "\(own) (transparent: \(below!.pedalKeys[cell]) from \(below!.title))" : own)
         }
         switch part.kind {
-        case .key, .dpad, .pedal: if let led = ledName(part) { lines.append("led: \(colours.title(led))") }
+        case .key, .dpad, .pedal:
+            if let led = ledName(part) {
+                let from = stackLed(part).from.map { " (\($0))" } ?? ""
+                lines.append("led: \(colours.title(led))\(from)")
+            }
         default: break
         }
         if changed?(target(part)) == true { lines.append("changed from the factory layout") }

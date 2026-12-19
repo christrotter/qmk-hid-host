@@ -1082,7 +1082,12 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let changed = layers.reloadIfChanged()
         let names = layers.layers.isEmpty ? [Self.appLayer] : layers.layers.map(\.name)
 
-        if changed { forms.values.forEach { $0.bottomLayer = layers.layers.first { !$0.host } } }
+        if changed {
+            forms.values.forEach {
+                $0.ledColours = layers.colours
+                $0.bottomLayer = layers.layers.first { !$0.host }
+            }
+        }
         if changed, !layerDrafts.isEmpty { layersStale = true }
         if changed {
             layerEditor.keymap = layers.keymap
@@ -1419,6 +1424,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         form.onChangeMatch = { [weak self] in self?.changeMatch() }
         form.onLaunch = { [weak self] _ in self?.refreshList() }
         form.onStatus = { [weak self] in self?.updateMessageBar() }
+        form.ledColours = layers.colours
         form.bottomLayer = layers.layers.first { !$0.host }
         return form
     }

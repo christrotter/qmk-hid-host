@@ -82,8 +82,17 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         get { keyboardBoard.below }
         set {
             keyboardBoard.below = newValue
+            board.below = newValue // the pedals: a led the profile leaves alone shows this layer's
             updateNote()
             slotEditor.reload() // its Transparent names it
+        }
+    }
+    /// The keymap's led colour names and config.h's encoder colours, for the leds a profile leaves to the layers below.
+    var ledColours: LedColours {
+        get { keyboardBoard.colours }
+        set {
+            keyboardBoard.colours = newValue
+            board.colours = newValue
         }
     }
     private var labels: [NSTextField] = [] // labels and messages in the label font, set again when the look changes

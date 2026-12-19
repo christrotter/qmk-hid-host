@@ -213,8 +213,8 @@ extension DeviceBoardView {
         cap.face.setFill()
         NSBezierPath(roundedRect: NSRect(x: -w / 2 + 11, y: -h / 2 + 11, width: w - 22, height: h - 24), xRadius: 8, yRadius: 8).fill()
         let barred = look.led != nil && h > 60 // the paddles have no led
-        if let led = look.led, barred { drawLedBar(led, width: w / 2, top: -h / 2 + 15) }
-        let marked = appMode && (look.set || look.led != nil)
+        if let led = look.led, barred { drawLedBar(led, width: w / 2, top: -h / 2 + 15, inherited: look.inherited) }
+        let marked = appMode && look.marks
         if marked { drawNotch(w: w, h: h, colour: cap.accent) }
         let ink = look.faint || (appMode && !marked) ? cap.faint : cap.legend
         let top: CGFloat = barred || h > 60 ? 30 : 3
@@ -222,32 +222,10 @@ extension DeviceBoardView {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    /// The keymap config.h's colour for each encoder below the bottom layer, in the encoders' order.
-    private static let encoderDefaults = ["LEFT_ENC1_COLOUR", "LEFT_ENC2_COLOUR", "LEFT_RING_COLOUR",
-                                          "RIGHT_ENC1_COLOUR", "RIGHT_ENC2_COLOUR", "RIGHT_RING_COLOUR"]
-
-    /// An encoder's still colour as the firmware finds it (`encoder_leds.c`): the top layer's own, `___t___` on down the
-    /// stack, `___b___` or nothing set on any layer config.h's; nil when it's off (`___o___`).
-    private func encoderColour(_ encoder: Int, stack: [BaseLayer]) -> NSColor? {
-        func fallback() -> NSColor? {
-            guard encoder < Self.encoderDefaults.count, case .hsv(let colour)? = colours.colour(Self.encoderDefaults[encoder]) else { return nil }
-            return colour
-        }
-        for layer in stack where encoder < layer.encoderLeds.count {
-            switch colours.colour(layer.encoderLeds[encoder][0]) {
-            case .transparent?: continue
-            case .off?: return nil
-            case .hsv(let colour)?: return colour
-            case .base?, nil: return fallback()
-            }
-        }
-        return fallback()
-    }
-
     /// A top encoder or the ring, lit in its still colour: the ring a glowing arc, a top encoder a wheel with its knurling.
     func drawEncoder(_ part: Part, encoder: Int, look: Look, outline: NSBezierPath, hovered: Bool) {
-        let stack = appMode ? [below].compactMap { $0 } : [shown, below].compactMap { $0 }
-        let lit = appMode ? (look.led ?? encoderColour(encoder, stack: stack)) : encoderColour(encoder, stack: stack)
+        // an inherited colour (a layer below's, or the keymap's default) dimmed and hatched
+        let lit = look.led.map { look.inherited ? dimmed($0) : $0 }
         let cap = self.cap
         let colour = lit.map { isRing(part) ? ($0.blended(withFraction: 0.15, of: .white) ?? $0) : $0 } ?? cap.body
         colour.setFill()
@@ -264,8 +242,9 @@ extension DeviceBoardView {
             }
             NSGraphicsContext.restoreGraphicsState()
         }
+        if lit != nil, look.inherited { hatch(outline, spacing: 10 * scale, width: 3 * scale) }
         // an app profile's encoder that it sets is outlined in the accent colour
-        let marked = appMode && (look.set || look.led != nil)
+        let marked = appMode && look.marks
         (hovered ? cap.hover : marked ? cap.accent : (colour.blended(withFraction: 0.5, of: .black) ?? Theme.line)).setStroke()
         outline.lineWidth = hovered || marked ? 2.5 : 1
         outline.stroke()
@@ -286,7 +265,7 @@ extension DeviceBoardView {
     /// each does is in the tooltip: there's no room for a label. An app profile's set direction is outlined in the accent.
     func drawDpad(_ part: Part, direction: Int, look: Look, outline: NSBezierPath, hovered: Bool) {
         let cap = self.cap
-        let marked = appMode && (look.set || look.led != nil)
+        let marked = appMode && look.marks
         if direction == 4 {
             cap.face.setFill()
             outline.fill()
@@ -300,8 +279,9 @@ extension DeviceBoardView {
             arrow.line(to: NSPoint(x: c.x + dx * base + dy * side, y: c.y + dy * base - dx * side))
             arrow.close()
             let faint = look.faint || (appMode && !marked)
-            (look.led ?? (faint ? cap.faint : cap.legend).withAlphaComponent(look.led == nil ? 0.35 : 1)).setFill()
+            (look.led.map { look.inherited ? dimmed($0) : $0 } ?? (faint ? cap.faint : cap.legend).withAlphaComponent(0.35)).setFill()
             arrow.fill()
+            if look.led != nil, look.inherited { hatch(arrow, spacing: 10 * scale, width: 3 * scale) }
         }
         guard hovered || marked || direction == 4 else { return }
         (hovered ? cap.hover : marked ? cap.accent : cap.edge).setStroke()

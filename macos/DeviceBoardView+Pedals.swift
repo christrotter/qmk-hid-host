@@ -89,7 +89,7 @@ extension DeviceBoardView {
     func drawPedal(_ part: Part, look: Look, hovered: Bool) {
         guard case .pedal(_, let side) = part.kind else { return }
         let cap = self.cap
-        let marked = appMode && (look.set || look.led != nil)
+        let marked = appMode && look.marks
         let ink = look.faint || (appMode && !marked) ? cap.faint : cap.legend
         let r = place(part.button, left: part.left)
         if side {
@@ -100,7 +100,12 @@ extension DeviceBoardView {
             (hovered ? cap.hover : marked ? cap.accent : cap.edge).setStroke()
             p.lineWidth = hovered || marked ? 2 : 1
             p.stroke()
-            if let led = look.led {
+            if let led = look.led, look.inherited {
+                let strip = NSBezierPath(roundedRect: r.insetBy(dx: r.width * 0.3, dy: 24 * scale), xRadius: 2 * scale, yRadius: 2 * scale)
+                dimmed(led).setFill()
+                strip.fill()
+                hatch(strip, spacing: 10 * scale, width: 3 * scale)
+            } else if let led = look.led {
                 let strip = r.insetBy(dx: r.width * 0.3, dy: 24 * scale)
                 led.withAlphaComponent(0.35).setFill()
                 NSBezierPath(roundedRect: strip.insetBy(dx: -5 * scale, dy: -5 * scale), xRadius: 4 * scale, yRadius: 4 * scale).fill()
@@ -134,7 +139,7 @@ extension DeviceBoardView {
         let w = part.button.width, h = part.button.height
         cap.face.setFill()
         NSBezierPath(roundedRect: NSRect(x: -w / 2 + 11, y: -h / 2 + 11, width: w - 22, height: h - 24), xRadius: 14, yRadius: 14).fill()
-        if let led = look.led { drawLedBar(led, width: 72, top: -h / 2 + 20) }
+        if let led = look.led { drawLedBar(led, width: 72, top: -h / 2 + 20, inherited: look.inherited) }
         if marked { drawNotch(w: w, h: h, colour: cap.accent) }
         drawText(look.label, in: NSRect(x: -w / 2 + 8, y: -h / 2 + 38, width: w - 16, height: h - 46), colour: ink, size: 11 / scale)
         NSGraphicsContext.restoreGraphicsState()

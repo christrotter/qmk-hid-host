@@ -124,12 +124,42 @@ class PixelBoardView: NSView {
     }
 
     /// A cap's led bar along the top of its face, in the cap's own terms (centred on 0, 0), `width` wide.
-    func drawLedBar(_ led: NSColor, width: CGFloat, top: CGFloat) {
+    /// An inherited one (from a layer below, or a default) is dimmed and hatched, without the glow.
+    func drawLedBar(_ led: NSColor, width: CGFloat, top: CGFloat, inherited: Bool = false) {
         let bar = NSRect(x: -width / 2, y: top, width: width, height: 12)
+        let path = NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3)
+        if inherited {
+            dimmed(led).setFill()
+            path.fill()
+            hatch(path, spacing: 10, width: 3)
+            return
+        }
         led.withAlphaComponent(0.35).setFill()
         NSBezierPath(roundedRect: bar.insetBy(dx: -6, dy: -5), xRadius: 6, yRadius: 6).fill()
         led.setFill()
-        NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3).fill()
+        path.fill()
+    }
+
+    /// An inherited led's colour: halfway to grey.
+    func dimmed(_ colour: NSColor) -> NSColor {
+        colour.blended(withFraction: 0.5, of: NSColor(white: 0.3, alpha: 1)) ?? colour
+    }
+
+    /// Grey diagonal stripes over `path`, `spacing` apart and `width` wide, in the current coordinates: an inherited led.
+    func hatch(_ path: NSBezierPath, spacing: CGFloat, width: CGFloat) {
+        NSGraphicsContext.saveGraphicsState()
+        path.addClip()
+        let b = path.bounds, lines = NSBezierPath()
+        var x = b.minX - b.height
+        while x < b.maxX {
+            lines.move(to: NSPoint(x: x, y: b.minY))
+            lines.line(to: NSPoint(x: x + b.height, y: b.maxY))
+            x += spacing
+        }
+        lines.lineWidth = width
+        NSColor(white: 0.45, alpha: 0.85).setStroke()
+        lines.stroke()
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     /// A set slot's notch, in the accent colour, in the top-left corner of a cap `w` by `h` centred on 0, 0.
