@@ -300,7 +300,7 @@ mod tests {
     fn keyboard(layout_id: u32) -> KeyboardLayers {
         let names = ["_QWERTY", "_APP", "_MOUSE", "_SYMBOLS", "_NAV", "_RECT", "_MGMT"].map(String::from).to_vec();
         let host = names.iter().map(|n| n == "_APP").collect();
-        KeyboardLayers { layout_id, names, host, encoder_leds: true, layer_fields: true }
+        KeyboardLayers { layout_id, names, host, encoder_leds: true, layer_fields: true, keycode_section: false }
     }
 
     // the pedals' six, numbered as the pedals 1.5.0 report them (pedal-layers.swift names)

@@ -462,9 +462,10 @@ final class KeycodeForm: NSView {
             if let p = store.nameProblem(currentName, kind: kind) { return p }
             if store.keycode(currentName) != nil { return "\(currentName) is a keycode already: click it in the list to change it." }
         }
-        if kind.isBehaviour && loadedKind != kind {
-            return "\(kind.title) keycodes run on the keyboard, which needs firmware that has them (custom-keycodes.md, phase 2): not yet."
+        if !kind.isAddable && loadedKind != kind {
+            return "\(kind.title) keycodes run on the keyboard, but this tab can't make one yet: only Text so far."
         }
+        if kind == .text, let p = CustomKeycode.textProblem(keyField.stringValue) { return p }
         do {
             if let expr = try k.expression() { _ = try store.value(of: expr, custom: store.keyboardNumbers) }
         } catch let e as KeycodeError {
@@ -492,15 +493,59 @@ final class KeycodeForm: NSView {
         }
         rightBox.state = rightHand ? .on : .off
         let p = problem
-        let behaviourNote = "Kept in layers.json; the keyboard runs it once its firmware has custom keycodes (phase 2)."
+        let behaviourNote = kind == .text
+            ? "The keyboard types it (firmware 5.27.0 or later). Stored as plain text: in layers.json, on the keyboard and in the backups."
+            : "The keyboard runs it (firmware 5.27.0 or later)."
         message.stringValue = p ?? (kind.isBehaviour ? behaviourNote : "")
         message.textColor = p == nil ? Theme.secondaryText : Theme.problem
+        let password = p == nil && kind == .text && CustomKeycode.looksLikePassword(keyField.stringValue)
+        if password {
+            message.stringValue = "This looks like a password. It will be stored as plain text: in layers.json, on the keyboard and in the backups."
+        }
+        warn(password)
         saveButton.isEnabled = p == nil
         kindPicker.selectedSegment = KeycodeKind.creatable.firstIndex(of: kind) ?? -1
         kindPopup.isEnabled = kind != .action && kind != .qmk
         if let i = KeycodeKind.creatable.firstIndex(of: kind) { kindPopup.selectItem(at: i) }
         factoryButton?.isEnabled = store.factoryEntry(name) != nil && store.isChanged(name)
         deleteButton?.isEnabled = store.keycode(name) != nil
+    }
+
+    // MARK: the password warning
+
+    private var warnTimer: Timer?
+    private var warnOn = false
+
+    // the text field and the message line flash red and white while the text looks like a password, as Build & Flash's
+    // band blinks (with Reduce Motion too: it's a warning, custom-keycodes.md)
+    private func warn(_ on: Bool) {
+        guard on else {
+            warnTimer?.invalidate()
+            warnTimer = nil
+            keyField.drawsBackground = false
+            keyField.textColor = Theme.text
+            message.drawsBackground = false
+            return
+        }
+        if warnTimer == nil {
+            warnTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.flash() }
+            flash()
+        }
+    }
+
+    private func flash() {
+        warnOn.toggle()
+        let (back, fore) = warnOn ? (NSColor.systemRed, NSColor.white) : (NSColor.white, NSColor.systemRed)
+        for f in [keyField, message] {
+            f.drawsBackground = true
+            f.backgroundColor = back
+            f.textColor = fore
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { warn(false) } else { update() }
     }
 
     // MARK: actions

@@ -46,8 +46,10 @@ enum KeycodeKind: String, CaseIterable {
 
     /// The kinds the create area offers, in its order.
     static let creatable: [KeycodeKind] = [.combo, .modTap, .layerTap, .layer, .oneShot, .alias, .text, .macro, .tapHold]
-    /// Behaviours run on the keyboard: until its firmware has them (phase 2) they can't be added.
+    /// Behaviours run on the keyboard (firmware 5.27.0), numbered by the host (custom-keycodes.md, phase 3).
     var isBehaviour: Bool { [.text, .macro, .tapHold].contains(self) }
+    /// The behaviours the Keycodes tab can add so far: Text. Macro and Tap / hold still need their forms.
+    var isAddable: Bool { !isBehaviour || self == .text }
 }
 
 /// The layer keys a `layer` keycode can be, with what each does.
@@ -97,6 +99,26 @@ struct CustomKeycode {
         case .alias: return try need("keycode", "a keycode")
         case .text, .macro, .tapHold, .action, .qmk: return nil
         }
+    }
+
+    /// Why a text keycode's text can't be typed by the keyboard, or nil: printable ASCII, tabs and newlines, what QMK's
+    /// send_string types (the host's `text_ok` and gen-layers.py check the same).
+    static func textProblem(_ text: String) -> String? {
+        if text.isEmpty { return "Type the text it types." }
+        if let bad = text.unicodeScalars.first(where: { !(0x20..<0x7F).contains($0.value) && $0 != "\n" && $0 != "\t" }) {
+            return "The keyboard types only plain ASCII: letters, digits, punctuation and spaces, not \"\(bad)\"."
+        }
+        return nil
+    }
+
+    /// Whether a text looks like a password: 8 or more characters, no spaces, and mixed case or letters with digits or
+    /// symbols (custom-keycodes.md: warned about, not refused, since it's stored as plain text).
+    static func looksLikePassword(_ text: String) -> Bool {
+        guard text.count >= 8, !text.contains(where: \.isWhitespace) else { return false }
+        let lower = text.contains(where: \.isLowercase), upper = text.contains(where: \.isUppercase)
+        let letters = lower || upper
+        let others = text.contains { $0.isNumber || (!$0.isLetter && !$0.isNumber) }
+        return (lower && upper) || (letters && others)
     }
 
     /// What it does, in words: the Keycodes tab's result and list, `⇧ Shift + ⌥ Option + KC_C`.
@@ -256,12 +278,18 @@ final class CustomKeycodeStore {
         keycodes[keycode.trimmingCharacters(in: .whitespaces)]?["led"]
     }
 
-    /// The single keycodes as numbers, for checking a profile slot (the keyboard's own numbers, `custom`, given).
+    /// The custom keycodes as numbers, for checking a profile slot (the keyboard's own numbers, `custom`, given): the
+    /// single ones as they resolve, and the behaviours in name order from one past the keymap's own keycodes, as the host
+    /// numbers them (`custom_keycodes.rs`, `behaviour_base`; the host leaves out a bad one, which this doesn't).
     func numbers(custom: [String: Int]) -> [String: Int] {
         var out: [String: Int] = [:]
         for k in all {
             guard let expr = try? k.expression() else { continue }
             if let v = try? value(of: expr, custom: custom) { out[k.name] = v }
+        }
+        if let top = custom.values.filter({ (0x7E40...0x7FFF).contains($0) }).max() {
+            let behaviours = all.filter { $0.kind?.isBehaviour == true }.map(\.name).sorted { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }
+            for (i, name) in behaviours.enumerated() { out[name] = top + 1 + i }
         }
         return out
     }

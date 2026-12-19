@@ -50,6 +50,11 @@ const FORMAT_FROM_LAYERS: u8 = 2;
 const FORMAT_SPARSE: u8 = 3;
 /// `_IDENT`'s layers byte from which the keyboard reads format 3
 pub const SPARSE_FROM_IDENT: u8 = 6;
+// format 4 (firmware 5.27.0, _IDENT layers 7; the firmware's custom-keycodes.md, phase 2): format 3's header, then the
+// keycode section's size (2 bytes) and two zeros; the section (custom_keycodes::keycode_section) follows the cells, and
+// the crc at 12-15 covers both
+const FORMAT_KEYCODES: u8 = 4;
+const KEYCODES_FROM_IDENT: u8 = 7;
 const KIND_KEY: u8 = 1;
 const KIND_LED: u8 = 2;
 const KIND_DPAD: u8 = 3;
@@ -76,7 +81,8 @@ pub const STATUS_STALE: u8 = 7; // a format 2 file built from another layers.jso
 /// What the keyboard says about its layers: the id its numbering hashes to (a built file must carry it), its layer
 /// names in enum order, which of them the host fills (`_APP`), which the overlay can't set, whether it takes
 /// encoder leds (`_IDENT`'s layers byte 2, firmware 5.17.0; an older one would take the whole file as damaged), and
-/// whether it takes each layer's label and colour (layers byte 4, firmware 5.20.0; the same).
+/// whether it takes each layer's label and colour (layers byte 4, firmware 5.20.0; the same), and whether it runs
+/// behaviours from a keycode section (layers byte 7, firmware 5.27.0).
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyboardLayers {
     pub layout_id: u32,
@@ -84,6 +90,14 @@ pub struct KeyboardLayers {
     pub host: Vec<bool>,
     pub encoder_leds: bool,
     pub layer_fields: bool,
+    pub keycode_section: bool,
+}
+
+impl KeyboardLayers {
+    /// Where this keyboard numbers behaviours from, if it runs them and has listed its own keycodes
+    pub fn behaviour_base(&self, custom: &CustomKeycodes) -> Option<u16> {
+        self.keycode_section.then(|| crate::custom_keycodes::behaviour_base(custom)).flatten()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -249,7 +263,9 @@ pub fn compile(overlay: &Overlay, kb: &KeyboardLayers, custom: &CustomKeycodes) 
 /// word: the compiled layers are made from that file, so the keyboard has it anyway. That's how a keycode the host
 /// can't number (DRG_TOG: the keyboard's own, which the keycode request doesn't list) stays where the factory put it.
 /// With `sparse`, the crc-32 of the factory file's bytes, it's format 3: every cell the same as the factory file's is
-/// left out too, since the compiled layers have it (a factory file is needed)
+/// left out too, since the compiled layers have it (a factory file is needed). To a keyboard that runs behaviours
+/// (`KeyboardLayers::keycode_section`) format 3 is format 4: the behaviours are numbered (cells and the section
+/// alike) and the keycode section follows the cells
 pub fn compile_layers(
     doc: &Value,
     factory: Option<&Value>,
@@ -263,8 +279,12 @@ pub fn compile_layers(
     // the custom keycodes are read as defines, not sent as cells (custom_keycodes.rs)
     let mut cells = crate::layer_file::cells(doc);
     cells.retain(|cell, _| !crate::layer_file::is_pedal_cell(cell) && !crate::layer_file::is_keycode_cell(cell));
-    let defines = crate::custom_keycodes::with_defines(&names.defines, doc);
+    let base = kb.behaviour_base(custom);
+    let defines = crate::custom_keycodes::with_defines(&names.defines, doc, base);
     let mut errors: Vec<String> = crate::custom_keycodes::defines(doc).1;
+    if base.is_some() {
+        errors.extend(crate::custom_keycodes::behaviours(doc).1);
+    }
     let factory_doc = factory;
     let factory = factory.map(crate::layer_file::cells).unwrap_or_default();
     let sparse = sparse.filter(|_| !factory.is_empty());
@@ -272,7 +292,7 @@ pub fn compile_layers(
         // a cell the same as the factory's is in the compiled layers, unless a custom keycode it names now means
         // something else than the factory file's (or the keymap's #define) did
         let layers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-        let before = crate::custom_keycodes::with_defines(&names.defines, factory_doc.unwrap_or(&Value::Null));
+        let before = crate::custom_keycodes::with_defines(&names.defines, factory_doc.unwrap_or(&Value::Null), base);
         let means = |text: &str, defines: &BTreeMap<String, String>| resolve_keycode(text, defines, &layers, custom).ok();
         cells.retain(|cell, value| {
             factory.get(cell) != Some(value)
@@ -291,6 +311,19 @@ pub fn compile_layers(
     if let Some(factory_crc) = sparse {
         built.data[4] = FORMAT_SPARSE;
         built.data.splice(20..20, factory_crc.to_be_bytes());
+        if base.is_some() {
+            let layers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+            let before = crate::custom_keycodes::with_defines(&names.defines, factory_doc.unwrap_or(&Value::Null), base);
+            let mine = |t: &str| resolve_keycode(t, &defines, &layers, custom);
+            let theirs = |t: &str| resolve_keycode(t, &before, &layers, custom);
+            let (section, mut why) = crate::custom_keycodes::keycode_section(doc, &mine, factory_doc.map(|f| (f, &theirs as &dyn Fn(&str) -> _)));
+            built.errors.append(&mut why);
+            built.data[4] = FORMAT_KEYCODES;
+            built.data.splice(24..24, [(section.len() >> 8) as u8, section.len() as u8, 0, 0]);
+            built.data.extend(&section);
+            let crc = crate::sync::crc32(&built.data[28..]);
+            built.data[12..16].copy_from_slice(&crc.to_be_bytes());
+        }
     }
     built
 }
@@ -357,11 +390,13 @@ fn build<'a>(
 /// A built layers.bin's cells
 pub fn entries(compiled: &Compiled) -> Vec<[u8; 6]> {
     let header = match compiled.data.get(4) {
+        Some(&FORMAT_KEYCODES) => 28,
         Some(&FORMAT_SPARSE) => 24,
         Some(&FORMAT_FROM_LAYERS) => 20,
         _ => 16,
     };
-    compiled.data.get(header..).unwrap_or_default().chunks_exact(6).map(|e| e.try_into().unwrap()).collect()
+    let count = compiled.data.get(6..8).map_or(0, |c| u16::from_be_bytes([c[0], c[1]]) as usize);
+    compiled.data.get(header..).unwrap_or_default().chunks_exact(6).take(count).map(|e| e.try_into().unwrap()).collect()
 }
 
 /// A live edit's cells: those of `new` that `old` hasn't got, or has with another value. A cell `new` lacks (one that
@@ -509,7 +544,8 @@ impl LayersClient {
         let support = crate::ident::IDENTS.support(crate::ident::LAYERS);
         let encoder_leds = matches!(support, crate::ident::Support::Has(v) if v >= 2);
         let layer_fields = matches!(support, crate::ident::Support::Has(v) if v >= 4);
-        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds, layer_fields })
+        let keycode_section = matches!(support, crate::ident::Support::Has(v) if v >= KEYCODES_FROM_IDENT);
+        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds, layer_fields, keycode_section })
     }
 }
 
@@ -526,6 +562,7 @@ mod tests {
             host: names.iter().map(|n| *n == "_APP").collect(),
             encoder_leds: true,
             layer_fields: true,
+            keycode_section: false,
         }
     }
 
@@ -684,18 +721,63 @@ mod tests {
             .map(|(i, k)| (k["name"].as_str().unwrap().to_string(), 0x7E00 + i as u16)).collect();
         let layer_names: Vec<String> = names["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
         let host = names["layers"].as_array().unwrap().iter().map(|l| l["host"] == true).collect();
-        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true };
+        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false };
         let names = crate::layer_file::Names::parse(&names);
         let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, None);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
-        // the five the host can't number are the factory's: left out, unreported. DRG_TOG, and the behaviours the
-        // keyboard runs from 5.27.0 (HOLD_N, KC_FINDER, KC_YAY, MAGIPLAY), until phase 3 numbers them
-        // (custom-keycodes.md); and every layer's label (4 entries) and colour (1), _APP's too
+        // the five the host can't number for a keyboard that doesn't run behaviours are the factory's: left out,
+        // unreported. DRG_TOG, and the behaviours (HOLD_N, KC_FINDER, KC_YAY, MAGIPLAY); and every layer's label (4
+        // entries) and colour (1), _APP's too
         assert_eq!(c.entries, 6 * (74 + 58 + 8 + 12 + 18) - 5 + 7 * 5);
         // the same cells edited are reported
         let edited = crate::layer_file::with_cells(&doc, &BTreeMap::from([("_NAV.keys.0.0".to_string(), json!("DRG_TOG"))])).0;
         let c = compile_layers(&edited, Some(&doc), &names, &kb, &custom, 0, None);
         assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
+        // a keyboard that runs behaviours (5.27.0) numbers them: only DRG_TOG is left out
+        let kb = KeyboardLayers { keycode_section: true, ..kb };
+        let custom: CustomKeycodes = custom.into_iter().map(|(n, v)| (n, v + 0x40)).collect(); // from SAFE_RANGE, as the keyboard lists them
+        let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, None);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        assert_eq!(c.entries, 6 * (74 + 58 + 8 + 12 + 18) - 1 + 7 * 5);
+        // format 4 against itself: no cells, a section giving no behaviours
+        let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, Some(1));
+        assert_eq!((c.data[4], c.entries), (FORMAT_KEYCODES, 0));
+        assert_eq!(&c.data[28..31], &[1, 4, 0], "the section: format, 4 behaviours, none given");
+    }
+
+    #[test]
+    fn format_4_has_the_keycode_section_after_the_cells() {
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "RED", "values": [0, 255] } ] }));
+        let doc = |extra: Option<(&str, Value)>| {
+            let mut d = json!({"layers": [{"name": "_QWERTY", "keys": [["YAY", "KC_B"]], "leds": [["RED", "RED"]]}],
+                               "keycodes": {"YAY": {"kind": "text", "text": "\\o/"}}});
+            if let Some((name, entry)) = extra {
+                d["keycodes"][name] = entry;
+            }
+            d
+        };
+        let kb = KeyboardLayers { keycode_section: true, ..keyboard() };
+        let custom = CustomKeycodes::from([("ALT_TAB".to_string(), 0x7E40)]); // behaviours from 0x7E41
+        let factory = doc(None);
+        // the factory file: no cells, a section giving nothing
+        let c = compile_layers(&factory, Some(&factory), &names, &kb, &custom, 0x0102_0304, Some(0xF0F1_F2F3));
+        assert_eq!(c.data[4], FORMAT_KEYCODES);
+        assert_eq!(&c.data[16..28], &[1, 2, 3, 4, 0xF0, 0xF1, 0xF2, 0xF3, 0, 6, 0, 0], "the crcs, then the section's size and two zeros");
+        assert_eq!(&c.data[28..], &[1, 1, 0, 0, 0, 0]);
+        assert_eq!(c.data[12..16], crate::sync::crc32(&c.data[28..]).to_be_bytes());
+        // a new text before YAY: YAY moves to 0x7E42, so its cell is sent, and both behaviours are given
+        let c = compile_layers(&doc(Some(("AAA", json!({"kind": "text", "text": "a"})))), Some(&factory), &names, &kb, &custom, 0, Some(1));
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        assert_eq!(entries(&c), vec![[0, KIND_KEY, 0, 0, 0x7E, 0x42]]);
+        let section = &c.data[28 + 6..];
+        assert_eq!(&c.data[24..26], &(section.len() as u16).to_be_bytes());
+        assert_eq!(&section[..4], &[1, 2, 2, 0]);
+        assert_eq!(c.data[12..16], crate::sync::crc32(&c.data[28..]).to_be_bytes(), "the crc covers the cells and the section");
+        // a keyboard that doesn't run them: format 3, and the cell can't be numbered
+        let old = KeyboardLayers { keycode_section: false, ..kb };
+        let c = compile_layers(&doc(Some(("AAA", json!({"kind": "text", "text": "a"})))), Some(&factory), &names, &old, &custom, 0, Some(1));
+        assert_eq!(c.data[4], FORMAT_SPARSE);
+        assert_eq!(c.entries, 0, "YAY's cell is the factory's, which the keyboard has");
     }
 
     #[test]
