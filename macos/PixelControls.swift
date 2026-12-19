@@ -310,6 +310,6 @@ final class ThemedBackground: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard Theme.isPixel else { return }
         Theme.windowBackground.setFill()
-        dirtyRect.fill()
+        dirtyRect.intersection(bounds).fill() // only its own: since macOS 14 a view doesn't clip, and the rect can reach past it (over the tab bar)
     }
 }

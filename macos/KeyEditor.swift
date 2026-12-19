@@ -933,7 +933,7 @@ final class KeycodeEntry: NSViewController, NSTextFieldDelegate, NSTableViewData
 }
 
 /// The search's row: in an 8-bit look the selection is a block of the palette's selection colour.
-private final class KeycodeRowView: NSTableRowView {
+final class KeycodeRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         guard Theme.isPixel else { return super.drawSelection(in: dirtyRect) }
         Theme.selection.setFill()

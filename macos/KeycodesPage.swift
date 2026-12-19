@@ -99,7 +99,7 @@ final class KeycodeForm: NSView {
     private var factoryButton: ThemedButton?
     private var deleteButton: ThemedButton?
     private var modButtons: [String: ThemedButton] = [:]
-    private var searchPopover: NSPopover?
+    private let suggestions = KeycodeSuggestions()
     private var keyWidth: NSLayoutConstraint?
     private var built = false
 
@@ -107,6 +107,8 @@ final class KeycodeForm: NSView {
         self.mode = mode
         self.store = store
         super.init(frame: .zero)
+        suggestions.candidates = { [weak self] in self?.suggestionCandidates() ?? [] }
+        suggestions.picked = { [weak self] _ in self?.update() }
         build()
         update()
     }
@@ -182,15 +184,9 @@ final class KeycodeForm: NSView {
         return stack
     }()
 
-    private lazy var searchButton: ThemedButton = {
-        let b = ThemedButton(title: "Search…", target: self, action: #selector(searchPressed))
-        b.toolTip = "Find a keycode: QMK's, and the custom ones"
-        return b
-    }()
-
     private lazy var keyBox: NSStackView = {
         keyField.setContentHuggingPriority(.init(1), for: .horizontal)
-        let row = NSStackView(views: [keyField, searchButton])
+        let row = NSStackView(views: [keyField])
         row.spacing = 8
         row.alignment = .centerY
         return row
@@ -339,7 +335,7 @@ final class KeycodeForm: NSView {
     private func layoutFields() {
         guard built else { return }
         fieldsRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        searchButton.isHidden = false
+        suggestions.hide()
         var views: [NSView]
         switch kind {
         case .combo:
@@ -362,7 +358,6 @@ final class KeycodeForm: NSView {
             views = [keyBox]
         case .text:
             keyField.placeholderString = "Text to type"
-            searchButton.isHidden = true
             views = [keyBox]
         case .macro:
             keyField.placeholderString = "Tapped: a keycode"
@@ -553,47 +548,34 @@ final class KeycodeForm: NSView {
 
     @objc private func cancelPressed() { onCancel() }
 
-    /// The key editor's search, in a popover under the keycode field: the custom keycodes and QMK's.
-    @objc private func searchPressed() {
-        searchPopover?.close()
-        let entry = KeycodeEntry()
-        entry.placeholder = "Search keycodes"
+    /// What the keycode fields suggest: the custom keycodes (not this one) and QMK's.
+    private func suggestionCandidates() -> [KeycodeCandidate] {
         let me = currentName
-        entry.candidates = store.candidates().filter { $0.keycode != me } + qmkKeycodeSections.flatMap { section in
+        return store.candidates().filter { $0.keycode != me } + qmkKeycodeSections.flatMap { section in
             section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description, group: "QMK keycodes") }
         }
-        entry.check = { [weak self] text in
-            guard let self else { return nil }
-            do { _ = try self.store.value(of: text, custom: self.store.keyboardNumbers) } catch let e as KeycodeError { return e.message } catch {}
-            return nil
-        }
-        let holder = NSViewController()
-        holder.view = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 300))
-        holder.addChild(entry)
-        entry.view.translatesAutoresizingMaskIntoConstraints = false
-        holder.view.addSubview(entry.view)
-        NSLayoutConstraint.activate([
-            entry.view.leadingAnchor.constraint(equalTo: holder.view.leadingAnchor, constant: 12),
-            entry.view.trailingAnchor.constraint(equalTo: holder.view.trailingAnchor, constant: -12),
-            entry.view.topAnchor.constraint(equalTo: holder.view.topAnchor, constant: 12),
-        ])
-        let p = NSPopover()
-        p.behavior = .transient
-        p.contentViewController = holder
-        entry.done = { [weak self, weak p] text in
-            self?.keyField.stringValue = text
-            p?.close()
-            self?.update()
-        }
-        entry.refresh()
-        searchPopover = p
-        p.show(relativeTo: searchButton.bounds, of: searchButton, preferredEdge: .maxY)
-        entry.view.window?.makeFirstResponder(entry.field)
     }
 }
 
 extension KeycodeForm: NSTextFieldDelegate {
-    func controlTextDidChange(_ obj: Notification) { update() }
+    /// The keycode fields (not a text keycode's text) suggest as they're typed in.
+    private func suggests(_ field: Any?) -> NSTextField? {
+        guard let f = field as? NSTextField, f === holdField || (f === keyField && kind != .text) else { return nil }
+        return f
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if let f = suggests(obj.object) { suggestions.textChanged(f) }
+        update()
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if suggests(obj.object) != nil { suggestions.endEditing() }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        suggests(control) != nil && suggestions.command(selector)
+    }
 }
 
 /// The tab.
