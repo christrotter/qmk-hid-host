@@ -139,7 +139,21 @@ func render(fixtures: URL, out: URL) {
             let form = KeycodeForm(mode: .edit, store: store)
             if let k = store.keycode("HOME_J") { form.load(k) }
             png(form, size: NSSize(width: 720, height: 430), appearance: appearance, to: out.appendingPathComponent("keycodes-edit-\(suffix)"))
-            count += 2
+            // the behaviours' forms: a macro drafted in the create area, and a tap / hold's popover
+            page.draft(CustomKeycode(name: "SIGNOFF", entry: ["kind": "macro", "steps": [["down": "KC_LSFT"], ["tap": "KC_ENT"], ["up": "KC_LSFT"],
+                                                                                         ["text": "cheers,"], ["wait": 200], ["tap": "LGUI(KC_S)"]],
+                                                              "detail": "sign off and save"]))
+            png(page.view, size: NSSize(width: 1400, height: 1000), appearance: appearance, to: out.appendingPathComponent("keycodes-macro-\(suffix)"))
+            let tapHold = KeycodeForm(mode: .edit, store: store)
+            tapHold.load(CustomKeycode(name: "MAGIPLAY", entry: ["kind": "tapHold", "tap": "KC_MPLY", "hold": "KC_MNXT", "doubleTap": "KC_MPRV",
+                                                                 "term": 300, "holdMode": "permissive", "led": "PINK"]))
+            png(tapHold, size: NSSize(width: 720, height: 430), appearance: appearance, to: out.appendingPathComponent("keycodes-taphold-\(suffix)"))
+            page.draft(CustomKeycode(name: "holdy", entry: ["kind": "tapHold", "doubleTap": "KC_B", "tapThenHold": "KC_L", "term": 2000, "led": "RED"]))
+            png(page.view, size: NSSize(width: 1400, height: 900), appearance: appearance, to: out.appendingPathComponent("keycodes-taphold-locked-\(suffix)"))
+            page.draft(CustomKeycode(name: "holdy", entry: ["kind": "tapHold", "tap": "KC_H", "hold": "MO(_NAV)", "doubleTap": "KC_B", "tapThenHold": "KC_L",
+                                                            "term": 300, "holdMode": "permissive", "led": "RED"]))
+            png(page.view, size: NSSize(width: 1400, height: 900), appearance: appearance, to: out.appendingPathComponent("keycodes-taphold-create-\(suffix)"))
+            count += 6
         }
     }
     print("rendered \(count) images to \(out.path)")

@@ -48,8 +48,23 @@ enum KeycodeKind: String, CaseIterable {
     static let creatable: [KeycodeKind] = [.combo, .modTap, .layerTap, .layer, .oneShot, .alias, .text, .macro, .tapHold]
     /// Behaviours run on the keyboard (firmware 5.27.0), numbered by the host (custom-keycodes.md, phase 3).
     var isBehaviour: Bool { [.text, .macro, .tapHold].contains(self) }
-    /// The behaviours the Keycodes tab can add so far: Text. Macro and Tap / hold still need their forms.
-    var isAddable: Bool { !isBehaviour || self == .text }
+    /// The kinds with a hold mode of their own (`holdMode`, the keyboard's setting when absent).
+    var hasHoldMode: Bool { [.modTap, .layerTap, .tapHold].contains(self) }
+}
+
+/// A keycode's own hold mode: absent (the keyboard's setting), or one of these (the host's `hold_mode`).
+let keycodeHoldModes: [(id: String?, title: String)] = [(nil, "The keyboard's"), ("vial", "Vial"), ("permissive", "QMK permissive")]
+
+/// A macro's steps, as layers.json names them, with the form's words for each.
+let macroStepKinds: [(id: String, title: String)] = [("tap", "Tap"), ("down", "Press"), ("up", "Let go"), ("text", "Type"), ("wait", "Wait")]
+
+/// The keyboard's limits (the firmware's config.h, the host's custom_keycodes.rs): behaviours, the texts' and macros'
+/// pool in bytes, a wait and a tap / hold's term in ms.
+enum BehaviourLimits {
+    static let behaviours = 64
+    static let pool = 4096
+    static let waitMs = 10_000
+    static let termMs = 5_000
 }
 
 /// The layer keys a `layer` keycode can be, with what each does.
@@ -121,6 +136,17 @@ struct CustomKeycode {
         return (lower && upper) || (letters && others)
     }
 
+    /// The bytes a text or macro takes in the keyboard's pool, as the host counts them (`shape`): a text step its text
+    /// and two, a key or a wait three.
+    static func poolBytes(_ entry: [String: Any]) -> Int {
+        switch entry["kind"] as? String {
+        case "text": return ((entry["text"] as? String)?.utf8.count ?? 0) + 2
+        case "macro":
+            return (entry["steps"] as? [[String: Any]] ?? []).reduce(0) { n, s in n + ((s["text"] as? String).map { $0.utf8.count + 2 } ?? 3) }
+        default: return 0
+        }
+    }
+
     /// What it does, in words: the Keycodes tab's result and list, `⇧ Shift + ⌥ Option + KC_C`.
     var words: String {
         let mods = self.mods.map(\.shown)
@@ -138,9 +164,9 @@ struct CustomKeycode {
         case .macro:
             let steps = entry["steps"] as? [[String: Any]] ?? []
             return steps.map { s in
-                if let t = s["text"] as? String { return "type \(t)" }
+                if let t = s["text"] as? String { return "type \"\(t)\"" }
                 if let w = s["wait"] as? Int { return "wait \(w) ms" }
-                for k in ["tap", "down", "up"] { if let v = s[k] as? String { return "\(k) \(v)" } }
+                for (k, word) in [("tap", "tap"), ("down", "press"), ("up", "let go of")] { if let v = s[k] as? String { return "\(word) \(v)" } }
                 return "?"
             }.joined(separator: ", ")
         case .tapHold:
@@ -250,6 +276,124 @@ final class CustomKeycodeStore {
         return out
     }
 
+    /// Whether a value (a cell, a slot, an entry) names a keycode, as a whole word.
+    static func names(_ v: Any, _ name: String) -> Bool {
+        if let s = v as? String { return s.matches(of: #/[A-Za-z_][A-Za-z0-9_]*/#).contains { s[$0.range] == name } }
+        if let a = v as? [Any] { return a.contains { names($0, name) } }
+        if let d = v as? [String: Any] { return d.values.contains { names($0, name) } }
+        return false
+    }
+
+    /// The other keycodes made from one: these the tab can't take it off by itself.
+    func keycodesUsing(_ name: String) -> [String] {
+        keycodes.filter { $0.key != name && Self.names($0.value, name) }.map(\.key).sorted()
+    }
+
+    private var profilesFile: ProfilesFile? {
+        fixedFile == nil ? ProfilesFile(configPath: configDir.appendingPathComponent("qmk-hid-host.json").path) : nil
+    }
+
+    /// What deleting a keycode everywhere took away, for its undo.
+    struct Removal {
+        let name: String
+        let entry: [String: Any]?
+        let layers: Any?
+        let profiles: [(name: String, profile: [String: Any])]
+    }
+
+    /// Deletes a keycode and takes it off every key and profile slot that has it, in one go: a layer's key goes back to
+    /// the keyboard's factory key (layers-factory.json), or transparent when that one is this keycode too, and its led
+    /// with it if it's still the keycode's default (copied when it was placed); a profile slot loses the keycode, and its
+    /// led the same way. Refused while another keycode is made from it.
+    func deleteEverywhere(_ name: String) throws -> Removal {
+        guard fixedFile == nil, let url = file else { throw KeycodeError(message: FirmwareRepo.problem ?? "No layers.json to save to.") }
+        let using = keycodesUsing(name)
+        guard using.isEmpty else { throw KeycodeError(message: "\(name) is part of \(using.joined(separator: ", ")): change those first.") }
+        guard var root = Self.read(url) else { throw KeycodeError(message: "Can't read \(url.path).") }
+        var map = root["keycodes"] as? [String: Any] ?? [:]
+        let entry = map[name] as? [String: Any]
+        let ownLed = entry?["led"]
+        let oldLayers = root["layers"]
+        let factoryLayers = (Self.read(configDir.appendingPathComponent(BaseLayers.factoryName))?["layers"] as? [[String: Any]] ?? [])
+        func sameLed(_ a: Any?, _ b: Any?) -> Bool {
+            guard let a, let b else { return false }
+            return NSArray(array: [a]).isEqual(to: [b])
+        }
+        var layers = root["layers"] as? [[String: Any]] ?? []
+        for li in layers.indices {
+            let factory = factoryLayers.first { $0["name"] as? String == layers[li]["name"] as? String }
+            for (keyPart, ledPart) in [("keys", "leds"), ("encoders", nil), ("pedalKeys", "pedalLeds")] as [(String, String?)] {
+                guard var rows = layers[li][keyPart] as? [[Any]] else { continue }
+                var leds = ledPart.flatMap { layers[li][$0] as? [[Any]] }
+                for r in rows.indices {
+                    for c in rows[r].indices where Self.names(rows[r][c], name) {
+                        let fKey = (factory?[keyPart] as? [[Any]]).flatMap { r < $0.count && c < $0[r].count ? $0[r][c] : nil }
+                        let usable = fKey.map { !Self.names($0, name) } ?? false
+                        rows[r][c] = usable ? fKey! : "_______"
+                        guard let ledPart, var l = leds, r < l.count, c < l[r].count, sameLed(l[r][c], ownLed) else { continue }
+                        let fLed = (factory?[ledPart] as? [[Any]]).flatMap { r < $0.count && c < $0[r].count ? $0[r][c] : nil }
+                        l[r][c] = usable ? (fLed ?? "___t___") : "___t___"
+                        leds = l
+                    }
+                }
+                layers[li][keyPart] = rows
+                if let ledPart, let leds { layers[li][ledPart] = leds }
+            }
+            if layers[li].contains(where: { $0.key != "name" && Self.names($0.value, name) }) {
+                throw KeycodeError(message: "\(name) is somewhere on \(layers[li]["name"] as? String ?? "a layer") this can't take it off: change it there first.")
+            }
+        }
+        // the profiles first: if one can't be written, layers.json hasn't changed
+        var changedProfiles: [(name: String, profile: [String: Any])] = []
+        if let pf = profilesFile {
+            try pf.load()
+            for (pname, profile) in pf.profiles where Self.names(profile, name) {
+                var p = profile
+                var slots = p["slots"] as? [String: [String: Any]] ?? [:]
+                for (slot, spec) in slots where Self.names(spec, name) {
+                    var s = spec
+                    for (field, ledField) in [("keycode", "led"), ("ccw", "ccwLed"), ("cw", "cwLed")] where s[field].map({ Self.names($0, name) }) == true {
+                        s[field] = nil
+                        if sameLed(s[ledField], ownLed) { s[ledField] = nil }
+                    }
+                    slots[slot] = s.isEmpty ? nil : s
+                }
+                p["slots"] = slots
+                if Self.names(p, name) { throw KeycodeError(message: "\(name) is somewhere in the \(pname) profile this can't take it off: change it there first.") }
+                changedProfiles.append((pname, profile))
+                try pf.save(name: pname, replacing: nil, profile: p)
+            }
+        }
+        root["layers"] = layers
+        map[name] = nil
+        root["keycodes"] = map
+        do { try LayerFile.format(root).write(to: url, options: .atomic) } catch {
+            throw KeycodeError(message: "Can't write \(url.lastPathComponent): \(error.localizedDescription)")
+        }
+        stamp = []
+        reloadIfChanged()
+        NotificationCenter.default.post(name: Self.didChange, object: self)
+        return Removal(name: name, entry: entry, layers: oldLayers, profiles: changedProfiles)
+    }
+
+    /// Undoes deleteEverywhere: the keycode, the layers and the profiles as they were.
+    func restore(_ removal: Removal) throws {
+        guard fixedFile == nil, let url = file, var root = Self.read(url) else { throw KeycodeError(message: "Can't read layers.json.") }
+        if let pf = profilesFile {
+            for (pname, profile) in removal.profiles { try pf.restore(name: pname, profile: profile, popHistory: true) }
+        }
+        var map = root["keycodes"] as? [String: Any] ?? [:]
+        map[removal.name] = removal.entry
+        root["keycodes"] = map
+        if let layers = removal.layers { root["layers"] = layers }
+        do { try LayerFile.format(root).write(to: url, options: .atomic) } catch {
+            throw KeycodeError(message: "Can't write \(url.lastPathComponent): \(error.localizedDescription)")
+        }
+        stamp = []
+        reloadIfChanged()
+        NotificationCenter.default.post(name: Self.didChange, object: self)
+    }
+
     func keycode(_ name: String) -> CustomKeycode? { keycodes[name].map { CustomKeycode(name: name, entry: $0) } }
 
     /// Every keycode for the list: the file's, then the keyboard actions it has no entry for, by name.
@@ -342,6 +486,22 @@ final class CustomKeycodeStore {
         stamp = []
         reloadIfChanged()
         NotificationCenter.default.post(name: Self.didChange, object: self)
+    }
+
+    /// Why saving a behaviour would go past what the keyboard holds, or nil: the host would leave it (or one after it)
+    /// out of layers.bin.
+    func limitProblem(_ name: String, _ entry: [String: Any]) -> String? {
+        var all = keycodes
+        all[name] = entry
+        let behaviours = all.values.filter { ($0["kind"] as? String).flatMap(KeycodeKind.init)?.isBehaviour == true }
+        if behaviours.count > BehaviourLimits.behaviours {
+            return "The keyboard runs \(BehaviourLimits.behaviours) texts, macros and tap / holds at most: this would make \(behaviours.count)."
+        }
+        let pool = behaviours.reduce(0) { $0 + CustomKeycode.poolBytes($1) }
+        if pool > BehaviourLimits.pool {
+            return "The keyboard keeps \(BehaviourLimits.pool) bytes of texts and macros: these would take \(pool)."
+        }
+        return nil
     }
 
     /// Why a name can't be a new keycode, or nil.

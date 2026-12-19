@@ -71,6 +71,8 @@ final class KeycodeForm: NSView {
     /// Saves an entry under a name; a problem to show, or nil once saved.
     var onSave: (String, [String: Any]) -> String? = { _, _ in nil }
     var onDelete: (String) -> String? = { _ in nil }
+    /// Deletes it and takes it off the keys and profile slots that have it (offered by offerDeleteEverywhere).
+    var onDeleteEverywhere: (String) -> String? = { _ in nil }
     var onCancel: () -> Void = {}
 
     private var name = ""
@@ -79,12 +81,22 @@ final class KeycodeForm: NSView {
     private var mods: [String] = [] // the modifiers that are on, in the order they were turned on (left-hand ids)
     private var rightHand = false
     private var led: Any?
-    private var extras: [String: Any] = [:] // fields this form doesn't edit (term, holdMode), kept as they were
+    private var extras: [String: Any] = [:] // fields this form doesn't edit, kept as they were
+    /// A macro's steps as the form has them: a step kind (`macroStepKinds`) and its text, keycode or ms as typed.
+    private var steps: [(kind: String, value: String)] = []
 
     private let nameField = NSTextField()
     private let detailField = NSTextField()
     private let keyField = NSTextField()
     private let holdField = NSTextField()
+    private let doubleField = NSTextField()
+    private let thenHoldField = NSTextField()
+    private let termField = NSTextField()
+    private let modePopup = ThemedPopUpButton(frame: .zero, pullsDown: false)
+    private var stepFields: [NSTextField] = []
+    private let stepsBox = NSStackView()
+    private lazy var recordButton = ThemedButton(title: "● Record", target: self, action: #selector(recordPressed))
+    private var recordMonitor: Any?
     private let layerPopup = ThemedPopUpButton(frame: .zero, pullsDown: false)
     private let opPopup = ThemedPopUpButton(frame: .zero, pullsDown: false)
     private let kindPicker = ThemedSegmentedControl()
@@ -98,9 +110,12 @@ final class KeycodeForm: NSView {
     private let saveButton = ThemedButton(title: "", target: nil, action: nil)
     private var factoryButton: ThemedButton?
     private var deleteButton: ThemedButton?
+    private var everywhereButton: ThemedButton?
     private var modButtons: [String: ThemedButton] = [:]
     private let suggestions = KeycodeSuggestions()
     private var keyWidth: NSLayoutConstraint?
+    private var tapWidth: NSLayoutConstraint?
+    private var optionalLabels: [NSTextField] = []
     private var built = false
 
     init(mode: Mode, store: CustomKeycodeStore) {
@@ -263,7 +278,20 @@ final class KeycodeForm: NSView {
         field(detailField, placeholder: "What it's for (optional)", width: mode == .create ? 240 : 320)
         field(keyField, placeholder: "Keycode")
         field(holdField, placeholder: "Held: a keycode", width: 220)
-        keyField.font = Theme.isPixel ? NSFont(name: "VT323", size: mode == .create ? 40 : 28) : .systemFont(ofSize: mode == .create ? 30 : 20, weight: .medium)
+        field(doubleField, placeholder: "Optional", width: 220)
+        field(thenHoldField, placeholder: "Optional", width: 220)
+        field(termField, placeholder: "The keyboard's", width: 120)
+        modePopup.addItems(withTitles: keycodeHoldModes.map(\.title))
+        modePopup.font = Theme.control
+        modePopup.target = self
+        modePopup.action = #selector(fieldChanged)
+        modePopup.toolTip = "When a press counts as a hold. Vial: the key still down at the term. QMK permissive: also when another key "
+            + "is pressed and let go while it's down. The keyboard's: its hold mode setting."
+        termField.toolTip = "How long the key must be down to count as held, in ms (up to \(BehaviourLimits.termMs)); empty for the keyboard's tapping term"
+        stepsBox.orientation = .vertical
+        stepsBox.alignment = .leading
+        stepsBox.spacing = 6
+        recordButton.toolTip = "Record: each key you press (with its modifiers) is added as a Tap step; Esc or Record again stops"
         for p in [layerPopup, opPopup, kindPopup] {
             p.font = Theme.control
             p.target = self
@@ -308,9 +336,12 @@ final class KeycodeForm: NSView {
             let factory = ThemedButton(title: "Use Factory", target: self, action: #selector(factoryPressed))
             deleteButton = delete
             factoryButton = factory
+            let everywhere = ThemedButton(title: "Take Off and Delete", target: self, action: #selector(deleteEverywherePressed))
+            everywhere.isHidden = true
+            everywhereButton = everywhere
             let cancel = ThemedButton(title: "Cancel", target: self, action: #selector(cancelPressed))
             cancel.keyEquivalent = "\u{1b}"
-            let buttons = NSStackView(views: [delete, factory, NSView(), cancel, saveButton])
+            let buttons = NSStackView(views: [delete, everywhere, factory, NSView(), cancel, saveButton])
             buttons.spacing = 8
             rows = [head, fieldsRow, result, message, describe, ledRow, buttons]
         }
@@ -343,14 +374,14 @@ final class KeycodeForm: NSView {
             views = [modGrid, keyBox]
         case .modTap:
             keyField.placeholderString = "Tapped: a keycode"
-            views = [modGrid, keyBox]
+            views = [modGrid, column([keyBox, labelled("Hold mode", modePopup)])]
         case .oneShot:
             let note = label("The next key pressed gets these modifiers.")
             note.textColor = Theme.secondaryText
             views = [modGrid, note]
         case .layerTap:
             keyField.placeholderString = "Tapped: a keycode"
-            views = [labelled("Held", layerPopup), keyBox]
+            views = [labelled("Held", layerPopup), column([keyBox, labelled("Hold mode", modePopup)])]
         case .layer:
             views = [labelled("Layer", layerPopup), labelled("Key", opPopup)]
         case .alias:
@@ -360,13 +391,43 @@ final class KeycodeForm: NSView {
             keyField.placeholderString = "Text to type"
             views = [keyBox]
         case .macro:
-            keyField.placeholderString = "Tapped: a keycode"
-            views = [keyBox]
+            fillSteps()
+            let add = ThemedButton(title: "Add Step", target: self, action: #selector(addStepPressed))
+            let buttons = NSStackView(views: [add, recordButton])
+            buttons.spacing = 8
+            views = [column([stepsBox, buttons])]
         case .tapHold:
-            keyField.placeholderString = "Tapped: a keycode"
-            views = [keyBox, labelled("Held", holdField)]
+            // what it does tapped or held first; the rest open once it has one of those (update), so the order to fill
+            // it in is the order on the screen
+            keyField.placeholderString = "A keycode"
+            holdField.placeholderString = "A keycode"
+            let (tl, hl, dl, thl) = (label("Tapped"), label("Held"), label("Double tapped"), label("Tapped, then held"))
+            let first = NSStackView(views: [labelled(tl, keyField), labelled(hl, holdField)])
+            first.spacing = 20
+            let then = label("Optional, once it does something tapped or held:")
+            let more = NSStackView(views: [labelled(dl, doubleField), labelled(thl, thenHoldField)])
+            more.spacing = 20
+            let (termL, ms, modeL) = (label("Term"), label("ms"), label("Hold mode"))
+            let timing = NSStackView(views: [termL, termField, ms, modeL, modePopup])
+            timing.spacing = 8
+            timing.setCustomSpacing(28, after: ms)
+            optionalLabels = [then, dl, thl, termL, ms, modeL]
+            views = [column([first, then, more, timing])]
+            // the columns' labels one width, once they're in one view
+            tl.widthAnchor.constraint(equalTo: dl.widthAnchor).isActive = true
+            hl.widthAnchor.constraint(equalTo: thl.widthAnchor).isActive = true
         case .action, .qmk:
             views = []
+        }
+        // a tap / hold's tap is one of its four small fields; every other kind's keycode is the big one, in keyBox
+        keyField.font = kind == .tapHold ? Theme.field
+            : Theme.isPixel ? NSFont(name: "VT323", size: mode == .create ? 40 : 28) : .systemFont(ofSize: mode == .create ? 30 : 20, weight: .medium)
+        tapWidth?.isActive = false
+        if kind == .tapHold {
+            tapWidth = keyField.widthAnchor.constraint(equalToConstant: 220)
+            tapWidth?.isActive = true
+        } else if keyField.superview !== keyBox {
+            keyBox.addArrangedSubview(keyField)
         }
         views.forEach(fieldsRow.addArrangedSubview)
         fieldsRow.isHidden = views.isEmpty
@@ -381,10 +442,140 @@ final class KeycodeForm: NSView {
         if let selected { layerPopup.selectItem(withTitle: selected) }
     }
 
-    private func labelled(_ title: String, _ control: NSView) -> NSView {
-        let row = NSStackView(views: [label(title), control])
+    private func labelled(_ title: String, _ control: NSView) -> NSView { labelled(label(title), control) }
+
+    private func labelled(_ title: NSTextField, _ control: NSView) -> NSView {
+        let row = NSStackView(views: [title, control])
         row.spacing = 8
         return row
+    }
+
+    private func column(_ views: [NSView]) -> NSView {
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        return stack
+    }
+
+    // MARK: a macro's steps
+
+    /// One row per step: what it does, its text, keycode or ms, and buttons to move it up or down or remove it.
+    private func fillSteps() {
+        stepsBox.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        stepFields = []
+        for (i, step) in steps.enumerated() {
+            let number = label("\(i + 1).")
+            number.textColor = Theme.secondaryText
+            number.alignment = .right
+            number.translatesAutoresizingMaskIntoConstraints = false
+            number.widthAnchor.constraint(equalToConstant: 24).isActive = true
+            let popup = ThemedPopUpButton(frame: .zero, pullsDown: false)
+            popup.font = Theme.control
+            popup.addItems(withTitles: macroStepKinds.map(\.title))
+            popup.selectItem(at: macroStepKinds.firstIndex { $0.id == step.kind } ?? 0)
+            popup.tag = i
+            popup.target = self
+            popup.action = #selector(stepKindPicked(_:))
+            let f = NSTextField()
+            let placeholder = ["text": "Text to type", "wait": "ms, up to \(BehaviourLimits.waitMs)"][step.kind] ?? "A keycode"
+            field(f, placeholder: placeholder, width: mode == .create ? 420 : 300)
+            f.stringValue = step.value
+            f.tag = i
+            stepFields.append(f)
+            let up = ThemedButton(title: "↑", target: self, action: #selector(moveStepUp(_:)))
+            let down = ThemedButton(title: "↓", target: self, action: #selector(moveStepDown(_:)))
+            let remove = ThemedButton(title: "−", target: self, action: #selector(removeStep(_:)))
+            for (b, tip) in [(up, "Move it up"), (down, "Move it down"), (remove, "Remove this step")] {
+                b.tag = i
+                b.toolTip = tip
+            }
+            up.isEnabled = i > 0
+            down.isEnabled = i < steps.count - 1
+            let row = NSStackView(views: [number, popup, f, up, down, remove])
+            row.spacing = 6
+            stepsBox.addArrangedSubview(row)
+        }
+        if steps.isEmpty {
+            let none = label("No steps yet: Add Step, or Record the keys to tap.")
+            none.textColor = Theme.secondaryText
+            stepsBox.addArrangedSubview(none)
+        }
+    }
+
+    /// Takes what's typed into the step fields.
+    private func readSteps() {
+        for f in stepFields where f.tag < steps.count { steps[f.tag].value = f.stringValue }
+    }
+
+    private func stepsChanged(focus: Int? = nil) {
+        fillSteps()
+        update()
+        if let focus, focus < stepFields.count { window?.makeFirstResponder(stepFields[focus]) }
+    }
+
+    @objc private func addStepPressed() {
+        readSteps()
+        steps.append(("tap", ""))
+        stepsChanged(focus: steps.count - 1)
+    }
+
+    @objc private func stepKindPicked(_ sender: NSPopUpButton) {
+        readSteps()
+        guard sender.tag < steps.count, sender.indexOfSelectedItem >= 0 else { return }
+        steps[sender.tag].kind = macroStepKinds[sender.indexOfSelectedItem].id
+        stepsChanged(focus: sender.tag)
+    }
+
+    @objc private func moveStepUp(_ sender: NSButton) {
+        readSteps()
+        let i = sender.tag
+        guard i > 0, i < steps.count else { return }
+        steps.swapAt(i, i - 1)
+        stepsChanged()
+    }
+
+    @objc private func moveStepDown(_ sender: NSButton) {
+        readSteps()
+        let i = sender.tag
+        guard i + 1 < steps.count else { return }
+        steps.swapAt(i, i + 1)
+        stepsChanged()
+    }
+
+    @objc private func removeStep(_ sender: NSButton) {
+        readSteps()
+        guard sender.tag < steps.count else { return }
+        steps.remove(at: sender.tag)
+        stepsChanged()
+    }
+
+    // Record: each key pressed, with its modifiers, becomes a Tap step (as the key editor's Record reads a key), until
+    // Esc or Record again
+    @objc private func recordPressed() {
+        if recordMonitor != nil { return stopRecording() }
+        readSteps()
+        window?.makeFirstResponder(nil)
+        recordMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self else { return event }
+            let mods = Modifiers(event.modifierFlags)
+            if event.keyCode == 53 && mods.isEmpty { // Esc
+                self.stopRecording()
+                return nil
+            }
+            if let k = keystroke(virtualKey: Int(event.keyCode), modifiers: mods) {
+                self.steps.append(("tap", k.keycode))
+                self.stepsChanged()
+            }
+            return nil
+        }
+        update()
+    }
+
+    private func stopRecording() {
+        if let m = recordMonitor { NSEvent.removeMonitor(m) }
+        recordMonitor = nil
+        update()
     }
 
     // MARK: the values
@@ -398,7 +589,8 @@ final class KeycodeForm: NSView {
         rightHand = ids.contains { $0.hasPrefix("r") }
         mods = ids.map { $0.hasPrefix("r") ? String($0.dropFirst()) : $0 }
         led = k.led
-        let managed: Set<String> = ["kind", "mods", "key", "tap", "hold", "layer", "op", "keycode", "text", "detail", "led"]
+        let managed: Set<String> = ["kind", "mods", "key", "tap", "hold", "doubleTap", "tapThenHold", "term", "holdMode", "layer", "op",
+                                    "keycode", "text", "steps", "detail", "led"]
         extras = k.entry.filter { !managed.contains($0.key) }
         nameField.stringValue = k.name
         detailField.stringValue = k.detail ?? ""
@@ -407,10 +599,18 @@ final class KeycodeForm: NSView {
         case .modTap, .layerTap, .tapHold: keyField.stringValue = k.text("tap")
         case .alias: keyField.stringValue = k.text("keycode")
         case .text: keyField.stringValue = k.entry["text"] as? String ?? ""
-        case .macro: keyField.stringValue = (k.entry["steps"] as? [[String: Any]])?.first?["tap"] as? String ?? ""
         default: keyField.stringValue = ""
         }
         holdField.stringValue = k.text("hold")
+        doubleField.stringValue = k.text("doubleTap")
+        thenHoldField.stringValue = k.text("tapThenHold")
+        termField.stringValue = (k.entry["term"] as? Int).map(String.init) ?? ""
+        modePopup.selectItem(at: keycodeHoldModes.firstIndex { $0.id == k.entry["holdMode"] as? String } ?? 0)
+        steps = (k.entry["steps"] as? [[String: Any]] ?? []).compactMap { step in
+            guard let (key, value) = step.first else { return nil }
+            return (key, (value as? Int).map(String.init) ?? "\(value)")
+        }
+        if kind == .macro && steps.isEmpty { steps = [("tap", "")] }
         layoutFields()
         if !k.text("layer").isEmpty { layerPopup.selectItem(withTitle: k.text("layer")) }
         if let i = keycodeLayerOps.firstIndex(where: { $0.op == k.text("op") }) { opPopup.selectItem(at: i) }
@@ -440,10 +640,25 @@ final class KeycodeForm: NSView {
         case .layer: e["op"] = keycodeLayerOps[max(0, opPopup.indexOfSelectedItem)].op; e["layer"] = layer
         case .alias: e["keycode"] = key
         case .text: e["text"] = keyField.stringValue
-        case .macro: e["steps"] = key.isEmpty ? (extras["steps"] ?? []) : [["tap": key]]
-        case .tapHold: e["tap"] = key; e["hold"] = holdField.stringValue.trimmingCharacters(in: .whitespaces)
+        case .macro:
+            e["steps"] = steps.map { step -> [String: Any] in
+                switch step.kind {
+                case "text": return ["text": step.value]
+                case "wait": return ["wait": Int(step.value.trimmingCharacters(in: .whitespaces)) ?? -1]
+                default: return [step.kind: step.value.trimmingCharacters(in: .whitespaces)]
+                }
+            }
+        case .tapHold:
+            // an action left empty isn't written (the host takes a missing one as none)
+            for (f, field) in [("tap", keyField), ("hold", holdField), ("doubleTap", doubleField), ("tapThenHold", thenHoldField)] {
+                let v = field.stringValue.trimmingCharacters(in: .whitespaces)
+                if !v.isEmpty { e[f] = v }
+            }
+            let term = termField.stringValue.trimmingCharacters(in: .whitespaces)
+            if !term.isEmpty { e["term"] = Int(term) ?? -1 }
         case .action, .qmk: break
         }
+        if kind.hasHoldMode, let m = keycodeHoldModes[max(0, modePopup.indexOfSelectedItem)].id { e["holdMode"] = m }
         let detail = detailField.stringValue.trimmingCharacters(in: .whitespaces)
         if !detail.isEmpty { e["detail"] = detail }
         if let led { e["led"] = led }
@@ -462,10 +677,37 @@ final class KeycodeForm: NSView {
             if let p = store.nameProblem(currentName, kind: kind) { return p }
             if store.keycode(currentName) != nil { return "\(currentName) is a keycode already: click it in the list to change it." }
         }
-        if !kind.isAddable && loadedKind != kind {
-            return "\(kind.title) keycodes run on the keyboard, but this tab can't make one yet: only Text so far."
-        }
         if kind == .text, let p = CustomKeycode.textProblem(keyField.stringValue) { return p }
+        if kind == .macro {
+            if steps.isEmpty { return "Add a step: a key to tap, press or let go, text to type, or a wait." }
+            for (i, step) in steps.enumerated() {
+                let what = "Step \(i + 1)"
+                switch step.kind {
+                case "text":
+                    if let p = CustomKeycode.textProblem(step.value) { return "\(what): \(p)" }
+                case "wait":
+                    guard let ms = Int(step.value.trimmingCharacters(in: .whitespaces)), (0...BehaviourLimits.waitMs).contains(ms) else {
+                        return "\(what): a wait is a number of ms, up to \(BehaviourLimits.waitMs)."
+                    }
+                default:
+                    if let p = actionProblem(step.value, what) { return p }
+                }
+            }
+        }
+        if kind == .tapHold {
+            let actions = [("Tapped", keyField), ("Held", holdField), ("Double tapped", doubleField), ("Tapped, then held", thenHoldField)]
+            if keyField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty && holdField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty {
+                return "Start with what it does tapped or held: the rest open once it has one."
+            }
+            for (what, f) in actions where !f.stringValue.trimmingCharacters(in: .whitespaces).isEmpty {
+                if let p = actionProblem(f.stringValue, what) { return p }
+            }
+            let term = termField.stringValue.trimmingCharacters(in: .whitespaces)
+            if !term.isEmpty, Int(term).map({ !(0...BehaviourLimits.termMs).contains($0) }) ?? true {
+                return "The term is a number of ms, up to \(BehaviourLimits.termMs), or empty for the keyboard's."
+            }
+        }
+        if kind.isBehaviour, let p = store.limitProblem(currentName, entry) { return p }
         do {
             if let expr = try k.expression() { _ = try store.value(of: expr, custom: store.keyboardNumbers) }
         } catch let e as KeycodeError {
@@ -476,8 +718,28 @@ final class KeycodeForm: NSView {
         return nil
     }
 
+    /// Why a tap / hold's action or a macro's key step can't be used, or nil: a keycode, a custom keycode's name (a text
+    /// or macro too, which the keyboard numbers), not a tap / hold, which don't nest, nor this keycode itself.
+    private func actionProblem(_ text: String, _ what: String) -> String? {
+        let v = text.trimmingCharacters(in: .whitespaces)
+        if v.isEmpty { return "\(what): choose a keycode." }
+        if v == currentName { return "\(what) can't be \(v) itself." }
+        if let k = store.keycode(v), k.kind?.isBehaviour == true {
+            return k.kind == .tapHold ? "\(what) is \(v), a tap / hold: they don't nest." : nil
+        }
+        do {
+            _ = try store.value(of: v, custom: store.keyboardNumbers)
+        } catch let e as KeycodeError {
+            return "\(what): \(e.message)"
+        } catch {
+            return "\(what): \(error)"
+        }
+        return nil
+    }
+
     private func update() {
         guard built else { return }
+        readSteps()
         let k = CustomKeycode(name: currentName, entry: entry)
         result.words = k.words
         let expr = (try? k.expression()) ?? nil
@@ -493,50 +755,105 @@ final class KeycodeForm: NSView {
         }
         rightBox.state = rightHand ? .on : .off
         let p = problem
-        let behaviourNote = kind == .text
-            ? "The keyboard types it (firmware 5.27.0 or later). Stored as plain text: in layers.json, on the keyboard and in the backups."
-            : "The keyboard runs it (firmware 5.27.0 or later)."
-        message.stringValue = p ?? (kind.isBehaviour ? behaviourNote : "")
+        let plainText = "Stored as plain text: in layers.json, on the keyboard and in the backups."
+        let behaviourNote: String
+        switch kind {
+        case .text: behaviourNote = "The keyboard types it (firmware 5.27.0 or later). \(plainText)"
+        case .macro: behaviourNote = recordMonitor != nil ? "Recording: press the keys to tap, with their modifiers; Esc stops."
+            : "The keyboard plays it (firmware 5.27.0 or later), letting go of anything still pressed at the end. Its text is \(plainText.lowercased())"
+        case .tapHold: behaviourNote = "The keyboard runs it (firmware 5.27.0 or later). A hold that's a modifier or a layer key is held as long as "
+            + "the key is; anything else is tapped once."
+        default: behaviourNote = ""
+        }
+        // a tap / hold's options open once it does something tapped or held
+        let tapOrHold = !keyField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty || !holdField.stringValue.trimmingCharacters(in: .whitespaces).isEmpty
+        for f in [doubleField, thenHoldField, termField] { f.isEnabled = kind != .tapHold || tapOrHold }
+        modePopup.isEnabled = kind != .tapHold || tapOrHold
+        for l in optionalLabels { l.textColor = kind != .tapHold || tapOrHold ? Theme.text : Theme.faintText }
+        message.stringValue = p ?? [behaviourNote, tryIt()].filter { !$0.isEmpty }.joined(separator: "\n")
         message.textColor = p == nil ? Theme.secondaryText : Theme.problem
-        let password = p == nil && kind == .text && CustomKeycode.looksLikePassword(keyField.stringValue)
-        if password {
+        // the fields whose text looks like a password: a text keycode's, or a macro's text steps
+        var password: [NSTextField] = []
+        if p == nil && kind == .text && CustomKeycode.looksLikePassword(keyField.stringValue) { password = [keyField] }
+        if p == nil && kind == .macro {
+            password = stepFields.filter { $0.tag < steps.count && steps[$0.tag].kind == "text" && CustomKeycode.looksLikePassword(steps[$0.tag].value) }
+        }
+        if !password.isEmpty {
             message.stringValue = "This looks like a password. It will be stored as plain text: in layers.json, on the keyboard and in the backups."
         }
         warn(password)
+        recordButton.state = recordMonitor != nil ? .on : .off
         saveButton.isEnabled = p == nil
         kindPicker.selectedSegment = KeycodeKind.creatable.firstIndex(of: kind) ?? -1
         kindPopup.isEnabled = kind != .action && kind != .qmk
         if let i = KeycodeKind.creatable.firstIndex(of: kind) { kindPopup.selectItem(at: i) }
         factoryButton?.isEnabled = store.factoryEntry(name) != nil && store.isChanged(name)
         deleteButton?.isEnabled = store.keycode(name) != nil
+        everywhereButton?.isHidden = true
+    }
+
+    /// How to try a tap / hold, mod-tap or layer-tap on the keyboard, from what's set: what each way of pressing it does.
+    private func tryIt() -> String {
+        guard kind.hasHoldMode else { return "" }
+        let v = { (f: NSTextField) in f.stringValue.trimmingCharacters(in: .whitespaces) }
+        let term = kind == .tapHold && !v(termField).isEmpty ? "\(v(termField)) ms" : "the keyboard's tapping term (225 ms unless it's set)"
+        let held: String
+        switch kind {
+        case .modTap: held = mods.compactMap { KeycodeModifier.named(rightHand ? "r" + $0 : $0)?.shown }.joined(separator: " + ")
+        case .layerTap: held = layerPopup.titleOfSelectedItem.map { "\($0) while it's down" } ?? ""
+        default: held = v(holdField)
+        }
+        var ways: [String] = []
+        let tap = v(keyField)
+        if !tap.isEmpty { ways.append("tap it and let go within \(term): \(tap)") }
+        if !held.isEmpty { ways.append("hold it past \(term): \(held)") }
+        if kind == .tapHold, !v(doubleField).isEmpty { ways.append("tap it twice, the second within \(term) of the first: \(v(doubleField))") }
+        if kind == .tapHold, !v(thenHoldField).isEmpty { ways.append("tap it, then press it again and hold it: \(v(thenHoldField))") }
+        guard !ways.isEmpty else { return "" }
+        let mode = keycodeHoldModes[max(0, modePopup.indexOfSelectedItem)].id
+        let modeNote = mode == "permissive"
+            ? " Permissive: holding it while you tap another key counts as held too, before the term."
+            : mode == "vial" ? " Vial: only the time counts; a key pressed meanwhile waits until it's decided."
+            : " Hold mode is the keyboard's setting: Vial unless it's set to permissive."
+        return "Try it: " + ways.joined(separator: "; ") + "." + (held.isEmpty ? "" : modeNote)
     }
 
     // MARK: the password warning
 
     private var warnTimer: Timer?
     private var warnOn = false
+    private var warned: [NSTextField] = []
 
-    // the text field and the message line flash red and white while the text looks like a password, as Build & Flash's
-    // band blinks (with Reduce Motion too: it's a warning, custom-keycodes.md)
-    private func warn(_ on: Bool) {
-        guard on else {
+    // the fields and the message line flash red and white while a text looks like a password, as Build & Flash's band
+    // blinks (with Reduce Motion too: it's a warning, custom-keycodes.md)
+    private func warn(_ fields: [NSTextField]) {
+        for f in warned where !fields.contains(f) {
+            f.drawsBackground = false
+            f.textColor = Theme.text
+        }
+        warned = fields
+        guard !fields.isEmpty else {
             warnTimer?.invalidate()
             warnTimer = nil
-            keyField.drawsBackground = false
-            keyField.textColor = Theme.text
             message.drawsBackground = false
             return
         }
         if warnTimer == nil {
             warnTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.flash() }
             flash()
+        } else {
+            paint() // a field just started or stopped looking like one: the same colours as the rest, no extra blink
         }
     }
 
     private func flash() {
         warnOn.toggle()
+        paint()
+    }
+
+    private func paint() {
         let (back, fore) = warnOn ? (NSColor.systemRed, NSColor.white) : (NSColor.white, NSColor.systemRed)
-        for f in [keyField, message] {
+        for f in warned + [message] {
             f.drawsBackground = true
             f.backgroundColor = back
             f.textColor = fore
@@ -545,7 +862,12 @@ final class KeycodeForm: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { warn(false) } else { update() }
+        if window == nil {
+            warn([])
+            if recordMonitor != nil { stopRecording() }
+        } else {
+            update()
+        }
     }
 
     // MARK: actions
@@ -566,12 +888,20 @@ final class KeycodeForm: NSView {
     @objc private func kindPicked(_ sender: NSControl) {
         let i = sender === kindPicker ? kindPicker.selectedSegment : kindPopup.indexOfSelectedItem
         guard i >= 0, i < KeycodeKind.creatable.count else { return }
+        let was = kind
         kind = KeycodeKind.creatable[i]
+        if kind == .macro && steps.isEmpty {
+            // a text becoming a macro keeps its text as the first step
+            let text = keyField.stringValue
+            steps = was == .text && !text.isEmpty ? [("text", text)] : [("tap", "")]
+        }
+        if kind != .macro && recordMonitor != nil { stopRecording() }
         layoutFields()
         update()
     }
 
     @objc private func savePressed() {
+        readSteps()
         guard problem == nil else { return update() }
         if let p = onSave(currentName, entry) {
             message.stringValue = p
@@ -581,6 +911,20 @@ final class KeycodeForm: NSView {
 
     @objc private func deletePressed() {
         if let p = onDelete(name) {
+            message.stringValue = p
+            message.textColor = Theme.problem
+        }
+    }
+
+    /// Delete found the keycode in use: says where, and offers to take it off those places and delete it.
+    func offerDeleteEverywhere(_ text: String) {
+        message.stringValue = text
+        message.textColor = Theme.problem
+        everywhereButton?.isHidden = false
+    }
+
+    @objc private func deleteEverywherePressed() {
+        if let p = onDeleteEverywhere(name) {
             message.stringValue = p
             message.textColor = Theme.problem
         }
@@ -596,17 +940,22 @@ final class KeycodeForm: NSView {
     /// What the keycode fields suggest: the custom keycodes (not this one) and QMK's.
     private func suggestionCandidates() -> [KeycodeCandidate] {
         let me = currentName
-        return store.candidates().filter { $0.keycode != me } + qmkKeycodeSections.flatMap { section in
+        // a tap / hold can't be inside another or a macro
+        let nests = kind == .tapHold || kind == .macro
+        return store.candidates().filter { $0.keycode != me && !(nests && store.keycode($0.keycode)?.kind == .tapHold) } + qmkKeycodeSections.flatMap { section in
             section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description, group: "QMK keycodes") }
         }
     }
 }
 
 extension KeycodeForm: NSTextFieldDelegate {
-    /// The keycode fields (not a text keycode's text) suggest as they're typed in.
+    /// The keycode fields (not a text keycode's text, a term or a macro's text and waits) suggest as they're typed in.
     private func suggests(_ field: Any?) -> NSTextField? {
-        guard let f = field as? NSTextField, f === holdField || (f === keyField && kind != .text) else { return nil }
-        return f
+        guard let f = field as? NSTextField else { return nil }
+        if f === holdField || f === doubleField || f === thenHoldField || (f === keyField && kind != .text) { return f }
+        // a macro's key steps, not its text or waits
+        if kind == .macro, stepFields.contains(f), f.tag < steps.count, !["text", "wait"].contains(steps[f.tag].kind) { return f }
+        return nil
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -746,6 +1095,21 @@ final class KeycodesPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewD
         return nil
     }
 
+    /// Deletes a keycode and takes it off its keys and profile slots (CustomKeycodeStore.deleteEverywhere), undoably.
+    private func removeEverywhere(_ name: String) -> String? {
+        let removal: CustomKeycodeStore.Removal
+        do { removal = try store.deleteEverywhere(name) } catch let e as KeycodeError { return e.message } catch { return "\(error)" }
+        undoManager.registerUndo(withTarget: self) { page in page.putBack(removal) }
+        undoManager.setActionName("Delete \(name)")
+        return nil
+    }
+
+    private func putBack(_ removal: CustomKeycodeStore.Removal) {
+        do { try store.restore(removal) } catch { NSSound.beep(); return }
+        undoManager.registerUndo(withTarget: self) { page in _ = page.removeEverywhere(removal.name) }
+        undoManager.setActionName("Delete \(removal.name)")
+    }
+
     // MARK: the list
 
     private func reloadList() {
@@ -836,11 +1200,24 @@ final class KeycodesPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewD
             p?.close()
             return nil
         }
-        form.onDelete = { [weak self, weak p] name in
+        form.onDelete = { [weak self, weak p, weak form] name in
             guard let self else { return nil }
             let uses = self.store.uses(name)
-            if !uses.isEmpty { return "\(name) is used on \(uses.joined(separator: ", ")): change those first." }
+            let using = self.store.keycodesUsing(name)
+            if !using.isEmpty { return "\(name) is part of \(using.joined(separator: ", ")): change those first." }
+            if !uses.isEmpty {
+                let places = uses.count == 1 ? uses[0] : uses.dropLast().joined(separator: ", ") + " and " + uses.last!
+                form?.offerDeleteEverywhere("\(name) is on \(places). Take Off and Delete puts each of those keys back to the keyboard's "
+                    + "factory key (transparent where that was \(name) too), takes it out of the profiles, and deletes it. ⌘Z puts it all back.")
+                return nil
+            }
             if let problem = self.apply(name, nil, action: "Delete \(name)") { return problem }
+            p?.close()
+            return nil
+        }
+        form.onDeleteEverywhere = { [weak self, weak p] name in
+            guard let self else { return nil }
+            if let problem = self.removeEverywhere(name) { return problem }
             p?.close()
             return nil
         }

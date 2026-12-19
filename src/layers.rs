@@ -713,7 +713,8 @@ mod tests {
     #[test]
     fn the_repo_layers_compile() {
         let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("git/qmk_firmware/keyboards/handwired/arcboard_mk22/keymaps/christrotter");
-        let (Ok(doc), Ok(names)) = (std::fs::read(dir.join("layers.json")), std::fs::read(dir.join("layer-names.json"))) else { return };
+        // as committed: a key or keycode the user made at home base isn't the factory's yet
+        let (Ok(doc), Ok(names)) = (crate::custom_keycodes::committed(&dir, "layers.json"), std::fs::read(dir.join("layer-names.json"))) else { return };
         let doc: Value = serde_json::from_slice(&doc).unwrap();
         let names: Value = serde_json::from_slice(&names).unwrap();
         // the keyboard's own keycodes, numbered as the keyboard would tell the host
