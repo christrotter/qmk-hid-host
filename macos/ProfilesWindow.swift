@@ -735,6 +735,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if name == shownLayer, let shown = shownBaseLayer {
             layerBoard.shown = shown
             layerBoard.changed = layers.isChanged(shown, from: layers.factory.first { $0.name == name })
+            showMarks()
         }
         if name == shownLayer || name == layerBoard.below?.name { showPedals() }
         updateLayerBar()
@@ -846,6 +847,16 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerPedals.below = bottom.map { layerDrafts[$0.name] ?? $0 }
         layerPedals.shown = shown
         layerPedals.changed = layers.isChanged(shown, from: layers.factory.first { $0.name == shown.name })
+        showMarks()
+    }
+
+    /// The upgrade's marks on the layer showing (BoardMarks), on the keyboard and the pedals.
+    private func showMarks() {
+        let marked = layers.isMarked(shownLayer)
+        for board in [layerBoard, layerPedals] {
+            board.markedWhy = layers.marks?.reason ?? ""
+            board.marked = marked
+        }
     }
 
     /// What the pedals are doing with their cells, from layers-status.json's pedals (the host's pedal_layers.rs); nil
@@ -920,6 +931,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         case handedOver(name: String, at: String)
         case incoming(key: String)
         case rival(name: String) // the switch is on and layers.json names another Mac as the home base
+        case marks(reason: String, count: Int) // an upgrade's keys, marked on the board (BoardMarks)
     }
 
     private static let handoverSeenKey = "homeBaseHandoverSeen"
@@ -939,6 +951,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if HomeBase.isOn, layers.source == .layerFile, let theirs = layers.homeBase, let me = HomeBase.me, theirs.id != me.id {
             return .rival(name: theirs.name)
         }
+        if let marks = layers.marks { return .marks(reason: marks.reason, count: marks.cells.count) }
         return .none
     }
 
@@ -971,6 +984,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         case .rival(let name):
             band.show("\(name) is this keyboard's home base. Two home bases each write changes into their own repo, and the repos drift apart.",
                       buttons: ["Make This Mac the Home Base", "Keep This Mac Away"])
+        case .marks(let reason, let count):
+            band.show("\(count == 1 ? "1 key" : "\(count) keys") came in with \(reason), marked on the board with a diamond.", buttons: ["Clear Marks"])
         }
         band.isHidden = false
     }
@@ -1005,6 +1020,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             } else {
                 HomeBase.set(false)
             }
+        case .marks:
+            BoardMarks.clear()
         }
         reloadLayers()
         updateBand()

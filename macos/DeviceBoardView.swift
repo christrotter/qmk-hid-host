@@ -67,6 +67,9 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     var onEdit: ((BoardTarget, String, NSRect) -> Void)? { didSet { needsDisplay = true } }
     /// A base layer's parts that differ from the factory layer, marked with a dot.
     var changed: ((BoardTarget) -> Bool)? { didSet { needsDisplay = true } }
+    /// Parts an upgrade of the board's template brought in (BoardMarks), marked with a diamond, and why ("the upgrade to ...").
+    var marked: ((BoardTarget) -> Bool)? { didSet { needsDisplay = true } }
+    var markedWhy = ""
     /// The base layer part whose editor is open (its name), outlined until it closes.
     var openPart: String? { didSet { needsDisplay = true } }
     /// The part the keyboard moves between (BoardFocus.swift), outlined while the board has the focus.
@@ -293,6 +296,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     private func draw(_ part: Part, hovered: Bool) {
         let look = appearance(of: part)
         let dotted = !appMode && shown != nil && changed?(target(part)) == true
+        let diamond = !appMode && shown != nil && marked?(target(part)) == true
         switch part.kind {
         case .key:
             drawCap(part, look: look, outline: path(part), hovered: hovered)
@@ -303,9 +307,11 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         case .pedal:
             drawPedal(part, look: look, hovered: hovered)
             if dotted { drawPedalChangedDot(part) }
+            if diamond { drawPedalMark(part) }
             return
         }
         if dotted { drawChangedDot(part) }
+        if diamond { drawMark(part) }
     }
 
     // MARK: what a part shows
@@ -478,6 +484,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         default: break
         }
         if changed?(target(part)) == true { lines.append("changed from the template") }
+        if !appMode, marked?(target(part)) == true { lines.append("came in with \(markedWhy)") }
         return lines.joined(separator: "\n")
     }
 

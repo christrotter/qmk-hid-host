@@ -202,7 +202,7 @@ final class BaseLayers {
         let factoryFile = configDir.appendingPathComponent(Self.factoryName)
         let namesFile = configDir.appendingPathComponent(Self.namesName)
         let files: [URL?] = [HomeBase.layersFile, FirmwareRepo.layersFile, FirmwareRepo.templateFile, factoryFile, namesFile, overlayFile,
-                             template?.url, BoardTemplates.gitIndex]
+                             template?.url, BoardTemplates.gitIndex, BoardMarks.url(in: configDir)]
         let stamp = ["\(source)", "\(HomeBase.isOn)", template?.id ?? "-"] + files.map { url in
             url.map { "\($0.path) \(Self.modified($0)?.timeIntervalSince1970 ?? 0)" } ?? "-"
         }
@@ -267,6 +267,13 @@ final class BaseLayers {
             problem = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             factory = []
             layers = []
+        }
+        // an upgrade's marks: the cells that still have the value they came in with (none while editing a template)
+        marks = nil
+        if template == nil, source == .layerFile, let m = BoardMarks.read(in: configDir) {
+            let now = TemplateMerge.cells(doc)
+            let cells = Set(m.cells.filter { TemplateMerge.same(now[$0.key], $0.value) }.map(\.key))
+            if !cells.isEmpty { marks = (m.reason, cells) }
         }
         savedFile = savedURL.map { ($0.path, Self.modified($0)) }
         return true
@@ -367,6 +374,34 @@ final class BaseLayers {
         if ["___t___", "___o___", "___b___"].contains(name) { return name }
         guard let hs = colours.hueSat(name) else { return nil }
         return name.hasPrefix("{") ? hs : (hs as [Any]) + [name]
+    }
+
+    /// Keys an upgrade brought in that still have the value it gave them (BoardMarks), and why: the board marks them.
+    private(set) var marks: (reason: String, cells: Set<String>)?
+
+    /// Whether a board part of a layer is one an upgrade brought in (any of its cells), for the board's marks.
+    func isMarked(_ layer: String) -> ((BoardTarget) -> Bool)? {
+        guard let marks, let saved = (doc["layers"] as? [[String: Any]])?.first(where: { $0["name"] as? String == layer }) else { return nil }
+        // a flat index into a part's rows, as the file has them, to its cell name
+        func cell(_ part: String, _ flat: Int) -> String {
+            var i = flat
+            for (r, row) in ((saved[part] as? [Any]) ?? []).enumerated() {
+                let n = (row as? [Any])?.count ?? 0
+                if i < n { return "\(layer).\(part).\(r).\(i)" }
+                i -= n
+            }
+            return ""
+        }
+        return { target in
+            let names: [String]
+            switch target {
+            case .key(let index, let led): names = [cell("keys", index)] + (led.map { [cell("leds", $0)] } ?? [])
+            case .dpad(let index, let led): names = [cell("keys", index)] + (led.map { [cell("dpad", $0)] } ?? [])
+            case .encoder(let e): names = (0..<2).map { "\(layer).encoders.\(e).\($0)" } + (0..<3).map { "\(layer).encoderLeds.\(e).\($0)" }
+            case .pedal(let i): names = [cell("pedalKeys", i), cell("pedalLeds", i)]
+            }
+            return names.contains { marks.cells.contains($0) }
+        }
     }
 
     /// Whether a layer's cell differs from the factory layer, for the board's marks.

@@ -100,6 +100,16 @@ func render(fixtures: URL, out: URL) {
                         case .pedal: return false
                         }
                     }
+                    // and a few an upgrade brought in, for their diamonds: one also changed, a key, the dpad, an encoder
+                    board.marked = { target in
+                        switch target {
+                        case .key(let index, _): return index == 14 || index == 3
+                        case .dpad(let index, _): return index == 67
+                        case .encoder(let e): return e == 1
+                        case .pedal: return false
+                        }
+                    }
+                    board.markedWhy = "the upgrade to arcboard mk22 1.1.0"
                 }
                 png(board, size: boardSize, appearance: appearance, to: out.appendingPathComponent("board-\(name)-\(suffix)"))
                 count += 1
@@ -132,7 +142,10 @@ func render(fixtures: URL, out: URL) {
                 base.colours = colours
                 base.below = qwerty
                 base.shown = layer
-                if name == "nav" { base.changed = { target in target == .pedal(1) || target == .pedal(6) } }
+                if name == "nav" {
+                    base.changed = { target in target == .pedal(1) || target == .pedal(6) }
+                    base.marked = { target in target == .pedal(1) || target == .pedal(3) }
+                }
                 png(base, size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-base-\(name)-\(suffix)"))
             }
             count += 5

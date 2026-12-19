@@ -289,6 +289,42 @@ extension DeviceBoardView {
         outline.stroke()
     }
 
+    /// A diamond in a keyboard part's other top corner: an upgrade of the template brought it in (BoardMarks).
+    func drawMark(_ part: Part) {
+        NSGraphicsContext.saveGraphicsState()
+        (transform(part.element, left: part.left) as NSAffineTransform).concat()
+        let e = part.element, r = 4 / scale
+        drawDiamond(centre: NSPoint(x: -e.size.width / 2 + 2.2 * r, y: -e.size.height / 2 + 2.2 * r), radius: 1.4 * r, line: 1 / scale)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// The upgrade mark: an orange diamond, outlined (a hollow orange square in the 8-bit looks).
+    func drawDiamond(centre c: NSPoint, radius r: CGFloat, line: CGFloat) {
+        let p: NSBezierPath
+        if Theme.isPixel {
+            // hollow, as the dot is a filled square in these looks and an amber palette's accent is orange too
+            let ring = NSBezierPath(rect: NSRect(x: c.x - r * 0.75, y: c.y - r * 0.75, width: r * 1.5, height: r * 1.5))
+            Theme.line.setFill()
+            ring.fill()
+            Theme.warning.setStroke()
+            ring.lineWidth = r * 0.55
+            ring.stroke()
+            return
+        } else {
+            p = NSBezierPath()
+            p.move(to: NSPoint(x: c.x, y: c.y - r))
+            p.line(to: NSPoint(x: c.x + r, y: c.y))
+            p.line(to: NSPoint(x: c.x, y: c.y + r))
+            p.line(to: NSPoint(x: c.x - r, y: c.y))
+            p.close()
+        }
+        Theme.warning.setFill()
+        p.fill()
+        Theme.line.setStroke()
+        p.lineWidth = line
+        p.stroke()
+    }
+
     /// A dot in a keyboard part's top corner: changed from the factory layer.
     func drawChangedDot(_ part: Part) {
         let onCap: Bool // a key or the dpad: a dark cap

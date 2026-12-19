@@ -182,3 +182,33 @@ struct TemplateMerge {
         return out
     }
 }
+
+/// Keys an upgrade brought into the board (the firmware's board-templates.md, phase 4), marked on the Keyboard tab's
+/// board until the person clears them: board-marks.json next to the config, `{"reason", "at", "cells": {cell: value}}`
+/// in the host's cell names. A mark shows only while its cell still has the value it came in with, so changing the key
+/// takes its mark off. Bring Them In can mark its keys the same way.
+enum BoardMarks {
+    static var url: URL { url(in: HomeBase.configDir) }
+    static func url(in dir: URL) -> URL { dir.appendingPathComponent("board-marks.json") }
+
+    static func read(in dir: URL = HomeBase.configDir) -> (reason: String, at: String, cells: [String: Any])? {
+        guard let data = try? Data(contentsOf: url(in: dir)), let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cells = root["cells"] as? [String: Any], !cells.isEmpty else { return nil }
+        return (root["reason"] as? String ?? "", root["at"] as? String ?? "", cells)
+    }
+
+    /// The file as it is, for an undo to put back (nil: there was none).
+    static var raw: Data? { try? Data(contentsOf: url) }
+
+    static func restore(_ data: Data?) {
+        if let data { try? data.write(to: url, options: .atomic) } else { clear() }
+    }
+
+    static func write(reason: String, cells: [String: Any]) {
+        let root: [String: Any] = ["reason": reason, "at": ISO8601DateFormatter().string(from: Date()), "cells": cells]
+        guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func clear() { try? FileManager.default.removeItem(at: url) }
+}

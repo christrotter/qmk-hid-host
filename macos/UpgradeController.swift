@@ -222,7 +222,16 @@ final class UpgradeController: NSViewController {
             return
         }
         let url = board.url
-        undo?.registerUndo(withTarget: self) { _ in try? before.write(to: url, options: .atomic) }
+        // the keys that came in, marked on the board until cleared
+        let marksBefore = BoardMarks.raw
+        let came = TemplateMerge.cells(out)
+        let keys = merge.taken.map(\.cell) + yes.sorted()
+        BoardMarks.write(reason: "the upgrade to \(template.name) \(to)",
+                         cells: Dictionary(keys.compactMap { k in came[k].map { (k, $0) } }, uniquingKeysWith: { a, _ in a }))
+        undo?.registerUndo(withTarget: self) { _ in
+            try? before.write(to: url, options: .atomic)
+            BoardMarks.restore(marksBefore)
+        }
         undo?.setActionName("Upgrade to \(template.name) \(to)")
         let n = merge.taken.count + yes.count
         done("The board is on \(template.name) \(to): \(n == 1 ? "1 key" : "\(n) keys") took its defaults, \(merge.clashes.count - yes.count) of yours kept. The host puts it on the keyboard.")

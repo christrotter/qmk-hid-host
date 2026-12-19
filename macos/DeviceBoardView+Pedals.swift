@@ -158,6 +158,12 @@ extension DeviceBoardView {
         p.stroke()
     }
 
+    /// A diamond in the pedal's other top corner: an upgrade of the template brought it in, as the keyboard's board marks a key.
+    func drawPedalMark(_ part: Part) {
+        let r = place(part.hit, left: part.left), d: CGFloat = 8
+        drawDiamond(centre: NSPoint(x: r.minX + d * 1.1, y: r.minY + d * 1.1), radius: d * 0.7, line: 1)
+    }
+
     /// The fixture's pedal, read only: what it does and its led.
     func inspect(_ part: Part, cell: Int) {
         popover?.close()
