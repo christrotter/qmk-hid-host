@@ -1,5 +1,5 @@
 {
-  "comment": "Colours the keyboard's layer-names.json doesn't carry, as [h, s] (2026-12-17): LAYER_<name>_COLOUR from the keymap's keymap.h (the layer fin) and the encoders' colours below the bottom layer from its config.h",
+  "comment": "Colours the keyboard's layer-names.json doesn't carry, as [h, s] (2026-12-17): LAYER_<name>_COLOUR from the keymap's keymap.h (the layer fin). The encoders' colours below the bottom layer are layer-names.json's encoders (the board template's, firmware 5.27.2, added 2026-12-19)",
   "colours": [
     {
       "name": "LAYER_QWERTY_COLOUR",
@@ -47,48 +47,6 @@
       "name": "LAYER_MGMT_COLOUR",
       "values": [
         0,
-        255
-      ]
-    },
-    {
-      "name": "LEFT_ENC1_COLOUR",
-      "values": [
-        21,
-        255
-      ]
-    },
-    {
-      "name": "LEFT_ENC2_COLOUR",
-      "values": [
-        234,
-        128
-      ]
-    },
-    {
-      "name": "LEFT_RING_COLOUR",
-      "values": [
-        85,
-        255
-      ]
-    },
-    {
-      "name": "RIGHT_ENC1_COLOUR",
-      "values": [
-        128,
-        255
-      ]
-    },
-    {
-      "name": "RIGHT_ENC2_COLOUR",
-      "values": [
-        85,
-        255
-      ]
-    },
-    {
-      "name": "RIGHT_RING_COLOUR",
-      "values": [
-        21,
         255
       ]
     }

@@ -556,6 +556,9 @@ struct LedColours {
     }
 
     private let defines: [String: String]
+    /// Each encoder's colours below the bottom layer, in the encoders' order: still, up, down, each `{h, s, v}`. The
+    /// board template's `colours.encoders`, from layer-names.json's `encoders` (firmware 5.27.2); empty from older.
+    let encoders: [[String]]
     /// The names a led can be set to in the editor, as the ledmaps use them: transparent, off and the base effect, the
     /// keyboard's colours (`RED` ... `BLACK`), then the keymap's (`TOG_NAV`, `SPACE`, ...), each in its file's order.
     let names: [String]
@@ -563,6 +566,7 @@ struct LedColours {
     init(defines: [String: String]) {
         self.defines = defines
         names = []
+        encoders = []
     }
 
     /// From the keyboard's layer-names.json: each colour as `[h, s]`, in the file's order.
@@ -574,27 +578,47 @@ struct LedColours {
             defines[name] = "{\(v[0]), \(v[1]), 255}"
             names.append(name)
         }
-        self.defines = defines
-        self.names = names
+        let encoders = (file["encoders"] as? [[String: Any]] ?? []).map { e in
+            ["still", "up", "down"].map { turn in
+                guard let v = e[turn] as? [Int], v.count == 3 else { return "" }
+                return "{\(v[0]), \(v[1]), \(v[2])}"
+            }
+        }
+        self.init(defines: defines, names: names, encoders: encoders)
     }
 
+    /// The repo's: its layer-names.json (gen-layers.py's, from the headers and the board template), else the headers.
     init(repo: URL) {
+        let file = repo.appendingPathComponent(FirmwareRepo.keymapPath + "/layer-names.json")
+        if let data = try? Data(contentsOf: file), let names = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            self.init(names: names)
+            return
+        }
         var defines: [String: String] = [:]
         var names: [String] = []
         for path in ["quantum/color.h", FirmwareRepo.keyboardPath + "/arcboard_mk22.h", FirmwareRepo.keymapPath + "/rgb_ledmaps.h",
-                     FirmwareRepo.keymapPath + "/keymap.h", FirmwareRepo.keymapPath + "/config.h"] {
+                     FirmwareRepo.keymapPath + "/keymap.h"] {
             guard let text = try? String(contentsOf: repo.appendingPathComponent(path), encoding: .utf8) else { continue }
             for (name, value) in cDefines(text) {
                 defines[name] = value
-                // config.h is read for the encoders' colours below the bottom layer (LEFT_RING_COLOUR, ...), not for names
-                guard !path.hasSuffix("/config.h") else { continue }
                 // a led colour is a braced value ({ HSV_RED }, {255, 255}), or another one's name (TOG_NAV CHART)
                 if !path.hasPrefix("quantum"), value.hasPrefix("{") || names.contains(value), !names.contains(name) { names.append(name) }
             }
         }
-        self.defines = defines
         let special = ["___t___", "___o___", "___b___"]
-        self.names = special.filter(names.contains) + names.filter { !special.contains($0) }
+        self.init(defines: defines, names: special.filter(names.contains) + names.filter { !special.contains($0) }, encoders: [])
+    }
+
+    private init(defines: [String: String], names: [String], encoders: [[String]]) {
+        self.defines = defines
+        self.names = names
+        self.encoders = encoders
+    }
+
+    /// An encoder's colour below the bottom layer (0 still, 1 up, 2 down), or nil when it isn't known.
+    func encoderDefault(_ encoder: Int, turn: Int = 0) -> Colour? {
+        guard encoder < encoders.count, turn < encoders[encoder].count, !encoders[encoder][turn].isEmpty else { return nil }
+        return colour(encoders[encoder][turn])
     }
 
     func colour(_ name: String) -> Colour? {

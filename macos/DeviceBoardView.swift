@@ -336,10 +336,6 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         var from: String? // the layer it comes from, or the default's name, when inherited
     }
 
-    /// The keymap config.h's colour for each encoder below the bottom layer, in the encoders' order.
-    private static let encoderDefaults = ["LEFT_ENC1_COLOUR", "LEFT_ENC2_COLOUR", "LEFT_RING_COLOUR",
-                                          "RIGHT_ENC1_COLOUR", "RIGHT_ENC2_COLOUR", "RIGHT_RING_COLOUR"]
-
     /// The layers a led is looked for in, top first: the shown layer, then the bottom one; in app mode only the bottom
     /// one, as the profile's own colour is its slot's.
     private var ledStack: [BaseLayer] {
@@ -352,15 +348,14 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     /// A part's led as the firmware finds it (`rgb_ledmaps.c`'s `layer_stack_color`, `encoder_leds.c`'s
     /// `enc_leds_colour`): the first layer down the stack that sets it, `___t___` going on down; an encoder with nothing
-    /// set, or `___b___`, gets config.h's colour. Anything not the shown layer's own is `inherited`.
+    /// set, or `___b___`, gets the board template's colour (`LedColours.encoderDefault`). Anything not the shown layer's own is `inherited`.
     func stackLed(_ part: Part) -> StackLed {
         var encoder: Int?
         if case .wheel(let e) = part.kind { encoder = e }
         if case .ring(let e) = part.kind { encoder = e }
         func fallback() -> StackLed {
-            guard let encoder, encoder < Self.encoderDefaults.count, case .hsv(let colour)? = colours.colour(Self.encoderDefaults[encoder])
-            else { return StackLed() }
-            return StackLed(colour: colour, inherited: true, from: "the keymap's \(Self.encoderDefaults[encoder])")
+            guard let encoder, case .hsv(let colour)? = colours.encoderDefault(encoder) else { return StackLed() }
+            return StackLed(colour: colour, inherited: true, from: "the template's default")
         }
         for (depth, layer) in ledStack.enumerated() {
             guard let cell = ledName(part, in: layer) else { continue }
