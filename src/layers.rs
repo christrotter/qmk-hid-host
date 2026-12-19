@@ -259,13 +259,25 @@ pub fn compile_layers(
     source_crc: u32,
     sparse: Option<u32>,
 ) -> Compiled {
-    // the pedals' cells are for the pedals' own block (the pedals' layers-on-pedals.md), never the keyboard's file
+    // the pedals' cells are for the pedals' own block (the pedals' layers-on-pedals.md), never the keyboard's file;
+    // the custom keycodes are read as defines, not sent as cells (custom_keycodes.rs)
     let mut cells = crate::layer_file::cells(doc);
-    cells.retain(|cell, _| !crate::layer_file::is_pedal_cell(cell));
+    cells.retain(|cell, _| !crate::layer_file::is_pedal_cell(cell) && !crate::layer_file::is_keycode_cell(cell));
+    let defines = crate::custom_keycodes::with_defines(&names.defines, doc);
+    let mut errors: Vec<String> = crate::custom_keycodes::defines(doc).1;
+    let factory_doc = factory;
     let factory = factory.map(crate::layer_file::cells).unwrap_or_default();
     let sparse = sparse.filter(|_| !factory.is_empty());
     if sparse.is_some() {
-        cells.retain(|cell, value| factory.get(cell) != Some(value));
+        // a cell the same as the factory's is in the compiled layers, unless a custom keycode it names now means
+        // something else than the factory file's (or the keymap's #define) did
+        let layers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+        let before = crate::custom_keycodes::with_defines(&names.defines, factory_doc.unwrap_or(&Value::Null));
+        let means = |text: &str, defines: &BTreeMap<String, String>| resolve_keycode(text, defines, &layers, custom).ok();
+        cells.retain(|cell, value| {
+            factory.get(cell) != Some(value)
+                || value.as_str().is_some_and(|t| t != "_______" && means(t, &defines) != means(t, &before))
+        });
     }
     let quiet = |cell: &str, value: &Value| factory.get(cell) == Some(value);
     let colours = names.colour_map();
@@ -273,7 +285,9 @@ pub fn compile_layers(
         Value::String(name) => colours.get(name).copied().ok_or_else(|| format!("no colour {name} in layer-names.json")),
         other => led(other),
     };
-    let mut built = build(cells.iter(), &names.defines, &named, &quiet, kb, custom, Some(source_crc));
+    let mut built = build(cells.iter(), &defines, &named, &quiet, kb, custom, Some(source_crc));
+    errors.append(&mut built.errors);
+    built.errors = errors;
     if let Some(factory_crc) = sparse {
         built.data[4] = FORMAT_SPARSE;
         built.data.splice(20..20, factory_crc.to_be_bytes());
@@ -722,6 +736,23 @@ mod tests {
         // no factory file to leave cells out against: format 2, every cell
         let full = compile_layers(&doc("GREEN"), None, &names, &kb, &custom, 0, Some(1));
         assert_eq!((full.data[4], full.entries), (FORMAT_FROM_LAYERS, 4));
+    }
+
+    #[test]
+    fn custom_keycodes_in_the_cells() {
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "RED", "values": [0, 255] }, { "name": "___t___", "values": [255, 255] } ] }));
+        let doc = |mods: Value| json!({"layers": [{"name": "_QWERTY", "keys": [["COPY", "KC_B"]], "leds": [["RED", "RED"]]}],
+                                       "keycodes": {"COPY": {"kind": "combo", "mods": mods, "key": "KC_C"}, "BAD": {"kind": "combo"}}});
+        let (kb, custom) = (keyboard(), CustomKeycodes::new());
+        let factory = doc(json!(["cmd"]));
+        let c = compile_layers(&factory, None, &names, &kb, &custom, 0, None);
+        let keys: Vec<[u8; 6]> = entries(&c).into_iter().filter(|e| e[1] == KIND_KEY).collect();
+        assert_eq!(keys, vec![[0, KIND_KEY, 0, 0, 0x08, 0x06], [0, KIND_KEY, 1, 0, 0, 0x05]], "COPY is LGUI(KC_C); the keycodes aren't cells");
+        assert_eq!(c.errors, vec!["keycodes.BAD: no key".to_string()]);
+        // format 3: the same file sends nothing, but a cell whose custom keycode now means something else is sent
+        assert_eq!(compile_layers(&factory, Some(&factory), &names, &kb, &custom, 0, Some(1)).entries, 0);
+        let c = compile_layers(&doc(json!(["shift"])), Some(&factory), &names, &kb, &custom, 0, Some(1));
+        assert_eq!(entries(&c), vec![[0, KIND_KEY, 0, 0, 0x02, 0x06]], "LSFT(KC_C)");
     }
 
     #[test]

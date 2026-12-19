@@ -40,6 +40,16 @@ pub const PEDALS_PER_FOOT: usize = 4;
 /// absent; a host layer (`_APP`) has them too. Their cells are `layer.label` and `layer.colour`.
 pub const LAYER_FIELDS: [&str; 2] = ["label", "colour"];
 
+/// The custom keycodes (custom_keycodes.rs): `"keycodes": {"NAME": {entry}}`, optional. Each is one cell,
+/// `keycodes.NAME`, holding the whole entry, so they merge, sync and take a new factory file one keycode at a time.
+pub const KEYCODES: &str = "keycodes";
+const KEYCODE_PREFIX: &str = "keycodes.";
+
+/// Whether a cell is a custom keycode's (`keycodes.NAME`) rather than a layer's.
+pub fn is_keycode_cell(cell: &str) -> bool {
+    cell.starts_with(KEYCODE_PREFIX)
+}
+
 /// Whether a cell is one of a layer's own fields (`layer.label`, `layer.colour`) rather than a part's.
 pub fn is_layer_field(cell: &str) -> bool {
     let mut bits = cell.split('.');
@@ -79,9 +89,12 @@ fn layer_name(layer: &Value) -> &str {
 /// Every cell of every layer the keyboard fills itself (not a host layer like `_APP`), as `layer.part.row.column`,
 /// the overlay's names for them, and every layer's own fields it has (`layer.label`, `layer.colour`, a host layer's
 /// too). A layer without `encoderLeds` has them all `___t___`, as gen-layers.py fills them; a layer without a pedal
-/// part or a field has no cells for it.
+/// part or a field has no cells for it. Then each custom keycode, `keycodes.NAME`.
 pub fn cells(doc: &Value) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
+    for (name, entry) in doc.get(KEYCODES).and_then(|k| k.as_object()).into_iter().flatten() {
+        out.insert(format!("{KEYCODE_PREFIX}{name}"), entry.clone());
+    }
     for layer in layer_list(doc) {
         let name = layer_name(layer);
         for field in LAYER_FIELDS {
@@ -119,15 +132,31 @@ fn empty_part(part: &str, rows: &[usize]) -> Value {
 }
 
 /// `doc` with `cells` set in it. A cell names its layer, part and place as `cells` gives them; one on a layer `doc`
-/// doesn't have, a host layer, or a place the part doesn't have is left out and returned.
+/// doesn't have, a host layer, or a place the part doesn't have is left out and returned. A custom keycode's cell
+/// set to null removes it.
 pub fn with_cells(doc: &Value, cells: &BTreeMap<String, Value>) -> (Value, Vec<String>) {
     let mut doc = doc.clone();
     let mut left_out = Vec::new();
+    let (keycodes, cells): (BTreeMap<&String, &Value>, BTreeMap<&String, &Value>) = cells.iter().partition(|(c, _)| is_keycode_cell(c));
+    if let Some(obj) = doc.as_object_mut().filter(|_| !keycodes.is_empty()) {
+        let map = obj.entry(KEYCODES).or_insert_with(|| Value::Object(Map::new()));
+        if let Some(map) = map.as_object_mut() {
+            for (cell, value) in keycodes {
+                let name = &cell[KEYCODE_PREFIX.len()..];
+                if value.is_null() {
+                    map.remove(name);
+                } else {
+                    map.insert(name.to_string(), (*value).clone());
+                }
+            }
+        }
+    }
     let parts = parts();
     let Some(layers) = doc.get_mut("layers").and_then(|l| l.as_array_mut()) else {
-        return (doc, cells.keys().cloned().collect());
+        return (doc, cells.keys().map(|c| c.to_string()).collect());
     };
     for (cell, value) in cells {
+        let (cell, value) = (cell.to_string(), value.clone());
         let bits: Vec<&str> = cell.split('.').collect();
         if let [layer, field] = bits[..] {
             match layers.iter_mut().find(|l| layer_name(l) == layer).and_then(|l| l.as_object_mut()) {
@@ -247,7 +276,22 @@ pub fn format(doc: &Value) -> Vec<u8> {
         let comma = if i + 1 < layers.len() { "," } else { "" };
         lines.push(format!("    {{\n      {}\n    }}{comma}", fields.join(",\n      ")));
     }
-    lines.extend(["  ]".to_string(), "}".to_string(), String::new()]);
+    match doc.get(KEYCODES).and_then(|k| k.as_object()) {
+        // the custom keycodes, one a line by name, each entry's fields sorted (json.dumps(sort_keys=True))
+        Some(map) if !map.is_empty() => {
+            lines.push("  ],".to_string());
+            lines.push(format!("  \"{KEYCODES}\": {{"));
+            let inner: Vec<String> = map.iter().map(|(k, v)| format!("    {}: {}", py_string(k), py_value(v))).collect();
+            lines.push(inner.join(",\n"));
+            lines.push("  }".to_string());
+        }
+        Some(_) => {
+            lines.push("  ],".to_string());
+            lines.push(format!("  \"{KEYCODES}\": {{}}"));
+        }
+        None => lines.push("  ]".to_string()),
+    }
+    lines.extend(["}".to_string(), String::new()]);
     lines.join("\n").into_bytes()
 }
 
@@ -303,12 +347,28 @@ pub struct FactoryMerge {
 /// keeps it, and is listed in `not_taken` if the factory changed it too, differently. The layers are the new file's,
 /// since they're the firmware's; the current file's other fields (homeBase) are kept. With no old factory file to
 /// tell an edited cell from an untouched one, every cell the current file has is kept.
+///
+/// Custom keycodes are the user's as much as the factory's: one only the current file has is kept (one the old
+/// factory file had too, unchanged, was taken out of the firmware, and goes), and a factory keycode the user deleted
+/// stays deleted unless the new factory file changed it.
 pub fn factory_merge(old: Option<&Value>, current: &Value, new: &Value) -> FactoryMerge {
     let (cur, fresh) = (cells(current), cells(new));
     let before = old.map(cells);
     let mut out = BTreeMap::new();
     let mut not_taken = Vec::new();
+    for (cell, value) in cur.iter().filter(|(c, _)| is_keycode_cell(c) && !fresh.contains_key(*c)) {
+        let dropped = before.as_ref().and_then(|b| b.get(cell)) == Some(value);
+        if !dropped {
+            out.insert(cell.clone(), value.clone());
+        }
+    }
     for (cell, n) in &fresh {
+        if is_keycode_cell(cell) && !cur.contains_key(cell) {
+            match before.as_ref().map(|b| b.get(cell)) {
+                Some(Some(o)) if o == n => continue, // deleted by the user, and the factory's is the same
+                _ => {}
+            }
+        }
         let value = match (cur.get(cell), before.as_ref().map(|b| b.get(cell))) {
             (None, _) => n,                      // a cell the current file doesn't have: a new layer or part
             (Some(c), None) => c,                // no old factory file: keep what's there
@@ -322,11 +382,14 @@ pub fn factory_merge(old: Option<&Value>, current: &Value, new: &Value) -> Facto
         };
         out.insert(cell.clone(), value.clone());
     }
-    let left_out: Vec<String> = cur.keys().filter(|c| !fresh.contains_key(*c)).cloned().collect();
+    let left_out: Vec<String> = cur.keys().filter(|c| !fresh.contains_key(*c) && !is_keycode_cell(c)).cloned().collect();
     let mut shape = new.clone();
+    if let Some(doc) = shape.as_object_mut() {
+        doc.remove(KEYCODES); // the cells above say which there are
+    }
     if let (Some(doc), Some(cur)) = (shape.as_object_mut(), current.as_object()) {
         for (k, v) in cur {
-            if k != "layers" && k != "version" {
+            if k != "layers" && k != "version" && k != KEYCODES {
                 doc.insert(k.clone(), v.clone());
             }
         }
@@ -607,5 +670,50 @@ mod tests {
         let (changed, layers) = changed_cells(&doc(), &out);
         assert_eq!(changed.len(), 4);
         assert_eq!(layers, vec!["_QWERTY".to_string()]);
+    }
+
+    fn kc(v: Value) -> BTreeMap<String, Value> {
+        v.as_object().unwrap().iter().map(|(k, v)| (format!("keycodes.{k}"), v.clone())).collect()
+    }
+
+    #[test]
+    fn keycodes_are_cells() {
+        let mut d = doc();
+        d["keycodes"] = json!({"HOME_E": {"kind": "modTap", "mods": ["ctrl"], "tap": "KC_E"}, "OLD": {"kind": "alias", "keycode": "KC_A"}});
+        assert_eq!(cells(&d)["keycodes.HOME_E"]["tap"], json!("KC_E"));
+        // null deletes; a new one is added
+        let (out, missed) = with_cells(&d, &kc(json!({"OLD": null, "NEW": {"kind": "alias", "keycode": "KC_B"}})));
+        assert!(missed.is_empty(), "{missed:?}");
+        assert_eq!(out["keycodes"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["HOME_E", "NEW"]);
+        // one a line by name, each entry's fields sorted, after the layers
+        let text = String::from_utf8(format(&out)).unwrap();
+        assert!(text.ends_with("  ],\n  \"keycodes\": {\n    \"HOME_E\": {\"kind\": \"modTap\", \"mods\": [\"ctrl\"], \"tap\": \"KC_E\"},\n    \"NEW\": {\"keycode\": \"KC_B\", \"kind\": \"alias\"}\n  }\n}\n"), "{text}");
+        let back: Value = serde_json::from_slice(text.as_bytes()).unwrap();
+        assert_eq!(cells(&back), cells(&out));
+        // without any: no section
+        assert!(!String::from_utf8(format(&doc())).unwrap().contains("keycodes"));
+    }
+
+    #[test]
+    fn a_new_factory_file_keeps_the_users_keycodes() {
+        let with = |k: Value| {
+            let mut d = doc();
+            d["keycodes"] = k;
+            d
+        };
+        let a = |key: &str| json!({"kind": "alias", "keycode": key});
+        let old = with(json!({"A": a("KC_1"), "B": a("KC_1"), "C": a("KC_1"), "D": a("KC_1")}));
+        // the user changed nothing on A, deleted B and D, left C, and made MINE
+        let current = with(json!({"A": a("KC_1"), "C": a("KC_1"), "MINE": a("KC_9")}));
+        // the new firmware changed A and D, kept B, and dropped C
+        let new = with(json!({"A": a("KC_2"), "B": a("KC_1"), "D": a("KC_3")}));
+        let m = factory_merge(Some(&old), &current, &new);
+        let k = &m.doc["keycodes"];
+        assert_eq!(k["A"], a("KC_2"), "untouched: the new default");
+        assert!(k.get("B").is_none(), "deleted, and the factory's is the same: stays deleted");
+        assert!(k.get("C").is_none(), "taken out of the firmware, untouched here: goes");
+        assert_eq!(k["D"], a("KC_3"), "deleted, but the factory changed it: back");
+        assert_eq!(k["MINE"], a("KC_9"), "the user's own");
+        assert!(m.left_out.is_empty() && m.not_taken.is_empty(), "{:?} {:?}", m.left_out, m.not_taken);
     }
 }

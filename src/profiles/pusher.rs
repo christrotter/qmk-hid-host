@@ -62,6 +62,7 @@ struct Worker {
     delivered: Option<(Option<String>, u64)>, // profile name (None = no profile) and file version last acked
     generation: u16,
     custom: CustomKeycodes, // the keyboard's own keycodes, asked for on every connect
+    keycodes_version: u64,  // the layers.json custom keycodes the profiles were loaded with (custom_keycodes::published)
 }
 
 impl Worker {
@@ -78,6 +79,7 @@ impl Worker {
             delivered: None,
             generation: seed as u16,
             custom: CustomKeycodes::new(),
+            keycodes_version: 0,
         }
     }
 
@@ -110,6 +112,12 @@ impl Worker {
     }
 
     fn reload_if_changed(&mut self) {
+        // the Keycodes tab's single keycodes, by name, as the keyboard numbers them; the keyboard's own win a clash
+        let (version, mut all) = crate::custom_keycodes::published();
+        if version != self.keycodes_version {
+            self.keycodes_version = version;
+            self.loaded = None;
+        }
         let modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         if modified == self.loaded {
             return;
@@ -119,7 +127,10 @@ impl Worker {
                 tracing::info!("profiles: no {} ; every app gets the empty profile", self.path.display());
                 self.profiles = Profiles::empty();
             }
-            Some(_) => match Profiles::load(&self.path, &self.custom) {
+            Some(_) => match Profiles::load(&self.path, &{
+                all.extend(self.custom.clone());
+                all
+            }) {
                 Ok(p) => {
                     tracing::info!("profiles: loaded {} profiles from {}", p.profiles.len(), self.path.display());
                     self.profiles = p;

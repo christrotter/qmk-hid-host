@@ -4,6 +4,7 @@
 )]
 
 mod config;
+mod custom_keycodes;
 mod data_type;
 mod firmware;
 mod ident;

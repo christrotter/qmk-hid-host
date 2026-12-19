@@ -1046,6 +1046,7 @@ impl Worker {
             let sparse = matches!(IDENTS.support(LAYERS), Support::Has(v) if v >= layers::SPARSE_FROM_IDENT);
             let sparse = factory_bytes.as_deref().filter(|_| sparse).map(crc32);
             let built = layers::compile_layers(&doc, factory.as_ref(), &names, keyboard, custom, meta.crc, sparse);
+            crate::custom_keycodes::publish(&doc, &names, keyboard, custom);
             for e in &built.errors {
                 tracing::warn!("layers: left out {e}");
             }
@@ -1279,6 +1280,7 @@ impl Worker {
         let factory = std::fs::read(self.store.dir().join(FACTORY_FILE)).ok().and_then(|b| parse(&b));
         let started = Instant::now();
         let new = layers::entries(&layers::compile_layers(&doc, factory.as_ref(), &names, &keyboard, &custom, target, None));
+        crate::custom_keycodes::publish(&doc, &names, &keyboard, &custom);
         let cells = layers::live_cells(&from, &new);
         if cells.is_empty() {
             self.layers.live.from = Some((target, new)); // nothing the keyboard shows changed (a pedal cell, the format)

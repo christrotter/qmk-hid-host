@@ -175,9 +175,11 @@ pub fn merge_layers(base: Option<&Value>, local: &Value, keyboard: &Value) -> Me
     let empty = Value::Object(Map::new());
     let base = base.unwrap_or(&empty);
     let mut conflicts = Vec::new();
+    // the layers and the custom keycodes go by cell (layer_file::cells), the rest as wholes
     let strip = |v: &Value| {
         let mut m = object(v);
         m.remove("layers");
+        m.remove(crate::layer_file::KEYCODES);
         m
     };
     let mut top = Map::new();
@@ -214,6 +216,8 @@ pub fn resolve_layers(merged: &mut Value, conflicts: &[Conflict], keep_keyboard:
             }
         } else if let Some(v) = &c.keyboard {
             cells.insert(c.name.clone(), v.clone());
+        } else if crate::layer_file::is_keycode_cell(&c.name) {
+            cells.insert(c.name.clone(), Value::Null); // the keyboard's side deleted it
         }
     }
     *merged = crate::layer_file::with_cells(merged, &cells).0;
@@ -334,6 +338,23 @@ mod tests {
         let conflicts = m.conflicts.clone();
         resolve_layers(&mut m.value, &conflicts, &|n| n == "_NAV.keys.0.0");
         assert_eq!(m.value["layers"][0]["keys"][0][0], json!("KC_9"));
+    }
+
+    #[test]
+    fn layers_merge_per_keycode() {
+        let doc = |k: Value| json!({ "version": 1, "layers": [ { "name": "_NAV", "keys": [["KC_A"]] } ], "keycodes": k });
+        let a = |key: &str| json!({"kind": "alias", "keycode": key});
+        let base = doc(json!({"A": a("KC_1"), "B": a("KC_1")}));
+        // this Mac changed A and deleted B; the keyboard added C
+        let m = merge_layers(Some(&base), &doc(json!({"A": a("KC_2")})), &doc(json!({"A": a("KC_1"), "B": a("KC_1"), "C": a("KC_3")})));
+        assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
+        assert_eq!(m.value["keycodes"], json!({"A": a("KC_2"), "C": a("KC_3")}));
+        // this Mac changed A, the keyboard deleted it: a conflict, and keeping the keyboard's side deletes it
+        let mut m = merge_layers(Some(&base), &doc(json!({"A": a("KC_2"), "B": a("KC_1")})), &doc(json!({"B": a("KC_1")})));
+        assert_eq!(m.conflicts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["keycodes.A"]);
+        let conflicts = m.conflicts.clone();
+        resolve_layers(&mut m.value, &conflicts, &|_| true);
+        assert_eq!(m.value["keycodes"], json!({"B": a("KC_1")}));
     }
 
     #[test]
