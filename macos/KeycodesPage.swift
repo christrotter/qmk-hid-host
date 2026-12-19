@@ -1,9 +1,8 @@
 import AppKit
 
 // The Keycodes tab (the firmware's custom-keycodes.md): a create area at the top (the modifiers as toggles, the
-// keycode, and the result), and under it every custom keycode, searchable. A first cut for the renders: two layouts to
-// choose from (`Layout.a`, the user's sketch; `Layout.b`, the form beside the list), drawn from fixed sample data; not
-// yet a tab, and nothing is read or saved.
+// keycode, and the result), and under it every custom keycode, searchable. Laid out as the user's sketch (layout A,
+// chosen 2026-12-18). A first cut for the renders, drawn from fixed sample data: not yet a tab, nothing read or saved.
 
 /// A custom keycode as the tab lists it.
 struct CustomKeycodeRow {
@@ -106,8 +105,6 @@ final class LedBlock: NSView {
 }
 
 final class KeycodesView: NSView, NSTableViewDataSource, NSTableViewDelegate {
-    enum Layout { case a, b }
-    let layout: Layout
     private var rows: [CustomKeycodeRow]
     private let table = NSTableView()
     private var modifiers: [Modifier: ThemedButton] = [:]
@@ -116,8 +113,7 @@ final class KeycodesView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let searchField = NSSearchField()
     private let result = KeycodeResultView()
 
-    init(layout: Layout, rows: [CustomKeycodeRow] = sampleCustomKeycodes) {
-        self.layout = layout
+    init(rows: [CustomKeycodeRow] = sampleCustomKeycodes) {
         self.rows = rows
         super.init(frame: .zero)
         build()
@@ -232,18 +228,14 @@ final class KeycodesView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         result.led = Theme.qmkColour("TEAL")
     }
 
-    // MARK: the layouts
+    // MARK: the layout
 
     private func build() {
         fillCreateArea()
         let add = ThemedButton(title: "Add Keycode", target: nil, action: nil)
         add.isPrimary = true
         add.keyEquivalent = "\r"
-        let content: NSView
-        switch layout {
-        case .a: content = buildA(add: add)
-        case .b: content = buildB(add: add)
-        }
+        let content = buildCreateAndList(add: add)
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
         let inset = Theme.paneInset
@@ -257,7 +249,7 @@ final class KeycodesView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     /// The sketch: the four modifiers in a 2 × 2 block, the keycode beside them, big; the result across under both;
     /// then the list across the whole tab.
-    private func buildA(add: ThemedButton) -> NSView {
+    private func buildCreateAndList(add: ThemedButton) -> NSView {
         let on: Set<Modifier> = [.shift, .option]
         let grid = NSGridView(views: [
             [modifierButton(.command, on: on.contains(.command), height: 44), modifierButton(.shift, on: on.contains(.shift), height: 44)],
@@ -291,61 +283,6 @@ final class KeycodesView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         return stack
     }
 
-    /// The form in a column at the left (kind, name, the modifiers in a row, keycode, the result as a keycap and words,
-    /// the led), the list beside it filling the rest, so more of it shows.
-    private func buildB(add: ThemedButton) -> NSView {
-        let on: Set<Modifier> = [.shift, .option]
-        let mods = NSStackView(views: Modifier.allCases.map { modifierButton($0, on: on.contains($0), height: 36) })
-        mods.spacing = 6
-        mods.distribution = .fillEqually
-        keycodeField.placeholderString = "Keycode: type to search"
-        keycodeField.font = Theme.isPixel ? NSFont(name: "VT323", size: 26) : .systemFont(ofSize: 18)
-        let cap = KeycapView()
-        cap.look = KeycapLook(label: "⇧⌥C", transparent: false, led: Theme.qmkColour("TEAL"))
-        cap.translatesAutoresizingMaskIntoConstraints = false
-        cap.widthAnchor.constraint(equalToConstant: 72).isActive = true
-        cap.heightAnchor.constraint(equalToConstant: 72).isActive = true
-        result.led = nil
-        result.tall = 88
-        let preview = NSStackView(views: [cap, result])
-        preview.spacing = 10
-        let kinds = NSPopUpButton()
-        kinds.addItems(withTitles: ["Combination", "Mod-tap", "Layer-tap", "Layer", "One-shot", "Text", "Macro", "Tap / hold"])
-        kinds.font = Theme.control
-        let form = NSGridView(views: [
-            [label("Kind"), kinds],
-            [label("Name"), nameField],
-            [label("Modifiers"), mods],
-            [label("Keycode"), keycodeField],
-        ])
-        form.rowSpacing = 12
-        form.columnSpacing = 12
-        form.column(at: 0).xPlacement = .trailing
-        form.rowAlignment = .firstBaseline
-        form.row(at: 2).yPlacement = .center
-        let ledLine = ledRow()
-        let buttons = NSStackView(views: [NSView(), add])
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.init(1), for: .vertical)
-        form.setContentHuggingPriority(.required, for: .vertical)
-        let left = NSStackView(views: [heading("Create"), form, preview, ledLine, buttons, spacer])
-        left.orientation = .vertical
-        left.alignment = .leading
-        left.spacing = 16
-        for v in [preview, buttons] { v.widthAnchor.constraint(equalTo: left.widthAnchor).isActive = true }
-        mods.widthAnchor.constraint(equalToConstant: 470).isActive = true
-        left.widthAnchor.constraint(equalToConstant: 560).isActive = true
-        let line = NSBox()
-        line.boxType = .separator
-        let list = listView()
-        let split = NSStackView(views: [left, line, list])
-        split.spacing = 18
-        split.alignment = .top
-        list.heightAnchor.constraint(equalTo: split.heightAnchor).isActive = true
-        line.heightAnchor.constraint(equalTo: split.heightAnchor).isActive = true
-        return split
-    }
-
     // MARK: the list
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -358,7 +295,7 @@ final class KeycodesView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         name.font = Theme.isPixel ? Theme.label : .monospacedSystemFont(ofSize: 13, weight: .semibold)
         name.textColor = r.origin == .action ? Theme.secondaryText : Theme.text
         name.translatesAutoresizingMaskIntoConstraints = false
-        name.widthAnchor.constraint(equalToConstant: layout == .a ? 140 : 120).isActive = true
+        name.widthAnchor.constraint(equalToConstant: 140).isActive = true
         let does = label(r.does, secondary: r.origin == .action)
         does.lineBreakMode = .byTruncatingTail
         does.setContentCompressionResistancePriority(.init(1), for: .horizontal)

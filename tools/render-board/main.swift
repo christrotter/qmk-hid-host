@@ -128,13 +128,10 @@ func render(fixtures: URL, out: URL) {
                 png(base, size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-base-\(name)-\(suffix)"))
             }
             count += 5
-            // the Keycodes tab, its two layouts to choose from (KeycodesPage.swift), at the window's usual size
-            for layout in [KeycodesView.Layout.a, .b] {
-                let page = KeycodesView(layout: layout)
-                png(page, size: NSSize(width: 1400, height: 900), appearance: appearance,
-                    to: out.appendingPathComponent("keycodes-\(layout == .a ? "a" : "b")-\(suffix)"))
-                count += 1
-            }
+            // the Keycodes tab (KeycodesPage.swift), at the window's usual size
+            png(KeycodesView(), size: NSSize(width: 1400, height: 900), appearance: appearance,
+                to: out.appendingPathComponent("keycodes-\(suffix)"))
+            count += 1
         }
     }
     print("rendered \(count) images to \(out.path)")
