@@ -1,0 +1,37 @@
+{
+  "keyboard": "ok",
+  "this": {
+    "known": true,
+    "side": "right",
+    "master": true,
+    "version": "5.27.1"
+  },
+  "match": "same",
+  "settings": {
+    "size": 53,
+    "hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000002c9000000000000000000",
+    "fields": [
+      {
+        "block": 2,
+        "format": 1,
+        "name": "hold_mode",
+        "offset": 42,
+        "size": 1
+      },
+      {
+        "block": 2,
+        "format": 1,
+        "name": "tapping_term",
+        "offset": 43,
+        "size": 2
+      },
+      {
+        "block": 2,
+        "format": 1,
+        "name": "oneshot_timeout",
+        "offset": 45,
+        "size": 2
+      }
+    ]
+  }
+}

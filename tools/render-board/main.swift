@@ -166,7 +166,7 @@ func render(fixtures: URL, out: URL) {
             // host's config is the fixture's
             let settings = SettingsWindow(configPath: fixtures.appendingPathComponent("qmk-hid-host.json").path, logFolder: empty)
             settings.willShow()
-            png(settings.view, size: NSSize(width: 1080, height: 1250), appearance: appearance,
+            png(settings.view, size: NSSize(width: 1080, height: 1500), appearance: appearance,
                 to: out.appendingPathComponent("settings-\(suffix)"))
             count += 1
         }

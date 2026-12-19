@@ -3,7 +3,7 @@ import AppKit
 /// The Settings tab (Settings…, ⌘,): one form in sections. Host: the host's state, with Start / Restart / Stop
 /// (`HostPage`). App: the look, whether 8-bit takes the keyboard's colour
 /// palette, light / dark. This Mac: the firmware repo and home base, and the keyboard and pedals the board draws. Host
-/// settings: the host's config, `qmk-hid-host.json`. Logging: the rules, read-only. App and This Mac take effect at once; the
+/// settings: the host's config, `qmk-hid-host.json`. Keyboard: its tap settings (`KeyboardSettingsForm`). Logging: the rules, read-only. App and This Mac take effect at once; the
 /// host's section has its own save, which restarts the host. A Config / JSON switch at the top shows the whole config file
 /// as JSON instead (`ConfigWindow`), with its own save; each side keeps its edits while the other shows.
 /// New app-wide settings go here, not in the menu.
@@ -49,6 +49,7 @@ final class SettingsWindow: NSObject, TabPage {
     /// The last clean-up's result is showing, until the tab is left.
     private var showingClearResult = false
     private let host: HostConfigForm
+    private let keyboardSettings: KeyboardSettingsForm
     /// The host's state at the top (the Host tab until 2026-12-19); nil in the render.
     private let status: HostPage?
     /// Follows a save's restart of the host; the app gives it the supervisor's state.
@@ -67,11 +68,13 @@ final class SettingsWindow: NSObject, TabPage {
         let watch = RestartWatch(restart: restart)
         restartWatch = watch
         host = HostConfigForm(path: configPath, undoManager: formUndo) { label in watch.restartHost(reportingOn: label) }
+        keyboardSettings = KeyboardSettingsForm(configDir: URL(fileURLWithPath: configPath).deletingLastPathComponent())
         var jsonStatus: NSTextField?
         json = ConfigWindow(path: configPath) { jsonStatus.map { watch.restartHost(reportingOn: $0) } }
         jsonStatus = json.status
         super.init()
         host.dirtyChanged = { [weak self] in self?.dirtyChanged() }
+        keyboardSettings.dirtyChanged = { [weak self] in self?.dirtyChanged() }
         json.dirtyChanged = { [weak self] in self?.dirtyChanged() }
         json.present = { [weak self] in
             self?.present()
@@ -80,14 +83,14 @@ final class SettingsWindow: NSObject, TabPage {
     }
 
     /// The Host section or the JSON has unsaved edits.
-    var isDirty: Bool { host.isDirty || json.isDirty }
+    var isDirty: Bool { host.isDirty || json.isDirty || keyboardSettings.isDirty }
     var dirtyChanged: () -> Void = {}
     func confirmDiscard() -> Bool {
         if host.isDirty {
             present()
             show(json: false)
         }
-        return host.confirmDiscard() && json.confirmDiscard()
+        return host.confirmDiscard() && json.confirmDiscard() && keyboardSettings.confirmDiscard()
     }
 
     /// The other side or the host may have rewritten the file.
@@ -152,6 +155,15 @@ final class SettingsWindow: NSObject, TabPage {
         let delay = NSStackView(views: [host.delay, host.delayNote])
         delay.spacing = 8
         host.testResult.preferredMaxLayoutWidth = 460
+        let k = keyboardSettings
+        let termRow = NSStackView(views: [k.term, k.termNote])
+        termRow.spacing = 8
+        let oneShotRow = NSStackView(views: [k.oneShot, k.oneShotNote])
+        oneShotRow.spacing = 8
+        k.explain.preferredMaxLayoutWidth = 460
+        let keyboardBar = NSStackView(views: [k.status, k.revert, k.write])
+        keyboardBar.spacing = 8
+        keyboardBar.widthAnchor.constraint(equalToConstant: 560).isActive = true
         let hostBar = NSStackView(views: [host.status, host.revert, host.save])
         hostBar.spacing = 8
         hostBar.widthAnchor.constraint(equalToConstant: 560).isActive = true
@@ -197,6 +209,12 @@ final class SettingsWindow: NSObject, TabPage {
             [label("Config file"), config],
             [none, hostNote],
             [none, hostBar],
+            heading("Keyboard"),
+            [label("Hold mode"), k.holdMode],
+            [label("Tapping term"), termRow],
+            [label("One-shot timeout"), oneShotRow],
+            [none, k.explain],
+            [none, keyboardBar],
             heading("Logs and temp files"),
             [none, logging],
             [none, clearButtons],
@@ -339,6 +357,7 @@ final class SettingsWindow: NSObject, TabPage {
         configFile.textColor = Theme.text
         hostNote.stringValue = "Edit as JSON… (or JSON at the top) for the whole file. Saving either restarts the host."
         host.applyTheme()
+        keyboardSettings.applyTheme()
         if toClear == nil, !showingClearResult { describeClear() }
         notes.forEach {
             $0.textColor = $0 === repoNote || $0 === clearNote ? $0.textColor : Theme.secondaryText
@@ -446,7 +465,10 @@ final class SettingsWindow: NSObject, TabPage {
         cancelClear.isHidden = true
     }
 
-    func didShow() { status?.didShow() }
+    func didShow() {
+        status?.didShow()
+        keyboardSettings.didShow()
+    }
 
     /// The host's rows are at the top: the menu's Host item scrolls there.
     func scrollToTop() {
@@ -456,6 +478,7 @@ final class SettingsWindow: NSObject, TabPage {
 
     func didHide() {
         status?.didHide()
+        keyboardSettings.didHide()
         showingClearResult = false
         if toClear != nil { endClear() }
     }
