@@ -688,9 +688,10 @@ mod tests {
         let names = crate::layer_file::Names::parse(&names);
         let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, None);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
-        // the two the host can't number, LT(0, KC_YAY) and DRG_TOG, are the factory's: left out, unreported
-        // and every layer's label (4 entries) and colour (1), _APP's too
-        assert_eq!(c.entries, 6 * (74 + 58 + 8 + 12 + 18) - 2 + 7 * 5);
+        // the five the host can't number are the factory's: left out, unreported. DRG_TOG, and the behaviours the
+        // keyboard runs from 5.27.0 (HOLD_N, KC_FINDER, KC_YAY, MAGIPLAY), until phase 3 numbers them
+        // (custom-keycodes.md); and every layer's label (4 entries) and colour (1), _APP's too
+        assert_eq!(c.entries, 6 * (74 + 58 + 8 + 12 + 18) - 5 + 7 * 5);
         // the same cells edited are reported
         let edited = crate::layer_file::with_cells(&doc, &BTreeMap::from([("_NAV.keys.0.0".to_string(), json!("DRG_TOG"))])).0;
         let c = compile_layers(&edited, Some(&doc), &names, &kb, &custom, 0, None);

@@ -19,6 +19,7 @@
 #                             the baseline; with baseline, saves this render as the new baseline instead
 #
 # Each stage prints one result line, plus the errors if it fails; its full output is in target/pipeline/<stage>.log.
+# verify, status, logs, scans and savetest print everything, and keep the same copy in target/pipeline/<stage>.log.
 # Stops at the first failing stage. Exit codes: 0 ok, 1 a stage failed, 2 bad usage.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -29,7 +30,7 @@ OUT_DIR="$REPO/target/pipeline"
 LOG_FILE="${LOG_FILE:-$HOME/Library/Logs/$NAME.log}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/Documents/$NAME}"
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "error: $*" >&2; exit 2; }
 
 # run <stage> <command...>: runs the command with its output saved to target/pipeline/<stage>.log.
@@ -51,6 +52,15 @@ run() {
         tail -n 20 "$log"
         exit 1
     fi
+}
+
+# keep <stage> <command...>: runs the command on screen and keeps a copy in target/pipeline/<stage>.log (its exit
+# status kept, through pipefail), so a run can be read back without copying it from the terminal.
+keep() {
+    local stage=$1
+    shift
+    mkdir -p "$OUT_DIR"
+    "$@" 2>&1 | tee "$OUT_DIR/$stage.log"
 }
 
 # The lines install.sh prints once the host is up (pids, log path, config notice).
@@ -287,8 +297,8 @@ case "$cmd" in
     rollback)
         run rollback ./install.sh --rollback
         install_summary rollback ;;
-    verify) do_verify ;;
-    status) do_status ;;
+    verify) keep verify do_verify ;;
+    status) keep status do_status ;;
     render)
         [ $# -le 1 ] || die "render takes at most one argument"
         [ $# -eq 0 ] || [ "$1" = baseline ] || die "render: the only argument is baseline"
@@ -298,9 +308,9 @@ case "$cmd" in
         lines=${1:-50}
         [[ "$lines" =~ ^[0-9]+$ ]] || die "logs: N must be a number"
         [ -f "$LOG_FILE" ] || { echo "error: no log at $LOG_FILE" >&2; exit 1; }
-        tail -n "$lines" "$LOG_FILE" ;;
-    scans) exec python3 tools/scans.py "$@" ;;
-    savetest) mkdir -p target/pipeline; python3 -u tools/save-test.py "$@" | tee target/pipeline/savetest.log ;;
+        keep logs tail -n "$lines" "$LOG_FILE" ;;
+    scans) keep scans python3 -u tools/scans.py "$@" ;;
+    savetest) keep savetest python3 -u tools/save-test.py "$@" ;;
     -h|--help|help) usage ;;
     *) usage >&2; exit 2 ;;
 esac

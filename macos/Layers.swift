@@ -683,7 +683,8 @@ struct KeymapNames {
         func add(_ name: String, _ detail: String) {
             if !entries.contains(where: { $0.0 == name }) { entries.append((name, detail)) }
         }
-        for path in [FirmwareRepo.keymapPath + "/keymap.h", FirmwareRepo.keyboardPath + "/arcboard_mk22.h"] {
+        // factory_keycodes.h: the keymap's single keycodes, which gen-layers.py writes from layers.json (firmware 5.27.0)
+        for path in [FirmwareRepo.keymapPath + "/keymap.h", FirmwareRepo.keymapPath + "/factory_keycodes.h", FirmwareRepo.keyboardPath + "/arcboard_mk22.h"] {
             guard let text = try? String(contentsOf: repo.appendingPathComponent(path), encoding: .utf8) else { continue }
             // X(NAME) in an X-macro list: the keymap's custom keycodes
             for match in text.matches(of: #/X\(([A-Za-z][A-Za-z0-9_]*)\)/#) { add(String(match.1), "the keymap's own keycode") }

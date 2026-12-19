@@ -165,8 +165,10 @@ mod tests {
         assert!(e(json!({"kind": "nope"})).is_err());
     }
 
-    // the firmware repo's factory keycodes mean what keymap.h's #defines mean (layer-names.json's), number for number,
-    // so moving them into layers.json changed no key (skipped on a Mac without the repo)
+    // the firmware repo's factory keycodes mean what its #defines mean (layer-names.json's), number for number, so
+    // moving them into layers.json changed no key. from firmware 5.27.0 those #defines are gen-layers.py's
+    // factory_keycodes.h, written from the same section, so this checks its expressions number as this file's do
+    // (skipped on a Mac without the repo)
     #[test]
     fn repo_keycodes_match_the_keymap() {
         let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default()
