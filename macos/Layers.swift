@@ -366,7 +366,16 @@ final class BaseLayers {
     /// Saves edited layers: into layers.json, each edited layer's cells replacing the file's, the rest of the file as
     /// it was; or, with older firmware, into the overlay. Throws a message to show; rereads the files after.
     func save(_ edited: [String: BaseLayer]) throws {
-        guard !changedOnDisk else {
+        // the Keycodes tab writes the same file's keycodes; a change to only those isn't one to refuse over
+        let disk = source == .layerFile ? HomeBase.layersFile.flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
+        let onlyKeycodes = disk.map { d in
+            var a = d, b = doc
+            a["keycodes"] = nil
+            b["keycodes"] = nil
+            return NSDictionary(dictionary: a).isEqual(to: b)
+        } ?? false
+        guard !changedOnDisk || onlyKeycodes else {
             throw BadFile(errorDescription: "\(savedURL?.lastPathComponent ?? "The file") changed on disk since it was read. Discard your changes to load it again.")
         }
         switch source {
@@ -374,6 +383,7 @@ final class BaseLayers {
         case .layerFile:
             guard let url = HomeBase.layersFile else { throw BadFile(errorDescription: "No layers.json to save to.") }
             var root = doc
+            root["keycodes"] = disk?["keycodes"] ?? doc["keycodes"]
             var list = root["layers"] as? [[String: Any]] ?? []
             for i in list.indices {
                 guard let name = list[i]["name"] as? String, let layer = edited[name] else { continue }
@@ -711,8 +721,9 @@ func layerCellProblem(_ text: String, layers: [String], keymap: KeymapNames) -> 
     if depth != 0 { return "The brackets in \(s) don't match." }
     let names = s.matches(of: try! Regex("[A-Za-z_][A-Za-z0-9_]*")).map { String(s[$0.range]) }
     for name in names where !(qmkKeycodes[name] != nil || qmkFunctions[name] != nil || layers.contains(name) || keymap.contains(name)
+                              || CustomKeycodeStore.shared.keycode(name) != nil
                               || name.hasPrefix("MOD_") || ["_______", "XXXXXXX"].contains(name)) {
-        return "\(name) isn't a QMK keycode, a layer or one of the keymap's names."
+        return "\(name) isn't a QMK keycode, a layer, a custom keycode or one of the keymap's names."
     }
     return nil
 }

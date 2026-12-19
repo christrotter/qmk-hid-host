@@ -35,6 +35,8 @@ enum LayerFile {
         switch v {
         case let s as String: return pyString(s)
         case let a as [Any]: return "[" + a.map(pyValue).joined(separator: ", ") + "]"
+        // an object with its keys sorted, as json.dumps(sort_keys=True) writes the custom keycodes' entries
+        case let d as [String: Any]: return "{" + d.keys.sorted().map { "\(pyString($0)): \(pyValue(d[$0]!))" }.joined(separator: ", ") + "}"
         case let n as NSNumber:
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
             return n.stringValue
@@ -67,7 +69,20 @@ enum LayerFile {
             }
             lines.append("    {\n      " + fields.joined(separator: ",\n      ") + "\n    }" + (i + 1 < list.count ? "," : ""))
         }
-        lines += ["  ]", "}", ""]
+        // the custom keycodes (CustomKeycodes.swift), one a line by name
+        if let keycodes = root["keycodes"] as? [String: Any] {
+            lines.append("  ],")
+            if keycodes.isEmpty {
+                lines.append("  \"keycodes\": {}")
+            } else {
+                lines.append("  \"keycodes\": {")
+                lines.append(keycodes.keys.sorted().map { "    \(pyString($0)): \(pyValue(keycodes[$0]!))" }.joined(separator: ",\n"))
+                lines.append("  }")
+            }
+        } else {
+            lines.append("  ]")
+        }
+        lines += ["}", ""]
         return Data(lines.joined(separator: "\n").utf8)
     }
 

@@ -797,7 +797,10 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         if rows[indices[cell]].slot.pedal {
             list += pedalKeycodes.map { KeycodeCandidate(keycode: $0.1, title: $0.0, detail: $0.1, group: "Mouse and modifiers") }
         } else {
-            list += custom.keys.sorted().map { KeycodeCandidate(keycode: $0, title: $0, detail: "the keyboard's own", group: "The keyboard's own") }
+            CustomKeycodeStore.shared.reloadIfChanged()
+            list += CustomKeycodeStore.shared.candidates()
+            list += custom.keys.sorted().filter { CustomKeycodeStore.shared.keycode($0) == nil }
+                .map { KeycodeCandidate(keycode: $0, title: $0, detail: "the keyboard's own", group: "The keyboard's own") }
         }
         list += qmkKeycodeSections.flatMap { section in
             section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description, group: "QMK keycodes") }
@@ -807,7 +810,9 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
 
     func editorCheck(_ text: String, cell: Int) -> String? {
         let indices = openRows
-        let custom = cell < indices.count && rows[indices[cell]].slot.pedal ? [:] : self.custom
+        let pedal = cell < indices.count && rows[indices[cell]].slot.pedal
+        // the Keycodes tab's single keycodes count as the keyboard's (the host numbers them the same way)
+        let custom = pedal ? [:] : self.custom.merging(CustomKeycodeStore.shared.numbers(custom: self.custom)) { mine, _ in mine }
         if text.isEmpty { return "Type a keycode." }
         do { _ = try keycodeValue(text, custom: custom) } catch let e as KeycodeError { return e.message } catch { return "\(error)" }
         return nil
@@ -817,7 +822,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         let indices = openRows
         guard cell < indices.count else { return }
         if let keycode {
-            choose(keycode.trimmingCharacters(in: .whitespaces), row: indices[cell])
+            let keycode = keycode.trimmingCharacters(in: .whitespaces)
+            choose(keycode, row: indices[cell])
+            // a custom keycode's default led comes with it (copied once), onto a slot with a led of its own
+            if !rows[indices[cell]].slot.encoder, rows[indices[cell]].slot.led, let led = CustomKeycodeStore.shared.led(for: keycode) {
+                setLedValue(led, .row(indices[cell]))
+                notifyChange()
+            }
         } else {
             rows[indices[cell]].selection = nil
             notifyChange()

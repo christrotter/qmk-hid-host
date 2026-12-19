@@ -1,54 +1,11 @@
 import AppKit
 
-// The Keycodes tab (the firmware's custom-keycodes.md): a create area at the top (the modifiers as toggles, the
-// keycode, and the result), and under it every custom keycode, searchable. Laid out as the user's sketch (layout A,
-// chosen 2026-12-18). A first cut for the renders, drawn from fixed sample data: not yet a tab, nothing read or saved.
+// The Keycodes tab (the firmware's custom-keycodes.md), laid out as the user's sketch (layout A, 2026-12-18): a create
+// area at the top (the kind, the modifiers as toggles that light when on, the keycode, and the result under them), and
+// under it every custom keycode, searchable, a click opening the same form in a popover to edit one. The keycodes are
+// layers.json's (CustomKeycodeStore); each save writes that section of the file straight away, undoably.
 
-/// A custom keycode as the tab lists it.
-struct CustomKeycodeRow {
-    enum Origin { case factory, user, action }
-    let name: String
-    let kind: String // Combination, Mod-tap, Text, ...
-    let does: String // in the result's words
-    let led: NSColor?
-    let origin: Origin
-    var changed = false
-}
-
-/// Today's keymap.h, as the factory set would bring it in, and one of the user's own.
-let sampleCustomKeycodes: [CustomKeycodeRow] = [
-    .init(name: "COPY_PATH", kind: "Combination", does: "⇧ Shift + ⌥ Option + KC_C", led: Theme.qmkColour("TEAL"), origin: .user),
-    .init(name: "HOME_E", kind: "Mod-tap", does: "hold ⌃ Control, tap KC_E", led: Theme.qmkColour("BLUE"), origin: .factory),
-    .init(name: "HOME_S", kind: "Mod-tap", does: "hold ⌥ Option, tap KC_S", led: Theme.qmkColour("YELLOW"), origin: .factory),
-    .init(name: "HOME_D", kind: "Mod-tap", does: "hold ⌘ Command, tap KC_D", led: Theme.qmkColour("PURPLE"), origin: .factory),
-    .init(name: "HOME_F", kind: "Mod-tap", does: "hold ⇧ Shift, tap KC_F", led: Theme.qmkColour("GREEN"), origin: .factory, changed: true),
-    .init(name: "GDOCZMIN", kind: "Combination", does: "⌘ Command + ⌥ Option + KC_PPLS", led: nil, origin: .factory),
-    .init(name: "KC_TAB_L", kind: "Combination", does: "⌘ Command + ⌥ Option + KC_LEFT", led: nil, origin: .factory),
-    .init(name: "WHISP_REC", kind: "Combination", does: "⇧ Shift + ⌘ Command + ⌥ Option + KC_R", led: Theme.qmkColour("RED"), origin: .factory),
-    .init(name: "KC_YAY", kind: "Text", does: "types \\o/", led: Theme.qmkColour("GOLD"), origin: .factory),
-    .init(name: "MAGIPLAY", kind: "Tap / hold", does: "tap KC_MPLY, hold KC_MNXT", led: Theme.qmkColour("PINK"), origin: .factory),
-    .init(name: "KC_FINDER", kind: "Macro", does: "tap ⌘ Command + KC_SPACE", led: nil, origin: .factory),
-    .init(name: "KC_LAYRST", kind: "Layer", does: "TO _QWERTY", led: nil, origin: .factory),
-    .init(name: "OS_CMD", kind: "One-shot", does: "one-shot ⌘ Command", led: Theme.qmkColour("PURPLE"), origin: .user),
-    .init(name: "ALT_TAB", kind: "Keyboard action", does: "holds ⌘ and taps Tab until a pause", led: Theme.qmkColour("CYAN"), origin: .action),
-    .init(name: "MTG_MIC", kind: "Keyboard action", does: "mutes the live meeting", led: nil, origin: .action),
-    .init(name: "UI_SLEEP", kind: "Keyboard action", does: "sleeps the displays now", led: nil, origin: .action),
-]
-
-/// The modifiers, in the order the result names them.
-enum Modifier: CaseIterable {
-    case command, shift, control, option
-    var title: String {
-        switch self {
-        case .command: return "⌘ Command"
-        case .shift: return "⇧ Shift"
-        case .control: return "⌃ Control"
-        case .option: return "⌥ Option"
-        }
-    }
-}
-
-/// The result: what the keycode does in words, big, with its QMK expression under it.
+/// The result: what the keycode does in words, big, with its QMK expression under it and its default led as a bar.
 final class KeycodeResultView: NSView {
     var words = "" { didSet { needsDisplay = true } }
     var expression = "" { didSet { needsDisplay = true } }
@@ -67,20 +24,22 @@ final class KeycodeResultView: NSView {
         shape.stroke()
         var inset: CGFloat = 20
         if let led {
-            // the default led, as a key's bar
             led.setFill()
             let bar = NSRect(x: box.minX + 14, y: box.minY + 14, width: 8, height: box.height - 28)
             NSBezierPath(roundedRect: bar, xRadius: pixel ? 0 : 3, yRadius: pixel ? 0 : 3).fill()
             inset = 38
         }
-        let big = pixel ? NSFont(name: "VT323", size: 40) ?? Theme.heading : NSFont.systemFont(ofSize: 28, weight: .semibold)
+        let big = pixel ? NSFont(name: "VT323", size: tall > 90 ? 40 : 30) ?? Theme.heading
+            : NSFont.systemFont(ofSize: tall > 90 ? 28 : 21, weight: .semibold)
         let small = pixel ? Theme.label : NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-        let top = NSAttributedString(string: words, attributes: [.font: big, .foregroundColor: Theme.text])
-        let under = NSAttributedString(string: expression, attributes: [.font: small, .foregroundColor: Theme.secondaryText])
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let top = NSAttributedString(string: words, attributes: [.font: big, .foregroundColor: Theme.text, .paragraphStyle: style])
+        let under = NSAttributedString(string: expression, attributes: [.font: small, .foregroundColor: Theme.secondaryText, .paragraphStyle: style])
         let gap: CGFloat = 4, total = top.size().height + gap + under.size().height
-        let y = box.midY - total / 2
-        under.draw(at: NSPoint(x: box.minX + inset, y: y))
-        top.draw(at: NSPoint(x: box.minX + inset, y: y + under.size().height + gap))
+        let y = box.midY - total / 2, width = box.width - inset - 14
+        under.draw(in: NSRect(x: box.minX + inset, y: y, width: width, height: under.size().height))
+        top.draw(in: NSRect(x: box.minX + inset, y: y + under.size().height + gap, width: width, height: top.size().height))
     }
 }
 
@@ -104,29 +63,64 @@ final class LedBlock: NSView {
     }
 }
 
-final class KeycodesView: NSView, NSTableViewDataSource, NSTableViewDelegate {
-    private var rows: [CustomKeycodeRow]
-    private let table = NSTableView()
-    private var modifiers: [Modifier: ThemedButton] = [:]
-    private let keycodeField = NSTextField()
-    private let nameField = NSTextField()
-    private let searchField = NSSearchField()
-    private let result = KeycodeResultView()
+/// One keycode's form: the create area (`.create`), or a keycode's popover (`.edit`).
+final class KeycodeForm: NSView {
+    enum Mode { case create, edit }
+    let mode: Mode
+    private let store: CustomKeycodeStore
+    /// Saves an entry under a name; a problem to show, or nil once saved.
+    var onSave: (String, [String: Any]) -> String? = { _, _ in nil }
+    var onDelete: (String) -> String? = { _ in nil }
+    var onCancel: () -> Void = {}
 
-    init(rows: [CustomKeycodeRow] = sampleCustomKeycodes) {
-        self.rows = rows
+    private var name = ""
+    private var kind: KeycodeKind = .combo
+    private var loadedKind: KeycodeKind? // an existing keycode's kind, as it was
+    private var mods: [String] = [] // the modifiers that are on, in the order they were turned on (left-hand ids)
+    private var rightHand = false
+    private var led: Any?
+    private var extras: [String: Any] = [:] // fields this form doesn't edit (term, holdMode), kept as they were
+
+    private let nameField = NSTextField()
+    private let detailField = NSTextField()
+    private let keyField = NSTextField()
+    private let holdField = NSTextField()
+    private let layerPopup = ThemedPopUpButton(frame: .zero, pullsDown: false)
+    private let opPopup = ThemedPopUpButton(frame: .zero, pullsDown: false)
+    private let kindPicker = ThemedSegmentedControl()
+    private let kindPopup = ThemedPopUpButton(frame: .zero, pullsDown: false)
+    private let rightBox = NSButton(checkboxWithTitle: "Right hand", target: nil, action: nil)
+    private let result = KeycodeResultView()
+    private let message = NSTextField(wrappingLabelWithString: "")
+    private let fieldsRow = NSStackView()
+    private let ledRow = NSStackView()
+    private let titleField = NSTextField(labelWithString: "")
+    private let saveButton = ThemedButton(title: "", target: nil, action: nil)
+    private var factoryButton: ThemedButton?
+    private var deleteButton: ThemedButton?
+    private var modButtons: [String: ThemedButton] = [:]
+    private var searchPopover: NSPopover?
+    private var keyWidth: NSLayoutConstraint?
+    private var built = false
+
+    init(mode: Mode, store: CustomKeycodeStore) {
+        self.mode = mode
+        self.store = store
         super.init(frame: .zero)
         build()
+        update()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    // MARK: the pieces
+    var firstField: NSView { mode == .create ? keyField : detailField }
 
-    private func label(_ text: String, secondary: Bool = false) -> NSTextField {
+    // MARK: the controls
+
+    private func label(_ text: String) -> NSTextField {
         let field = NSTextField(labelWithString: text)
         field.font = Theme.label
-        field.textColor = secondary ? Theme.secondaryText : Theme.text
+        field.textColor = Theme.text
         return field
     }
 
@@ -137,184 +131,707 @@ final class KeycodesView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         return field
     }
 
-    private func modifierButton(_ m: Modifier, on: Bool, height: CGFloat) -> ThemedButton {
-        let b = ThemedButton(title: m.title, target: nil, action: nil)
+    private func field(_ f: NSTextField, placeholder: String, width: CGFloat? = nil) {
+        f.font = Theme.field
+        f.placeholderString = placeholder
+        f.target = self
+        f.action = #selector(fieldChanged)
+        f.delegate = self
+        if let width { f.widthAnchor.constraint(equalToConstant: width).isActive = true }
+    }
+
+    private func modifierButton(_ m: KeycodeModifier) -> ThemedButton {
+        let b = ThemedButton(title: m.shown, target: self, action: #selector(modifierPressed(_:)))
         b.setButtonType(.pushOnPushOff)
-        b.bezelStyle = .rounded
-        b.controlSize = .large
-        b.state = on ? .on : .off
-        b.font = Theme.isPixel ? Theme.label : .systemFont(ofSize: 15, weight: on ? .semibold : .regular)
-        if !Theme.isPixel {
-            // lit when on: the accent colour with white text; off, a plain outlined cap (the 8-bit look inverts by itself)
-            b.isBordered = false
-            b.wantsLayer = true
-            b.layer?.cornerRadius = 8
-            b.layer?.borderWidth = on ? 0 : 1
-            b.layer?.borderColor = Theme.cgColor(Theme.line, in: b)
-            b.layer?.backgroundColor = Theme.cgColor(on ? Theme.accent : Theme.panelBackground, in: b)
-            b.attributedTitle = NSAttributedString(string: m.title, attributes: [
-                .font: b.font!, .foregroundColor: on ? NSColor.white : Theme.text])
-        }
+        b.identifier = NSUserInterfaceItemIdentifier(m.id)
         b.translatesAutoresizingMaskIntoConstraints = false
-        if !Theme.isPixel { b.heightAnchor.constraint(equalToConstant: height).isActive = true }
-        modifiers[m] = b
+        b.widthAnchor.constraint(equalToConstant: mode == .create ? 150 : 130).isActive = true
+        if !Theme.isPixel { b.heightAnchor.constraint(equalToConstant: mode == .create ? 44 : 34).isActive = true }
+        modButtons[m.id] = b
         return b
     }
 
-    private func kindPicker() -> ThemedSegmentedControl {
-        let kinds = ["Combination", "Mod-tap", "Layer-tap", "Layer", "One-shot", "Text", "Macro", "Tap / hold"]
-        let picker = ThemedSegmentedControl(labels: kinds, trackingMode: .selectOne, target: nil, action: nil)
-        picker.selectedSegment = 0
-        picker.font = Theme.control
-        return picker
+    /// The System look's toggles: lit (the accent colour, white text) when on, an outlined cap when off; the 8-bit
+    /// look's ThemedButton inverts by itself.
+    private func style(_ b: ThemedButton, on: Bool) {
+        b.state = on ? .on : .off
+        guard !Theme.isPixel else { return }
+        let font = NSFont.systemFont(ofSize: mode == .create ? 15 : 13, weight: on ? .semibold : .regular)
+        b.isBordered = false
+        b.wantsLayer = true
+        b.layer?.cornerRadius = 8
+        b.layer?.borderWidth = on ? 0 : 1
+        b.layer?.borderColor = Theme.cgColor(Theme.line, in: b)
+        b.layer?.backgroundColor = Theme.cgColor(on ? Theme.accent : Theme.panelBackground, in: b)
+        b.attributedTitle = NSAttributedString(string: b.title, attributes: [.font: font, .foregroundColor: on ? NSColor.white : Theme.text])
     }
 
-    private func ledRow() -> NSView {
-        // the default led: a few blocks and +, as the key editor's grid (the real one is SwatchGrid)
-        let names = ["TEAL", "BLUE", "PURPLE", "GREEN", "RED", "ORANGE", "GOLD", "PINK", "CYAN", "WHITE"]
-        var blocks: [NSView] = names.map { n in
-            let b = SwatchButton(look: .colour(Theme.qmkColour(n) ?? .gray))
-            b.isChosen = n == "TEAL"
+    private lazy var modGrid: NSView = {
+        let m = KeycodeModifier.left
+        let grid = NSGridView(views: [[modifierButton(m[0]), modifierButton(m[1])], [modifierButton(m[2]), modifierButton(m[3])]])
+        grid.rowSpacing = 8
+        grid.columnSpacing = 8
+        rightBox.target = self
+        rightBox.action = #selector(rightPressed)
+        rightBox.font = Theme.label
+        rightBox.toolTip = "The right-hand modifiers (QMK can't mix the hands in one mod-tap or one-shot)"
+        let stack = NSStackView(views: [grid, rightBox])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        return stack
+    }()
+
+    private lazy var searchButton: ThemedButton = {
+        let b = ThemedButton(title: "Search…", target: self, action: #selector(searchPressed))
+        b.toolTip = "Find a keycode: QMK's, and the custom ones"
+        return b
+    }()
+
+    private lazy var keyBox: NSStackView = {
+        keyField.setContentHuggingPriority(.init(1), for: .horizontal)
+        let row = NSStackView(views: [keyField, searchButton])
+        row.spacing = 8
+        row.alignment = .centerY
+        return row
+    }()
+
+    private func fillLedRow() {
+        ledRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        ledRow.spacing = 6
+        ledRow.addArrangedSubview(label("Default led"))
+        var choices: [(id: Any?, look: SwatchLook)] = [(nil, .transparent)]
+        for n in ["RED", "ORANGE", "GOLD", "YELLOW", "CHARTREUSE", "GREEN", "SPRINGGREEN", "CYAN", "AZURE", "BLUE", "PURPLE", "MAGENTA", "PINK", "WHITE"] {
+            choices.append((n, .colour(Theme.qmkColour(n) ?? .gray)))
+        }
+        for hs in CustomLedColours.all {
+            choices.append((hs, .colour(NSColor(hue: CGFloat(hs[0]) / 255, saturation: CGFloat(hs[1]) / 255, brightness: 1, alpha: 1))))
+        }
+        // one the keycode has that isn't offered above
+        if let led, !choices.contains(where: { Self.same($0.id, led) }) {
+            choices.append((led, .colour(CustomKeycode(name: "", entry: ["led": led]).ledColour ?? .gray)))
+        }
+        func block(_ b: SwatchButton) {
             b.translatesAutoresizingMaskIntoConstraints = false
-            b.widthAnchor.constraint(equalToConstant: 24).isActive = true
-            b.heightAnchor.constraint(equalToConstant: 24).isActive = true
-            return b
+            b.widthAnchor.constraint(equalToConstant: 22).isActive = true
+            b.heightAnchor.constraint(equalToConstant: 22).isActive = true
+            ledRow.addArrangedSubview(b)
+        }
+        for c in choices {
+            let b = SwatchButton(look: c.look)
+            b.isChosen = Self.same(c.id, led)
+            b.toolTip = c.id.map { "\($0)" } ?? "No default led: a key keeps its own"
+            b.onPress = { [weak self] in
+                self?.led = c.id
+                self?.fillLedRow()
+                self?.update()
+            }
+            block(b)
         }
         let plus = SwatchButton(look: nil)
-        plus.translatesAutoresizingMaskIntoConstraints = false
-        plus.widthAnchor.constraint(equalToConstant: 24).isActive = true
-        plus.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        blocks.append(plus)
-        let row = NSStackView(views: [label("Default led")] + blocks)
-        row.spacing = 6
+        plus.toolTip = "Custom…: any colour, on a wheel or as a hex code"
+        plus.onPress = { [weak self, weak plus] in
+            guard let self, let plus else { return }
+            self.customColour(plus)
+        }
+        block(plus)
+    }
+
+    private static func same(_ a: Any?, _ b: Any?) -> Bool {
+        switch (a, b) {
+        case (nil, nil): return true
+        case let (x as String, y as String): return x == y
+        case let (x as [Int], y as [Int]): return x == y
+        default: return false
+        }
+    }
+
+    private func customColour(_ anchor: NSView) {
+        let start = (led as? [Int]).map { ($0[0], $0[1]) } ?? (0, 255)
+        let picker = ColourPicker(hue: start.0, sat: start.1)
+        let p = NSPopover()
+        p.behavior = .transient
+        p.contentViewController = picker
+        picker.popover = p
+        picker.done = { [weak self] h, s in
+            CustomLedColours.add(hue: h, sat: s)
+            self?.led = [h, s]
+            self?.fillLedRow()
+            self?.update()
+        }
+        p.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+    }
+
+    private func build() {
+        field(nameField, placeholder: "NAME", width: 200)
+        field(detailField, placeholder: "What it's for (optional)", width: mode == .create ? 240 : 320)
+        field(keyField, placeholder: "Keycode")
+        field(holdField, placeholder: "Held: a keycode", width: 220)
+        keyField.font = Theme.isPixel ? NSFont(name: "VT323", size: mode == .create ? 40 : 28) : .systemFont(ofSize: mode == .create ? 30 : 20, weight: .medium)
+        for p in [layerPopup, opPopup, kindPopup] {
+            p.font = Theme.control
+            p.target = self
+        }
+        layerPopup.action = #selector(fieldChanged)
+        opPopup.action = #selector(fieldChanged)
+        opPopup.addItems(withTitles: keycodeLayerOps.map { "\($0.op): \($0.does)" })
+        kindPicker.segmentCount = KeycodeKind.creatable.count
+        for (i, k) in KeycodeKind.creatable.enumerated() { kindPicker.setLabel(k.title, forSegment: i) }
+        kindPicker.trackingMode = .selectOne
+        kindPicker.font = Theme.control
+        kindPicker.target = self
+        kindPicker.action = #selector(kindPicked(_:))
+        kindPopup.addItems(withTitles: KeycodeKind.creatable.map(\.title))
+        kindPopup.action = #selector(kindPicked(_:))
+        message.font = Theme.label
+        message.textColor = Theme.secondaryText
+        result.tall = mode == .create ? 110 : 76
+        fieldsRow.spacing = 20
+        fieldsRow.alignment = .centerY
+        saveButton.title = mode == .create ? "Add Keycode" : "Save"
+        saveButton.target = self
+        saveButton.action = #selector(savePressed)
+        saveButton.keyEquivalent = "\r"
+        titleField.font = Theme.heading
+        fillLedRow()
+
+        let rows: [NSView]
+        switch mode {
+        case .create:
+            let head = NSStackView(views: [heading("Create"), kindPicker])
+            head.spacing = 16
+            let foot = NSStackView(views: [label("Name"), nameField, label("Description"), detailField, ledRow, NSView(), saveButton])
+            foot.spacing = 10
+            rows = [head, fieldsRow, result, message, foot]
+        case .edit:
+            let head = NSStackView(views: [titleField, NSView(), label("Kind"), kindPopup])
+            head.spacing = 10
+            let describe = NSStackView(views: [label("Description"), detailField])
+            describe.spacing = 10
+            let delete = ThemedButton(title: "Delete", target: self, action: #selector(deletePressed))
+            let factory = ThemedButton(title: "Use Factory", target: self, action: #selector(factoryPressed))
+            deleteButton = delete
+            factoryButton = factory
+            let cancel = ThemedButton(title: "Cancel", target: self, action: #selector(cancelPressed))
+            cancel.keyEquivalent = "\u{1b}"
+            let buttons = NSStackView(views: [delete, factory, NSView(), cancel, saveButton])
+            buttons.spacing = 8
+            rows = [head, fieldsRow, result, message, describe, ledRow, buttons]
+        }
+        let stack = NSStackView(views: rows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = mode == .create ? 14 : 12
+        for v in rows { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        built = true
+        layoutFields()
+    }
+
+    /// The kind's own fields, in the row under the kind.
+    private func layoutFields() {
+        guard built else { return }
+        fieldsRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        searchButton.isHidden = false
+        var views: [NSView]
+        switch kind {
+        case .combo:
+            keyField.placeholderString = "Keycode"
+            views = [modGrid, keyBox]
+        case .modTap:
+            keyField.placeholderString = "Tapped: a keycode"
+            views = [modGrid, keyBox]
+        case .oneShot:
+            let note = label("The next key pressed gets these modifiers.")
+            note.textColor = Theme.secondaryText
+            views = [modGrid, note]
+        case .layerTap:
+            keyField.placeholderString = "Tapped: a keycode"
+            views = [labelled("Held", layerPopup), keyBox]
+        case .layer:
+            views = [labelled("Layer", layerPopup), labelled("Key", opPopup)]
+        case .alias:
+            keyField.placeholderString = "Any QMK keycode"
+            views = [keyBox]
+        case .text:
+            keyField.placeholderString = "Text to type"
+            searchButton.isHidden = true
+            views = [keyBox]
+        case .macro:
+            keyField.placeholderString = "Tapped: a keycode"
+            views = [keyBox]
+        case .tapHold:
+            keyField.placeholderString = "Tapped: a keycode"
+            views = [keyBox, labelled("Held", holdField)]
+        case .action, .qmk:
+            views = []
+        }
+        views.forEach(fieldsRow.addArrangedSubview)
+        fieldsRow.isHidden = views.isEmpty
+        keyWidth?.isActive = false
+        if views.contains(where: { $0 === keyBox }) {
+            keyWidth = keyBox.widthAnchor.constraint(greaterThanOrEqualToConstant: mode == .create ? 420 : 300)
+            keyWidth?.isActive = true
+        }
+        let selected = layerPopup.titleOfSelectedItem
+        layerPopup.removeAllItems()
+        layerPopup.addItems(withTitles: store.layerNames.filter { $0 != "_APP" })
+        if let selected { layerPopup.selectItem(withTitle: selected) }
+    }
+
+    private func labelled(_ title: String, _ control: NSView) -> NSView {
+        let row = NSStackView(views: [label(title), control])
+        row.spacing = 8
         return row
     }
 
-    private func listView() -> NSView {
-        searchField.placeholderString = "Search \(rows.count) keycodes"
-        searchField.font = Theme.field
-        let column = NSTableColumn(identifier: .init("row"))
-        table.addTableColumn(column)
+    // MARK: the values
+
+    /// Fills the form from a keycode: an existing one in a popover, or a draft in the create area.
+    func load(_ k: CustomKeycode) {
+        name = k.name
+        kind = k.kind ?? .combo
+        loadedKind = mode == .edit ? k.kind : nil
+        let ids = k.entry["mods"] as? [String] ?? []
+        rightHand = ids.contains { $0.hasPrefix("r") }
+        mods = ids.map { $0.hasPrefix("r") ? String($0.dropFirst()) : $0 }
+        led = k.led
+        let managed: Set<String> = ["kind", "mods", "key", "tap", "hold", "layer", "op", "keycode", "text", "detail", "led"]
+        extras = k.entry.filter { !managed.contains($0.key) }
+        nameField.stringValue = k.name
+        detailField.stringValue = k.detail ?? ""
+        switch kind {
+        case .combo: keyField.stringValue = k.text("key")
+        case .modTap, .layerTap, .tapHold: keyField.stringValue = k.text("tap")
+        case .alias: keyField.stringValue = k.text("keycode")
+        case .text: keyField.stringValue = k.entry["text"] as? String ?? ""
+        case .macro: keyField.stringValue = (k.entry["steps"] as? [[String: Any]])?.first?["tap"] as? String ?? ""
+        default: keyField.stringValue = ""
+        }
+        holdField.stringValue = k.text("hold")
+        layoutFields()
+        if !k.text("layer").isEmpty { layerPopup.selectItem(withTitle: k.text("layer")) }
+        if let i = keycodeLayerOps.firstIndex(where: { $0.op == k.text("op") }) { opPopup.selectItem(at: i) }
+        titleField.stringValue = mode == .edit ? (Theme.isPixel ? k.name : "Edit \(k.name)") : ""
+        fillLedRow()
+        update()
+    }
+
+    /// Empties the create area for the next keycode, keeping the kind.
+    func clear() {
+        load(CustomKeycode(name: "", entry: ["kind": kind.rawValue]))
+    }
+
+    private var modIds: [String] { mods.map { rightHand ? "r" + $0 : $0 } }
+
+    /// The entry as layers.json will have it.
+    var entry: [String: Any] {
+        var e = extras
+        e["kind"] = kind.rawValue
+        let key = keyField.stringValue.trimmingCharacters(in: .whitespaces)
+        let layer = layerPopup.titleOfSelectedItem ?? ""
+        switch kind {
+        case .combo: e["mods"] = modIds; e["key"] = key
+        case .modTap: e["mods"] = modIds; e["tap"] = key
+        case .oneShot: e["mods"] = modIds
+        case .layerTap: e["layer"] = layer; e["tap"] = key
+        case .layer: e["op"] = keycodeLayerOps[max(0, opPopup.indexOfSelectedItem)].op; e["layer"] = layer
+        case .alias: e["keycode"] = key
+        case .text: e["text"] = keyField.stringValue
+        case .macro: e["steps"] = key.isEmpty ? (extras["steps"] ?? []) : [["tap": key]]
+        case .tapHold: e["tap"] = key; e["hold"] = holdField.stringValue.trimmingCharacters(in: .whitespaces)
+        case .action, .qmk: break
+        }
+        let detail = detailField.stringValue.trimmingCharacters(in: .whitespaces)
+        if !detail.isEmpty { e["detail"] = detail }
+        if let led { e["led"] = led }
+        return e
+    }
+
+    private var currentName: String {
+        mode == .create ? nameField.stringValue.trimmingCharacters(in: .whitespaces) : name
+    }
+
+    /// Why it can't be saved yet, or nil.
+    private var problem: String? {
+        let k = CustomKeycode(name: currentName, entry: entry)
+        if mode == .create {
+            if currentName.isEmpty { return "Name it to add it." }
+            if let p = store.nameProblem(currentName, kind: kind) { return p }
+            if store.keycode(currentName) != nil { return "\(currentName) is a keycode already: click it in the list to change it." }
+        }
+        if kind.isBehaviour && loadedKind != kind {
+            return "\(kind.title) keycodes run on the keyboard, which needs firmware that has them (custom-keycodes.md, phase 2): not yet."
+        }
+        do {
+            if let expr = try k.expression() { _ = try store.value(of: expr, custom: store.keyboardNumbers) }
+        } catch let e as KeycodeError {
+            return e.message
+        } catch {
+            return "\(error)"
+        }
+        return nil
+    }
+
+    private func update() {
+        guard built else { return }
+        let k = CustomKeycode(name: currentName, entry: entry)
+        result.words = k.words
+        let expr = (try? k.expression()) ?? nil
+        let shownName = currentName.isEmpty ? "NAME" : currentName
+        switch kind {
+        case .action: result.expression = "\(shownName): the keyboard's own"
+        case .qmk: result.expression = "\(shownName): its default led"
+        default: result.expression = expr.map { "\(shownName) = \($0)" } ?? (kind.isBehaviour ? "\(shownName): runs on the keyboard" : "\(shownName) = …")
+        }
+        result.led = k.ledColour
+        for m in KeycodeModifier.left {
+            if let b = modButtons[m.id] { style(b, on: mods.contains(m.id)) }
+        }
+        rightBox.state = rightHand ? .on : .off
+        let p = problem
+        let behaviourNote = "Kept in layers.json; the keyboard runs it once its firmware has custom keycodes (phase 2)."
+        message.stringValue = p ?? (kind.isBehaviour ? behaviourNote : "")
+        message.textColor = p == nil ? Theme.secondaryText : Theme.problem
+        saveButton.isEnabled = p == nil
+        kindPicker.selectedSegment = KeycodeKind.creatable.firstIndex(of: kind) ?? -1
+        kindPopup.isEnabled = kind != .action && kind != .qmk
+        if let i = KeycodeKind.creatable.firstIndex(of: kind) { kindPopup.selectItem(at: i) }
+        factoryButton?.isEnabled = store.factoryEntry(name) != nil && store.isChanged(name)
+        deleteButton?.isEnabled = store.keycode(name) != nil
+    }
+
+    // MARK: actions
+
+    @objc private func fieldChanged() { update() }
+
+    @objc private func modifierPressed(_ sender: ThemedButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        if let i = mods.firstIndex(of: id) { mods.remove(at: i) } else { mods.append(id) }
+        update()
+    }
+
+    @objc private func rightPressed() {
+        rightHand = rightBox.state == .on
+        update()
+    }
+
+    @objc private func kindPicked(_ sender: NSControl) {
+        let i = sender === kindPicker ? kindPicker.selectedSegment : kindPopup.indexOfSelectedItem
+        guard i >= 0, i < KeycodeKind.creatable.count else { return }
+        kind = KeycodeKind.creatable[i]
+        layoutFields()
+        update()
+    }
+
+    @objc private func savePressed() {
+        guard problem == nil else { return update() }
+        if let p = onSave(currentName, entry) {
+            message.stringValue = p
+            message.textColor = Theme.problem
+        }
+    }
+
+    @objc private func deletePressed() {
+        if let p = onDelete(name) {
+            message.stringValue = p
+            message.textColor = Theme.problem
+        }
+    }
+
+    @objc private func factoryPressed() {
+        guard let f = store.factoryEntry(name) else { return }
+        load(CustomKeycode(name: name, entry: f))
+    }
+
+    @objc private func cancelPressed() { onCancel() }
+
+    /// The key editor's search, in a popover under the keycode field: the custom keycodes and QMK's.
+    @objc private func searchPressed() {
+        searchPopover?.close()
+        let entry = KeycodeEntry()
+        entry.placeholder = "Search keycodes"
+        let me = currentName
+        entry.candidates = store.candidates().filter { $0.keycode != me } + qmkKeycodeSections.flatMap { section in
+            section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description, group: "QMK keycodes") }
+        }
+        entry.check = { [weak self] text in
+            guard let self else { return nil }
+            do { _ = try self.store.value(of: text, custom: self.store.keyboardNumbers) } catch let e as KeycodeError { return e.message } catch {}
+            return nil
+        }
+        let holder = NSViewController()
+        holder.view = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 300))
+        holder.addChild(entry)
+        entry.view.translatesAutoresizingMaskIntoConstraints = false
+        holder.view.addSubview(entry.view)
+        NSLayoutConstraint.activate([
+            entry.view.leadingAnchor.constraint(equalTo: holder.view.leadingAnchor, constant: 12),
+            entry.view.trailingAnchor.constraint(equalTo: holder.view.trailingAnchor, constant: -12),
+            entry.view.topAnchor.constraint(equalTo: holder.view.topAnchor, constant: 12),
+        ])
+        let p = NSPopover()
+        p.behavior = .transient
+        p.contentViewController = holder
+        entry.done = { [weak self, weak p] text in
+            self?.keyField.stringValue = text
+            p?.close()
+            self?.update()
+        }
+        entry.refresh()
+        searchPopover = p
+        p.show(relativeTo: searchButton.bounds, of: searchButton, preferredEdge: .maxY)
+        entry.view.window?.makeFirstResponder(entry.field)
+    }
+}
+
+extension KeycodeForm: NSTextFieldDelegate {
+    func controlTextDidChange(_ obj: Notification) { update() }
+}
+
+/// The tab.
+final class KeycodesPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    let view = NSView()
+    let undoManager = UndoManager()
+    private let store: CustomKeycodeStore
+    private var create: KeycodeForm!
+    private let table = NSTableView()
+    private let searchField = NSSearchField()
+    private var shown: [CustomKeycode] = []
+    private var editPopover: NSPopover?
+    private var observers: [NSObjectProtocol] = []
+
+    init(store: CustomKeycodeStore = .shared) {
+        self.store = store
+        super.init()
+        store.reloadIfChanged()
+        table.addTableColumn(NSTableColumn(identifier: .init("row")))
         table.headerView = nil
-        table.rowHeight = Theme.isPixel ? 30 : 28
         table.intercellSpacing = NSSize(width: 0, height: 2)
         table.dataSource = self
         table.delegate = self
+        table.target = self
+        table.action = #selector(clicked)
+        searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(searched)
+        build()
+        observers.append(NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in self?.build() })
+        observers.append(NotificationCenter.default.addObserver(forName: CustomKeycodeStore.didChange, object: nil, queue: .main) { [weak self] _ in
+            self?.reloadList()
+        })
+    }
+
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+
+    var firstResponder: NSView? { create.firstField }
+
+    func willShow() {
+        if store.reloadIfChanged() { reloadList() }
+    }
+
+    func windowDidBecomeKey() {
+        if store.reloadIfChanged() { reloadList() }
+    }
+
+    func handleShortcut(_ event: NSEvent) -> Bool {
+        // ⌘F: the list's search
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.charactersIgnoringModifiers == "f" {
+            view.window?.makeFirstResponder(searchField)
+            return true
+        }
+        return false
+    }
+
+    /// The create area filled with a draft (the renders).
+    func draft(_ k: CustomKeycode) { create.load(k) }
+
+    private func build() {
+        view.subviews.forEach { $0.removeFromSuperview() }
+        create = KeycodeForm(mode: .create, store: store)
+        create.onSave = { [weak self] name, entry in
+            guard let self else { return nil }
+            if let p = self.apply(name, entry, action: "Add \(name)") { return p }
+            self.create.clear()
+            self.select(name)
+            return nil
+        }
+        create.clear()
+        searchField.font = Theme.field
+        table.rowHeight = Theme.isPixel ? 30 : 28
         table.usesAlternatingRowBackgroundColors = !Theme.isPixel
         table.backgroundColor = Theme.isPixel ? Theme.panelBackground : .controlBackgroundColor
-        table.selectRowIndexes([0], byExtendingSelection: false)
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         scroll.borderType = .lineBorder
-        let top = NSStackView(views: [heading("Keycodes"), searchField])
+        let heading = NSTextField(labelWithString: Theme.isPixel ? "KEYCODES" : "Keycodes")
+        heading.font = Theme.heading
+        let top = NSStackView(views: [heading, searchField])
         top.spacing = 12
         searchField.setContentHuggingPriority(.init(1), for: .horizontal)
-        let stack = NSStackView(views: [top, scroll])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        for v in [top, scroll] { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
-        scroll.setContentHuggingPriority(.init(1), for: .vertical)
-        return stack
-    }
-
-    private func fillCreateArea() {
-        keycodeField.stringValue = "KC_C"
-        nameField.stringValue = "COPY_PATH"
-        for f in [keycodeField, nameField] { f.font = Theme.field }
-        result.words = "⇧ Shift + ⌥ Option + KC_C"
-        result.expression = "COPY_PATH = LSFT(LALT(KC_C))"
-        result.led = Theme.qmkColour("TEAL")
-    }
-
-    // MARK: the layout
-
-    private func build() {
-        fillCreateArea()
-        let add = ThemedButton(title: "Add Keycode", target: nil, action: nil)
-        add.isPrimary = true
-        add.keyEquivalent = "\r"
-        let content = buildCreateAndList(add: add)
-        content.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(content)
-        let inset = Theme.paneInset
-        NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
-            content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
-            content.topAnchor.constraint(equalTo: topAnchor, constant: inset),
-            content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -inset),
-        ])
-    }
-
-    /// The sketch: the four modifiers in a 2 × 2 block, the keycode beside them, big; the result across under both;
-    /// then the list across the whole tab.
-    private func buildCreateAndList(add: ThemedButton) -> NSView {
-        let on: Set<Modifier> = [.shift, .option]
-        let grid = NSGridView(views: [
-            [modifierButton(.command, on: on.contains(.command), height: 44), modifierButton(.shift, on: on.contains(.shift), height: 44)],
-            [modifierButton(.control, on: on.contains(.control), height: 44), modifierButton(.option, on: on.contains(.option), height: 44)],
-        ])
-        grid.rowSpacing = 8
-        grid.columnSpacing = 8
-        for b in modifiers.values { b.widthAnchor.constraint(equalToConstant: 150).isActive = true }
-        keycodeField.font = Theme.isPixel ? NSFont(name: "VT323", size: 40) : .systemFont(ofSize: 30, weight: .medium)
-        keycodeField.placeholderString = "Keycode"
-        keycodeField.setContentHuggingPriority(.init(1), for: .horizontal)
-        let top = NSStackView(views: [grid, keycodeField])
-        top.spacing = 20
-        top.alignment = .centerY
-        result.tall = 110
-        let nameRow = NSStackView(views: [label("Name"), nameField, ledRow(), NSView(), add])
-        nameRow.spacing = 10
-        nameField.widthAnchor.constraint(equalToConstant: 200).isActive = true
-        let kindRow = NSStackView(views: [heading("Create"), kindPicker()])
-        kindRow.spacing = 16
         let line = NSBox()
         line.boxType = .separator
-        let list = listView()
-        let stack = NSStackView(views: [kindRow, top, result, nameRow, line, list])
+        let stack = NSStackView(views: [create, line, top, scroll])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
-        stack.setCustomSpacing(22, after: nameRow)
-        for v in [top, result, nameRow, line, list] { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
-        list.setContentHuggingPriority(.init(1), for: .vertical)
-        return stack
+        stack.setCustomSpacing(22, after: create)
+        for v in [create!, line, top, scroll] { v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        scroll.setContentHuggingPriority(.init(1), for: .vertical)
+        let inner = NSView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        inner.addSubview(stack)
+        let inset = Theme.paneInset
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: inner.leadingAnchor, constant: inset),
+            stack.trailingAnchor.constraint(equalTo: inner.trailingAnchor, constant: -inset),
+            stack.topAnchor.constraint(equalTo: inner.topAnchor, constant: inset),
+            stack.bottomAnchor.constraint(equalTo: inner.bottomAnchor, constant: -inset),
+        ])
+        let background = ThemedBackground(inner)
+        background.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(background)
+        NSLayoutConstraint.activate([
+            background.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            background.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            background.topAnchor.constraint(equalTo: view.topAnchor),
+            background.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        reloadList()
+    }
+
+    // MARK: saving
+
+    /// Writes one keycode (nil deletes it), undoably. A problem to show, or nil.
+    private func apply(_ name: String, _ entry: [String: Any]?, action: String) -> String? {
+        let old = store.keycodes[name]
+        do { try store.set(name, entry) } catch let e as KeycodeError { return e.message } catch { return "\(error)" }
+        undoManager.registerUndo(withTarget: self) { page in _ = page.apply(name, old, action: action) }
+        undoManager.setActionName(action)
+        return nil
     }
 
     // MARK: the list
 
-    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    private func reloadList() {
+        let query = searchField.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
+        let all = store.all
+        if query.isEmpty {
+            shown = all
+        } else {
+            let ranked: [(CustomKeycode, Int)] = all.compactMap { k in
+                let c = KeycodeCandidate(keycode: k.name, title: k.name, detail: "\(k.words) \(k.detail ?? "") \(k.kind?.title ?? "")")
+                return c.rank(query).map { (k, $0) }
+            }
+            shown = ranked.sorted { $0.1 != $1.1 ? $0.1 < $1.1 : $0.0.name < $1.0.name }.map(\.0)
+        }
+        table.reloadData()
+        searchField.placeholderString = store.problem ?? "Search \(all.count) keycodes"
+    }
+
+    private func select(_ name: String) {
+        if let i = shown.firstIndex(where: { $0.name == name }) {
+            table.selectRowIndexes([i], byExtendingSelection: false)
+            table.scrollRowToVisible(i)
+        }
+    }
+
+    @objc private func searched() { reloadList() }
+    func controlTextDidChange(_ obj: Notification) { reloadList() }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let r = rows[row]
+        let k = shown[row]
+        let action = k.kind == .action
         let block = LedBlock()
-        block.colour = r.led
-        let name = NSTextField(labelWithString: r.name)
+        block.colour = k.ledColour
+        let name = NSTextField(labelWithString: k.name)
         name.font = Theme.isPixel ? Theme.label : .monospacedSystemFont(ofSize: 13, weight: .semibold)
-        name.textColor = r.origin == .action ? Theme.secondaryText : Theme.text
+        name.textColor = action ? Theme.secondaryText : Theme.text
         name.translatesAutoresizingMaskIntoConstraints = false
-        name.widthAnchor.constraint(equalToConstant: 140).isActive = true
-        let does = label(r.does, secondary: r.origin == .action)
+        name.widthAnchor.constraint(equalToConstant: 150).isActive = true
+        let changed = store.isChanged(k.name)
+        let dot = NSTextField(labelWithString: changed ? "●" : "")
+        dot.font = Theme.small
+        dot.textColor = Theme.accent
+        dot.toolTip = changed ? (store.factoryEntry(k.name) == nil ? "yours: not in the factory keycodes" : "changed from the factory's") : nil
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        let does = NSTextField(labelWithString: k.words)
+        does.font = Theme.label
+        does.textColor = action ? Theme.secondaryText : Theme.text
         does.lineBreakMode = .byTruncatingTail
         does.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         does.setContentHuggingPriority(.init(1), for: .horizontal)
-        let kind = NSTextField(labelWithString: r.kind.uppercased())
-        kind.font = Theme.tag
-        kind.textColor = Theme.secondaryText
-        kind.alignment = .right
-        kind.translatesAutoresizingMaskIntoConstraints = false
-        kind.widthAnchor.constraint(equalToConstant: 120).isActive = true
-        let dot = NSTextField(labelWithString: r.changed ? "●" : "")
-        dot.font = Theme.small
-        dot.textColor = Theme.accent
-        dot.toolTip = r.changed ? "changed from the factory's" : nil
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        dot.widthAnchor.constraint(equalToConstant: 14).isActive = true
-        let stack = NSStackView(views: [block, name, dot, does, kind])
+        let detail = NSTextField(labelWithString: action ? "" : k.detail ?? "")
+        detail.font = Theme.small
+        detail.textColor = Theme.secondaryText
+        detail.lineBreakMode = .byTruncatingTail
+        detail.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        let tag = NSTextField(labelWithString: (k.kind?.title ?? "?").uppercased())
+        tag.font = Theme.tag
+        tag.textColor = Theme.secondaryText
+        tag.alignment = .right
+        tag.translatesAutoresizingMaskIntoConstraints = false
+        tag.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        let stack = NSStackView(views: [block, name, dot, does, detail, tag])
         stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
         return stack
+    }
+
+    /// A click opens the keycode's form in a popover.
+    @objc private func clicked() {
+        let row = table.clickedRow
+        guard row >= 0, row < shown.count else { return }
+        open(shown[row], at: table.rect(ofRow: row))
+    }
+
+    private func open(_ k: CustomKeycode, at rect: NSRect) {
+        editPopover?.close()
+        let form = KeycodeForm(mode: .edit, store: store)
+        form.load(k)
+        let p = NSPopover()
+        p.behavior = .transient
+        form.onCancel = { [weak p] in p?.close() }
+        form.onSave = { [weak self, weak p] name, entry in
+            guard let self else { return nil }
+            if let problem = self.apply(name, entry, action: "Change \(name)") { return problem }
+            p?.close()
+            return nil
+        }
+        form.onDelete = { [weak self, weak p] name in
+            guard let self else { return nil }
+            let uses = self.store.uses(name)
+            if !uses.isEmpty { return "\(name) is used on \(uses.joined(separator: ", ")): change those first." }
+            if let problem = self.apply(name, nil, action: "Delete \(name)") { return problem }
+            p?.close()
+            return nil
+        }
+        let holder = NSViewController()
+        let width: CGFloat = Theme.isPixel ? 780 : 720
+        holder.view = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 10))
+        form.translatesAutoresizingMaskIntoConstraints = false
+        holder.view.addSubview(form)
+        NSLayoutConstraint.activate([
+            form.leadingAnchor.constraint(equalTo: holder.view.leadingAnchor, constant: 16),
+            form.trailingAnchor.constraint(equalTo: holder.view.trailingAnchor, constant: -16),
+            form.topAnchor.constraint(equalTo: holder.view.topAnchor, constant: 16),
+            form.bottomAnchor.constraint(equalTo: holder.view.bottomAnchor, constant: -16),
+            holder.view.widthAnchor.constraint(equalToConstant: width),
+        ])
+        p.contentViewController = holder
+        editPopover = p
+        p.show(relativeTo: rect, of: table, preferredEdge: .maxY)
+        holder.view.window?.makeFirstResponder(form.firstField)
     }
 }

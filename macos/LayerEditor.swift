@@ -87,7 +87,16 @@ final class LayerEditController: NSObject, KeyEditorSource {
 
     private func setValue(_ value: String, row: Int) {
         guard let (layer, target, name) = current else { return }
-        change(layer, "Change \(name)") { l in Self.put(key: value, row: row, target: target, in: &l) }
+        // a custom keycode's default led comes with it onto a key, a dpad button or a pedal (custom-keycodes.md:
+        // copied once, not followed), in the same change; an encoder's three colours stay as they are
+        var led: String? = nil
+        let isEncoder: Bool
+        if case .encoder = target { isEncoder = true } else { isEncoder = false }
+        if !isEncoder, let found = CustomKeycodeStore.shared.led(for: value) { led = BaseLayers.ledCell(found) }
+        change(layer, "Change \(name)") { l in
+            Self.put(key: value, row: row, target: target, in: &l)
+            if let led { Self.put(led: led, row: 0, target: target, in: &l) }
+        }
     }
 
     private static func put(key value: String, row: Int, target: BoardTarget, in l: inout BaseLayer) {
@@ -240,7 +249,11 @@ final class LayerEditController: NSObject, KeyEditorSource {
                                          group: "Layer keys"))
         }
         let own = isPedal ? "The pedals' own" : "The keymap's own"
-        list += (isPedal ? pedalKeymap : keymap).entries.map { KeycodeCandidate(keycode: $0.name, title: $0.name, detail: $0.detail, group: own) }
+        let store = CustomKeycodeStore.shared
+        store.reloadIfChanged()
+        if !isPedal { list += store.candidates() }
+        list += (isPedal ? pedalKeymap : keymap).entries.filter { isPedal || store.keycode($0.name) == nil }
+            .map { KeycodeCandidate(keycode: $0.name, title: $0.name, detail: $0.detail, group: own) }
         list += qmkKeycodeSections.flatMap { section in
             section.entries.map { KeycodeCandidate(keycode: $0.keycode, title: $0.keycode, detail: $0.description, group: "QMK keycodes") }
         }

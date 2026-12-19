@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let mainWindow: MainWindow
     private let hostPage: HostPage
     private let flashPage: FlashPage
+    private let keycodesPage: KeycodesPage
     private let firmware: FirmwareMonitor
     private var statusItem: NSStatusItem!
     private let badgeView = NSImageView() // over the button, so the logo can stay a template image
@@ -34,7 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         flashPage = FlashPage(configPath: config)
         firmware = FirmwareMonitor(configPath: config)
         flashPage.hostRunning = { if case .running = supervisor.state { return true } else { return false } }
-        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .flash: flashPage, .backup: backupWindow, .host: hostPage, .logs: logWindow,
+        keycodesPage = KeycodesPage()
+        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .keycodes: keycodesPage, .flash: flashPage, .backup: backupWindow, .host: hostPage, .logs: logWindow,
                                         .config: configWindow, .settings: settingsWindow])
         super.init()
         let main = mainWindow

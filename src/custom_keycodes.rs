@@ -8,9 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
-/// The kinds, as layers.json writes them.
-pub const KINDS: [&str; 11] = ["combo", "modTap", "layerTap", "layer", "oneShot", "alias", "text", "macro", "tapHold", "action", "qmk"];
-
 /// The layer keys a `layer` entry can be.
 pub const LAYER_OPS: [&str; 6] = ["MO", "TG", "TO", "TT", "DF", "OSL"];
 

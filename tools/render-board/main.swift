@@ -128,10 +128,18 @@ func render(fixtures: URL, out: URL) {
                 png(base, size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-base-\(name)-\(suffix)"))
             }
             count += 5
-            // the Keycodes tab (KeycodesPage.swift), at the window's usual size
-            png(KeycodesView(), size: NSSize(width: 1400, height: 900), appearance: appearance,
-                to: out.appendingPathComponent("keycodes-\(suffix)"))
-            count += 1
+            // the Keycodes tab (KeycodesPage.swift) on the fixture's keycodes, a draft in the create area, at the
+            // window's usual size; and a keycode's edit form as its popover shows it
+            let store = CustomKeycodeStore()
+            store.fixedFile = fixtures.appendingPathComponent("layers.json")
+            let page = KeycodesPage(store: store)
+            page.draft(CustomKeycode(name: "COPY_PATH", entry: ["kind": "combo", "mods": ["shift", "option"], "key": "KC_C", "led": "CYAN",
+                                                                "detail": "copy the file's path"]))
+            png(page.view, size: NSSize(width: 1400, height: 900), appearance: appearance, to: out.appendingPathComponent("keycodes-\(suffix)"))
+            let form = KeycodeForm(mode: .edit, store: store)
+            if let k = store.keycode("HOME_J") { form.load(k) }
+            png(form, size: NSSize(width: 720, height: 430), appearance: appearance, to: out.appendingPathComponent("keycodes-edit-\(suffix)"))
+            count += 2
         }
     }
     print("rendered \(count) images to \(out.path)")
