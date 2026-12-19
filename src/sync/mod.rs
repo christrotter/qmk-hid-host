@@ -889,7 +889,8 @@ impl Worker {
         Ok(())
     }
 
-    // a new factory file merged into the keyboard's layers.json, the current file winning (layer_file::factory_merge).
+    // a new factory file merged into the keyboard's layers.json, the current file winning (layer_file::factory_merge),
+    // when it has to be (layer_file::factory_merges: firmware from before templates, or other layers).
     // When this Mac's copy is the keyboard's, both get the result; otherwise only the keyboard, and the sync merges it
     // with this Mac's copy
     fn merge_factory(&mut self, old: Option<Vec<u8>>, new: Vec<u8>) -> Result<(), Error> {
@@ -903,6 +904,13 @@ impl Worker {
             tracing::warn!("layers: the keyboard's {LAYERS_FILE} isn't json; the new factory file isn't merged into it");
             return Ok(());
         };
+        if !layer_file::factory_merges(&current, &new) {
+            // a template's image with the board's layers: the board stays on its version until Settings' Upgrade
+            self.layers.not_taken.clear();
+            let version = new.get(layer_file::TEMPLATE).and_then(|t| t.get("version")).and_then(|v| v.as_str()).unwrap_or("?");
+            tracing::info!("layers: a new factory file (template {version}); the board keeps its own version: Upgrade in Settings takes it");
+            return Ok(());
+        }
         let m = layer_file::factory_merge(old.as_deref().and_then(parse).as_ref(), &current, &new);
         self.layers.not_taken = m.not_taken.clone();
         if !m.left_out.is_empty() {

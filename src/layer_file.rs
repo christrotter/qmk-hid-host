@@ -410,6 +410,15 @@ pub fn factory_merge(old: Option<&Value>, current: &Value, new: &Value) -> Facto
     FactoryMerge { doc, not_taken, left_out }
 }
 
+/// Whether a new factory file is merged into the board on its own (the firmware's board-templates.md, phase 4): from
+/// firmware built from a template, a flash changes only the firmware, and Settings' Upgrade is how the board takes a
+/// new version; except when the layers differ (a major version, which the firmware's layers have to match), or the
+/// file names no template (firmware from before templates), when it's merged as before.
+pub fn factory_merges(current: &Value, new: &Value) -> bool {
+    let names = |d: &Value| layer_list(d).iter().map(|l| layer_name(l).to_string()).collect::<Vec<_>>();
+    new.get(TEMPLATE).is_none() || names(current) != names(new)
+}
+
 /// The old layers overlay (layers-overlay.json) applied to a layers.json, for the migration: its cells set in it, a
 /// led `[h, s, "NAME"]` by its name, `[h, s]` by the colour name with that value, or as `[h, s]` when no name has it
 /// (gen-layers.py takes a led `[h, s]`). A cell that can't be written in layers.json's terms (a layer it doesn't
@@ -675,6 +684,17 @@ mod tests {
         // no old factory file: every current cell kept
         let m = factory_merge(None, &current, &new);
         assert_eq!(cells(&m.doc)["_QWERTY.keys.0.0"], json!("KC_A"));
+    }
+
+    #[test]
+    fn a_template_factory_file_merges_only_for_new_layers() {
+        let old = doc();
+        let mut new = set(&old, &[("_QWERTY.keys.0.0", "KC_1")]);
+        assert!(factory_merges(&old, &new), "no template: merged as before");
+        new["template"] = json!({ "id": "arcboard-mk22", "version": "1.1.0" });
+        assert!(!factory_merges(&old, &new), "a template's, the same layers: the board stays on its version");
+        new["layers"].as_array_mut().unwrap().push(layer("_NEW", "KC_Z", "RED"));
+        assert!(factory_merges(&old, &new), "other layers: merged, the firmware's layers are these");
     }
 
     #[test]

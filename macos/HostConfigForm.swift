@@ -33,9 +33,14 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         let name: NSTextField
         let productId: NSTextField
         let remove: ThemedButton
-        /// The device's other keys in the file, kept as they are.
-        let extra: [String: Any]
+        /// The device's other keys in the file, kept as they are; `template` ({id, version}) is the board a new device
+        /// was asked to be made from (the firmware's board-templates.md, phase 4).
+        var extra: [String: Any]
+        /// A keyboard's board: its template and version, and Upgrade….
+        let template = NSTextField(labelWithString: "")
+        let upgrade = ThemedButton(title: "Upgrade…", target: nil, action: nil)
     }
+    private var popover: NSPopover?
 
     private let url: URL
     private let restart: (NSTextField) -> Void
@@ -174,16 +179,97 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
     private func show(_ v: Values, extras: [[String: Any]]) {
         endpoint.stringValue = v.endpoint
         delay.stringValue = v.delay
-        rows.forEach { row in [row.name, row.productId, row.remove].forEach { $0.removeFromSuperview() } }
+        rows.forEach { row in [row.name, row.productId, row.remove, row.template, row.upgrade].forEach { $0.removeFromSuperview() } }
         devices.arrangedSubviews.forEach { $0.removeFromSuperview() }
         rows = zip(v.devices, extras).map { makeRow($0, extra: $1) }
         for row in rows {
-            let line = NSStackView(views: [row.name, row.productId, row.remove])
+            row.upgrade.target = self
+            row.upgrade.action = #selector(upgradeClicked(_:))
+            let line = NSStackView(views: [row.name, row.productId, row.remove, row.template, row.upgrade])
             line.spacing = 8
             devices.addArrangedSubview(line)
         }
         devices.addArrangedSubview(addDevice)
         applyTheme()
+        refreshTemplates()
+    }
+
+    // MARK: the boards' templates
+
+    /// Whether a row is a keyboard's: its name is a keyboard definition's id, or it was given a template.
+    private func isKeyboard(_ row: Row) -> Bool {
+        let name = row.name.stringValue.trimmingCharacters(in: .whitespaces)
+        return row.extra["template"] != nil || Devices.available("keyboard").contains { $0.id == name }
+    }
+
+    /// Each keyboard row's Template and Version: this Mac's board's (layers.json names them), what a new device asked
+    /// for, and Upgrade… when the repo has a newer version, or the board names none.
+    func refreshTemplates() {
+        let board = BoardTemplates.board
+        let image = BoardTemplates.image
+        let templates = BoardTemplates.available
+        for row in rows {
+            let keyboard = isKeyboard(row)
+            row.template.isHidden = !keyboard
+            row.upgrade.isHidden = true
+            guard keyboard else { continue }
+            row.template.font = Theme.label
+            row.template.textColor = Theme.secondaryText
+            let wanted = row.extra["template"] as? [String: Any]
+            let id = board?.id ?? wanted?["id"] as? String ?? templates.first?.id
+            let template = templates.first { $0.id == id }
+            let name = template?.name ?? id ?? "no template"
+            var text = board?.version.map { "\(name) \($0)" } ?? "\(name), version unknown"
+            if let w = wanted?["version"] as? String, w != board?.version { text += " (asked for \(w))" }
+            row.template.stringValue = text
+            row.template.toolTip = "The template and version this Mac's board (layers.json) is made from"
+                + (image.map { ". The keyboard's firmware is built from \($0.version)" } ?? "")
+            guard let template, FirmwareRepo.url != nil else { continue }
+            let versions = BoardTemplates.versions(template.id)
+            let newer = board?.version.map { v in versions.contains { BoardTemplates.newer($0.version, than: v) } } ?? !versions.isEmpty
+            row.upgrade.isHidden = !newer
+            let target = (wanted?["version"] as? String).flatMap { w in board?.version.map { BoardTemplates.newer(w, than: $0) } == true ? w : nil }
+            row.upgrade.title = target.map { "Upgrade to \($0)…" } ?? "Upgrade…"
+            row.upgrade.toolTip = "Take a newer version of the template into the board: keys you haven't changed take it, and you answer Yes or No for each you have"
+            row.upgrade.wantsAttention = target != nil
+        }
+    }
+
+    @objc private func upgradeClicked(_ sender: ThemedButton) {
+        guard let row = rows.first(where: { $0.upgrade === sender }) else { return }
+        let id = BoardTemplates.board?.id ?? (row.extra["template"] as? [String: Any])?["id"] as? String
+        guard let template = BoardTemplates.available.first(where: { $0.id == id }) ?? BoardTemplates.available.first else { return }
+        let wanted = (row.extra["template"] as? [String: Any])?["version"] as? String
+        let controller = UpgradeController(template: template, preferred: wanted, undo: undoManager)
+        let popover = NSPopover()
+        popover.behavior = .semitransient
+        popover.contentViewController = controller
+        controller.popover = popover
+        controller.done = { [weak self] text in
+            self?.status.stringValue = text
+            self?.refreshTemplates()
+        }
+        self.popover = popover
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    /// A new device: which template and version its board is made from, kept in its entry as `template`.
+    private func askTemplate(for index: Int) {
+        guard index < rows.count, !BoardTemplates.available.isEmpty else { return }
+        let controller = NewDeviceTemplateController()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = controller
+        controller.popover = popover
+        controller.chosen = { [weak self] choice in
+            guard let self, index < self.rows.count else { return }
+            if let choice { self.rows[index].extra["template"] = ["id": choice.id, "version": choice.version] }
+            else { self.rows[index].extra["template"] = nil }
+            self.refreshTemplates()
+            self.update()
+        }
+        self.popover = popover
+        popover.show(relativeTo: addDevice.bounds, of: addDevice, preferredEdge: .maxY)
     }
 
     private func makeRow(_ d: Values.Device, extra: [String: Any]) -> Row {
@@ -217,6 +303,7 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         undoManager.setActionName("Add Device")
         change(to: v, extras: rows.map(\.extra) + [[:]])
         if let last = rows.last { devices.window?.makeFirstResponder(last.name) }
+        askTemplate(for: rows.count - 1)
     }
 
     @objc private func removeClicked(_ sender: NSButton) {

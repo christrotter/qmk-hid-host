@@ -202,7 +202,7 @@ final class BaseLayers {
         let factoryFile = configDir.appendingPathComponent(Self.factoryName)
         let namesFile = configDir.appendingPathComponent(Self.namesName)
         let files: [URL?] = [HomeBase.layersFile, FirmwareRepo.layersFile, FirmwareRepo.templateFile, factoryFile, namesFile, overlayFile,
-                             template?.url, template == nil ? nil : BoardTemplates.gitIndex]
+                             template?.url, BoardTemplates.gitIndex]
         let stamp = ["\(source)", "\(HomeBase.isOn)", template?.id ?? "-"] + files.map { url in
             url.map { "\($0.path) \(Self.modified($0)?.timeIntervalSince1970 ?? 0)" } ?? "-"
         }
@@ -257,9 +257,11 @@ final class BaseLayers {
                 if let home = doc["homeBase"] as? [String: Any], let id = home["id"] as? String {
                     homeBase = (home["name"] as? String ?? "another Mac", id)
                 }
+                // the dots: the template at the board's version (phase 4), else the keyboard's factory file, else the repo's
                 let template = FirmwareRepo.templateFile.flatMap { have($0) ? $0 : nil }
                 let factorySource = have(factoryFile) ? factoryFile : template ?? file
-                factory = (try? Self.parse(Data(contentsOf: factorySource))) ?? layers
+                factory = BoardTemplates.boardDefaults(doc).flatMap { try? Self.parse($0) }
+                    ?? (try? Self.parse(Data(contentsOf: factorySource))) ?? layers
             }
         } catch {
             problem = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription

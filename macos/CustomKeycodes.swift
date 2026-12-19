@@ -234,7 +234,7 @@ final class CustomKeycodeStore {
             ?? configDir.appendingPathComponent(BaseLayers.namesName)
         let template = fixedFile == nil ? FirmwareRepo.templateFile : nil
         let editing = editing
-        let now = [file, factoryFile, template, namesFile, editing == nil ? nil : BoardTemplates.gitIndex].map(Self.modified)
+        let now = [file, factoryFile, template, namesFile, fixedFile == nil ? BoardTemplates.gitIndex : nil].map(Self.modified)
         guard now != stamp || file != stampFile || keycodes.isEmpty && problem == nil else { return false }
         stamp = now
         stampFile = file
@@ -247,8 +247,10 @@ final class CustomKeycodeStore {
         layersDoc = doc
         keycodes = doc["keycodes"] as? [String: [String: Any]] ?? [:]
         layerNames = (doc["layers"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        // the keyboard's factory file, else the repo's template (the firmware's board-templates.md)
-        factory = fixedFile == nil ? (Self.read(factoryFile) ?? Self.read(template))?["keycodes"] as? [String: [String: Any]] : nil
+        // the template at the board's version (phase 4), else the keyboard's factory file, else the repo's template
+        // (the firmware's board-templates.md)
+        let atVersion = fixedFile == nil ? BoardTemplates.boardDefaults(doc).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
+        factory = fixedFile == nil ? (atVersion ?? Self.read(factoryFile) ?? Self.read(template))?["keycodes"] as? [String: [String: Any]] : nil
         if let editing {
             // a template's: against itself as last committed, so its unreleased edits show
             let committed = BoardTemplates.committed(editing).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
