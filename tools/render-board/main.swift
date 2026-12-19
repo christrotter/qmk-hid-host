@@ -39,6 +39,7 @@ func png(_ view: NSView, size: NSSize, appearance: NSAppearance, to url: URL) {
     appearance.performAsCurrentDrawingAppearance {
         background.layer?.backgroundColor = Theme.windowBackground.cgColor
         guard let rep = background.bitmapImageRepForCachingDisplay(in: background.bounds) else { fail("no bitmap for \(url.lastPathComponent)") }
+        background.layoutSubtreeIfNeeded() // the views laid out by constraints (the Keycodes tab); the board draws itself
         background.cacheDisplay(in: background.bounds, to: rep)
         guard let data = rep.representation(using: .png, properties: [:]) else { fail("no png for \(url.lastPathComponent)") }
         do { try data.write(to: url) } catch { fail("can't write \(url.path): \(error.localizedDescription)") }
@@ -127,6 +128,13 @@ func render(fixtures: URL, out: URL) {
                 png(base, size: pedalSize, appearance: appearance, to: out.appendingPathComponent("pedals-base-\(name)-\(suffix)"))
             }
             count += 5
+            // the Keycodes tab, its two layouts to choose from (KeycodesPage.swift), at the window's usual size
+            for layout in [KeycodesView.Layout.a, .b] {
+                let page = KeycodesView(layout: layout)
+                png(page, size: NSSize(width: 1400, height: 900), appearance: appearance,
+                    to: out.appendingPathComponent("keycodes-\(layout == .a ? "a" : "b")-\(suffix)"))
+                count += 1
+            }
         }
     }
     print("rendered \(count) images to \(out.path)")
