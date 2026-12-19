@@ -70,7 +70,6 @@ final class LogStore {
     /// flash-other.swift), with UTC times as the host's log
     static let flash = LogStore(path: NSHomeDirectory() + "/Library/Logs/qmk-hid-host-flash.log")
     private(set) var lines: [String] = []
-    var onAppend: ((String) -> Void)?
     private let url: URL
     private var handle: FileHandle?
 
@@ -85,7 +84,6 @@ final class LogStore {
         if lines.count > Self.maxLines { lines.removeFirst(lines.count - Self.maxLines) }
         if let size = try? handle?.offset(), size > Self.maxFileSize { rotate() }
         try? handle?.write(contentsOf: Data((line + "\n").utf8))
-        onAppend?(line)
     }
 
     private func open() {

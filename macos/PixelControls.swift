@@ -58,15 +58,35 @@ final class ThemedButton: NSButton {
             updateAttention()
         }
     }
+    /// An on/off button's colour while it's on (the Logs tab's levels): filled with it in every look, a plain button
+    /// while off. Set its type to `.pushOnPushOff`.
+    var onColour: NSColor? { didSet { followState() } }
     private var observer: NSObjectProtocol?
     private var themeObserver: NSObjectProtocol?
     private var plainFont: NSFont?
+
+    override var state: NSControl.StateValue {
+        didSet { followState() }
+    }
+
+    /// A click changes the state through the cell, not `state`'s setter.
+    override func sendAction(_ action: Selector?, to target: Any?) -> Bool {
+        followState()
+        return super.sendAction(action, to: target)
+    }
+
+    private func followState() {
+        guard let onColour else { return }
+        bezelColor = state == .on && !Theme.isPixel ? onColour : nil
+        needsDisplay = true
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         observer = followLook(self)
         themeObserver = NotificationCenter.default.addObserver(forName: Theme.didChange, object: nil, queue: .main) { [weak self] _ in
             self?.updateAttention()
+            self?.followState()
         }
     }
 
@@ -154,9 +174,10 @@ final class ThemedButton: NSButton {
         let ink = isEnabled ? Theme.text : Theme.faintText
         let primary = (isPrimary || keyEquivalent == "\r") && isEnabled
         let pressed = isHighlighted || state == .on // an on/off button (Record) shows on as pressed
-        let fill = pressed ? ink : primary ? Theme.accent : Theme.panelBackground
+        let lit = state == .on ? onColour : nil
+        let fill = lit ?? (pressed ? ink : primary ? Theme.accent : Theme.panelBackground)
         let box = drawPixelBox(in: self, fill: fill, ink: ink, shadow: !pressed)
-        let colour = pressed ? Theme.panelBackground : primary ? Theme.onAccent : ink
+        let colour = lit.map { Theme.readable(on: $0) } ?? (pressed ? Theme.panelBackground : primary ? Theme.onAccent : ink)
         // an icon with no title (the key editor's Record and Transparent): the icon in the text's colour
         if pixelTitle == nil, title.isEmpty, let image {
             let tinted = NSImage(size: image.size, flipped: false) { r in

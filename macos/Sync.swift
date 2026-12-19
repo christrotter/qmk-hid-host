@@ -306,7 +306,7 @@ func resolveSyncConflicts(_ status: SyncStatus, monitor: SyncMonitor) {
 // MARK: - Backup history
 
 /// The snapshots the host keeps in sync/snapshots/<file>/ (this Mac's copy from just before a pull or merge replaced it),
-/// newest first, with a preview and Restore.
+/// newest first, with a preview and Restore. One of the Logs tab's list (`LogWindow`), shown inside it.
 final class BackupHistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, TabPage {
     private struct Snapshot {
         let file: String
@@ -344,7 +344,7 @@ final class BackupHistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDel
         split.addArrangedSubview(previewScroll)
         list.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
         split.setHoldingPriority(.init(260), forSubviewAt: 0) // the list keeps its width; the preview takes the rest
-        view = makePage(content: split, bar: [status, restore])
+        view = makePage(content: split, bar: [status, restore], inset: 0)
         super.init()
         followTheme(nil, textViews: [preview]) { [weak self] in
             self?.preview.textColor = Theme.editorText

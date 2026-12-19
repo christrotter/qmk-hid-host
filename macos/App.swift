@@ -26,17 +26,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         log = LogStore(path: logPath)
         let supervisor = Supervisor(host: host, config: config, log: log)
         self.supervisor = supervisor
-        logWindow = LogWindow(log: log, path: logPath)
-        configWindow = ConfigWindow(path: config) { supervisor.restart() }
+        configWindow = ConfigWindow(path: config, header: LoggingSummary(folder: URL(fileURLWithPath: logPath).deletingLastPathComponent())) {
+            supervisor.restart()
+        }
         profilesWindow = ProfilesWindow(configPath: config, picker: picker)
         sync = SyncMonitor(configPath: config)
         backupWindow = BackupHistoryWindow(configPath: config) { supervisor.restart() }
+        logWindow = LogWindow(logPath: logPath, backups: backupWindow)
         hostPage = HostPage(supervisor: supervisor, log: log, sync: sync, hostPath: host, configPath: config)
         flashPage = FlashPage(configPath: config)
         firmware = FirmwareMonitor(configPath: config)
         flashPage.hostRunning = { if case .running = supervisor.state { return true } else { return false } }
         keycodesPage = KeycodesPage()
-        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .keycodes: keycodesPage, .flash: flashPage, .backup: backupWindow, .host: hostPage, .logs: logWindow,
+        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .keycodes: keycodesPage, .flash: flashPage, .host: hostPage, .logs: logWindow,
                                         .config: configWindow, .settings: settingsWindow])
         super.init()
         let main = mainWindow
@@ -45,7 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         configWindow.present = { main.show(.config) }
         profilesWindow.dirtyChanged = { main.updateEdited() }
         configWindow.dirtyChanged = { main.updateEdited() }
-        hostPage.showLogs = { main.show(.logs) }
+        let logs = logWindow
+        hostPage.showLogs = {
+            logs.showHostLog()
+            main.show(.logs)
+        }
         settingsWindow.onHomeBaseChange = { main.followHomeBase() }
     }
 
