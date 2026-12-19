@@ -309,7 +309,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         // once it has a size in the window
         if !dividerPlaced, let split {
             split.layoutSubtreeIfNeeded()
-            split.setPosition(195, ofDividerAt: 0)
+            split.setPosition(390, ofDividerAt: 0) // twice the narrowest (the sidebar's minimum, below), 2026-12-18
             dividerPlaced = true
         }
     }
