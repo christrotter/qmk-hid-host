@@ -1,13 +1,7 @@
-use std::{collections::HashMap, path::PathBuf, sync::OnceLock};
+use std::{path::PathBuf, sync::OnceLock};
 
 fn default_api_endpoint() -> String {
     "http://10.0.0.1/json/state".to_string()
-}
-
-fn default_chrome_tab_mappings() -> Option<HashMap<String, String>> {
-    let mut mappings = HashMap::new();
-    mappings.insert("cad.onshape.com".to_string(), "Fusion".to_string());
-    Some(mappings)
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -19,8 +13,8 @@ pub struct Config {
     pub api_endpoint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconnect_delay: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none", default = "default_chrome_tab_mappings")]
-    pub chrome_tab_mappings: Option<HashMap<String, String>>,
+    // chromeTabMappings, from before app profiles (a profile's match takes a domain now), is no longer read or written
+    // (issue 20); a file that still has it loads as before
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -89,7 +83,6 @@ pub fn load_config(path: PathBuf) -> &'static Config {
         layouts: vec!["en".to_string()],
         api_endpoint: default_api_endpoint(),
         reconnect_delay: None,
-        chrome_tab_mappings: default_chrome_tab_mappings(),
     };
 
     if let Ok(file) = std::fs::read_to_string(&path) {
@@ -97,8 +90,8 @@ pub fn load_config(path: PathBuf) -> &'static Config {
             .map_err(|e| tracing::error!("Incorrect config file: {}", e))
             .unwrap();
 
-        // Check if we need to update the config file (e.g., if api_endpoint or chromeTabMappings was missing)
-        let needs_update = !file.contains("apiEndpoint") || !file.contains("chromeTabMappings");
+        // Check if we need to update the config file (if api_endpoint was missing)
+        let needs_update = !file.contains("apiEndpoint");
 
         if needs_update {
             let file_content = serde_json::to_string_pretty(&config).unwrap();

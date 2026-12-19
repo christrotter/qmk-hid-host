@@ -1,0 +1,17 @@
+{
+  "apiEndpoint": "http://10.0.0.1/json/state",
+  "devices": [
+    {
+      "name": "arcboard_mk22",
+      "productId": "0xf022"
+    },
+    {
+      "name": "arcpedals_mk2",
+      "productId": "0xf001",
+      "usagePage": 65376
+    }
+  ],
+  "layouts": [
+    "en"
+  ]
+}

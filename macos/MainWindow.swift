@@ -34,21 +34,19 @@ extension TabPage {
     func handleShortcut(_ event: NSEvent) -> Bool { false }
 }
 
-/// The app's one window: tabs across the top (⌘1 to ⌘7), the chosen tab's page below. In the System look the tabs are a
+/// The app's one window: tabs across the top (⌘1 to ⌘5), the chosen tab's page below. In the System look the tabs are a
 /// segmented control in a native toolbar; in an 8-bit look the window has no toolbar (macOS 26 puts toolbar items on
 /// glass that can't be turned off) and the content, a bar of its own first, runs up under the transparent title bar.
 final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
     enum Tab: Int, CaseIterable {
-        case profiles, keycodes, flash, host, logs, config, settings
+        case profiles, keycodes, flash, logs, settings
 
         var title: String {
             switch self {
             case .profiles: return "Keyboard"
             case .keycodes: return "Keycodes"
             case .flash: return "Build & Flash"
-            case .host: return "Host"
             case .logs: return "Logs"
-            case .config: return "Configuration"
             case .settings: return "Settings"
             }
         }
@@ -295,7 +293,7 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         return false
     }
 
-    /// ⌘1 to ⌘7 pick a tab; anything else goes to the page showing.
+    /// ⌘1 to ⌘5 pick a tab; anything else goes to the page showing.
     private func handleShortcut(_ event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .option, .shift, .control])
         if mods == .command, let digit = Int(event.charactersIgnoringModifiers ?? ""), let tab = Tab(rawValue: digit - 1) {

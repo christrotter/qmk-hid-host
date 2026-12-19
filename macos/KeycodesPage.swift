@@ -292,6 +292,7 @@ final class KeycodeForm: NSView {
         stepsBox.alignment = .leading
         stepsBox.spacing = 6
         recordButton.toolTip = "Record: each key you press (with its modifiers) is added as a Tap step; Esc or Record again stops"
+        recordButton.setButtonType(.pushOnPushOff) // down while recording (update() sets it from recordMonitor)
         for p in [layerPopup, opPopup, kindPopup] {
             p.font = Theme.control
             p.target = self

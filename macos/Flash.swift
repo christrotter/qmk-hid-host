@@ -552,7 +552,7 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
     }
 
     if !hostRunning {
-        add("Host", .fail, "the host isn't running: start it on the Host tab, so it can talk to the keyboard")
+        add("Host", .fail, "the host isn't running: start it at the top of the Settings tab, so it can talk to the keyboard")
     } else {
         add("Host", .pass, "running")
     }

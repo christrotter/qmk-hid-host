@@ -1,12 +1,13 @@
 import AppKit
 
-/// The Host tab: what `./pipeline.sh status` shows, as a page. The host process this app runs (running, its pid and
-/// uptime, or why not) with Start / Restart / Stop, the build installed and the one before it (install.sh's stamps next
-/// to the host), the keyboards this run, the last profile the keyboard acked, WLED's state, the keyboard backup, and
-/// this run's errors and warnings. It refreshes every 2 s while it's showing, and when the host's state changes.
-final class HostPage: NSObject, TabPage {
-    private(set) lazy var view: NSView = build()
-    let undoManager = UndoManager()
+/// The Settings tab's Host section, at its top (the Host tab until 2026-12-19): what `./pipeline.sh status` shows. The
+/// host process this app runs (running, its pid and uptime, or why not) with Start / Restart / Stop, the build installed
+/// and the one before it (install.sh's stamps next to the host), the keyboards this run, the last profile the keyboard
+/// acked, WLED's state, the keyboard backup, and this run's errors and warnings. Its `rows` go in the Settings form's
+/// grid. It refreshes every 2 s while the tab shows (`didShow` / `didHide`), and when the host's state changes.
+final class HostPage: NSObject {
+    /// The form's rows: a label and a value each, then the buttons.
+    private(set) lazy var rows: [[NSView]] = build()
     /// Opens the Logs tab; set by the main window's owner.
     var showLogs: () -> Void = {}
 
@@ -56,14 +57,14 @@ final class HostPage: NSObject, TabPage {
 
     // MARK: building
 
-    private func build() -> NSView {
+    private func build() -> [[NSView]] {
         startButton.target = self
         startButton.action = #selector(startOrRestart)
         stopButton.target = self
         stopButton.action = #selector(stop)
         logsButton.target = self
         logsButton.action = #selector(openLogs)
-        logsButton.toolTip = "⌘5"
+        logsButton.toolTip = "The Logs tab, the host's log (⌘4)"
 
         func label(_ text: String) -> NSTextField {
             let field = NSTextField(labelWithString: text)
@@ -73,8 +74,11 @@ final class HostPage: NSObject, TabPage {
         let wled = NSStackView(views: [wledValue, swatch]) // the text first, so the row's baseline is its
         wled.spacing = 6
         wled.alignment = .centerY
-        let grid = NSGridView(views: [
-            [label("Host"), hostValue],
+        let buttons = NSStackView(views: [startButton, stopButton, logsButton])
+        buttons.spacing = 8
+        followTheme(nil, textViews: []) { [weak self] in self?.refresh() }
+        return [
+            [label("Process"), hostValue],
             [label("Installed"), installedValue],
             [label("Previous"), previousValue],
             [label("Keyboards"), devicesValue],
@@ -83,36 +87,15 @@ final class HostPage: NSObject, TabPage {
             [label("Keyboard backup"), backupValue],
             [label("Log"), logValue],
             [NSGridCell.emptyContentView, lastErrorValue],
-        ])
-        grid.column(at: 0).xPlacement = .trailing
-        grid.rowAlignment = .firstBaseline
-        grid.columnSpacing = 12
-        grid.rowSpacing = 10
-        let buttons = NSStackView(views: [startButton, stopButton, logsButton])
-        buttons.spacing = 8
-        let stack = NSStackView(views: [grid, buttons])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 20
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        let root = NSView()
-        root.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -20),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -20), // at the top left of the tab
-        ])
-        followTheme(nil, textViews: []) { [weak self] in self?.refresh() }
-        return root
+            [NSGridCell.emptyContentView, buttons],
+        ]
     }
 
     // MARK: refreshing
 
     /// Everything from what's at hand; WLED's state is asked for and filled in when it answers.
     func refresh() {
-        guard timer != nil || view.window != nil else { return }
+        guard timer != nil || hostValue.window != nil else { return }
         let running: Bool
         switch supervisor.state {
         case .running(let pid):

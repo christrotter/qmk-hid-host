@@ -75,9 +75,13 @@ final class ThemedButton: NSButton {
         return super.sendAction(action, to: target)
     }
 
+    /// On: an on/off button (`.pushOnPushOff`, which shows its state) that's on. A push button's cell flips `state` on
+    /// every click too, without showing it, so its `state` alone would leave it drawn pressed after every other click.
+    private var isOn: Bool { state == .on && (cell as? NSButtonCell)?.showsStateBy.isEmpty == false }
+
     private func followState() {
         guard let onColour else { return }
-        bezelColor = state == .on && !Theme.isPixel ? onColour : nil
+        bezelColor = isOn && !Theme.isPixel ? onColour : nil
         needsDisplay = true
     }
 
@@ -173,8 +177,8 @@ final class ThemedButton: NSButton {
         }
         let ink = isEnabled ? Theme.text : Theme.faintText
         let primary = (isPrimary || keyEquivalent == "\r") && isEnabled
-        let pressed = isHighlighted || state == .on // an on/off button (Record) shows on as pressed
-        let lit = state == .on ? onColour : nil
+        let pressed = isHighlighted || isOn // an on/off button (Record) shows on as pressed
+        let lit = isOn ? onColour : nil
         let fill = lit ?? (pressed ? ink : primary ? Theme.accent : Theme.panelBackground)
         let box = drawPixelBox(in: self, fill: fill, ink: ink, shadow: !pressed)
         let colour = lit.map { Theme.readable(on: $0) } ?? (pressed ? Theme.panelBackground : primary ? Theme.onAccent : ink)

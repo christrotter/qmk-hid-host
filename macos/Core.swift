@@ -14,7 +14,6 @@ private struct HostConfig: Decodable {
     let layouts: [String]
     let apiEndpoint: String?
     let reconnectDelay: UInt64?
-    let chromeTabMappings: [String: String]?
 }
 
 /// Returns a description of the problem, or nil if the host should accept the text.
@@ -91,6 +90,15 @@ final class LogStore {
         try? files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !files.fileExists(atPath: url.path) { files.createFile(atPath: url.path, contents: nil) }
         handle = try? FileHandle(forWritingTo: url)
+        _ = try? handle?.seekToEnd()
+    }
+
+    var file: URL { url }
+
+    /// Empties the file, for Settings' clean-up: it's open for writing, so it's truncated, not removed. The lines kept
+    /// in memory (Settings' Host rows, this run's) stay.
+    func emptyFile() {
+        try? handle?.truncate(atOffset: 0)
         _ = try? handle?.seekToEnd()
     }
 

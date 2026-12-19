@@ -280,7 +280,7 @@ final class LogWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSS
         return true
     }
 
-    /// The Host tab's Logs button: the host's log, whatever was chosen before.
+    /// Settings' Show Logs button (its Host rows): the host's log, whatever was chosen before.
     func showHostLog() {
         guard selected != .file(hostLog) else { return }
         selected = .file(hostLog)
@@ -623,7 +623,7 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate, TabPag
 
     /// Edits a JSON file: the host's config by default, which restarts the host on save. `problem` checks the text
     /// before it's saved; `restart` runs after a save. With a `title` it's a window of its own, otherwise a tab. `header`
-    /// goes above the text (the Configuration tab's logging rules).
+    /// goes above the text.
     init(path: String, title: String? = nil, header: NSView? = nil, saveTitle: String = "Save & Restart Host",
          autosave: String = "config", savedMessage: String = "Saved. Restarting host.",
          problem: @escaping (String) -> String? = configProblem, restart: @escaping () -> Void) {
@@ -755,7 +755,7 @@ final class ConfigWindow: NSObject, NSTextViewDelegate, NSWindowDelegate, TabPag
     }
 }
 
-/// The logging rules, above the Configuration tab's JSON: fixed in the code (`LogStore`, `telemetry.rs`,
+/// The logging rules, the Settings tab's Logging section: fixed in the code (`LogStore`, `telemetry.rs`,
 /// `meeting-doctor.sh`; CLAUDE.md, "Diagnostic output"), so shown, not edited. Read again each time the tab shows.
 final class LoggingSummary: NSTextField {
     private var folder: URL = URL(fileURLWithPath: "/")
@@ -779,12 +779,9 @@ final class LoggingSummary: NSTextField {
         }
         let size = { (n: Int64) in ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
         let perLog = size(Int64(LogStore.maxFileSize) * Int64(LogStore.keep))
-        let heading = NSAttributedString(string: "Logging  ", attributes: [.font: Theme.sectionHeading, .foregroundColor: Theme.text])
         let rules = "\((folder.path as NSString).abbreviatingWithTildeInPath)/qmk-*. Each log rolls over at \(size(Int64(LogStore.maxFileSize))) "
             + "to <name>.1, .2 …, \(LogStore.keep) files at most (~\(perLog) a log). Meeting doctor reports: the newest "
             + "\(LogStore.keep) files, \(perLog) at most. Now: \(size(bytes)) in \(names.count) files. Fixed in the app, not set here."
-        let text = NSMutableAttributedString(attributedString: heading)
-        text.append(NSAttributedString(string: rules, attributes: [.font: Theme.small, .foregroundColor: Theme.secondaryText]))
-        attributedStringValue = text
+        attributedStringValue = NSAttributedString(string: rules, attributes: [.font: Theme.small, .foregroundColor: Theme.secondaryText])
     }
 }

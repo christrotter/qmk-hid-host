@@ -1,11 +1,22 @@
 import AppKit
 
-/// The Settings tab (Settings…, ⌘,): the look, whether 8-bit takes the keyboard's colour palette, light / dark, the
-/// firmware repo and home base, and the keyboard and pedals the board draws.
+/// The Settings tab (Settings…, ⌘,): one form in sections. Host: the host's state, with Start / Restart / Stop
+/// (`HostPage`). App: the look, whether 8-bit takes the keyboard's colour
+/// palette, light / dark. This Mac: the firmware repo and home base, and the keyboard and pedals the board draws. Host
+/// settings: the host's config, `qmk-hid-host.json`. Logging: the rules, read-only. App and This Mac take effect at once; the
+/// host's section has its own save, which restarts the host. A Config / JSON switch at the top shows the whole config file
+/// as JSON instead (`ConfigWindow`), with its own save; each side keeps its edits while the other shows.
 /// New app-wide settings go here, not in the menu.
 final class SettingsWindow: NSObject, TabPage {
     private(set) lazy var view: NSView = build()
-    let undoManager = UndoManager()
+    /// The form's undo, or the JSON editor's while it shows.
+    var undoManager: UndoManager { showingJSON ? json.undoManager : formUndo }
+    private let formUndo = UndoManager()
+    private let json: ConfigWindow
+    private let switcher = ThemedSegmentedControl(labels: ["Config", "JSON"], trackingMode: .selectOne, target: nil, action: nil)
+    private let pane = NSView()
+    private var form: NSView?
+    private var showingJSON: Bool { switcher.selectedSegment == 1 }
     private let look = ThemedSegmentedControl(labels: Theme.Look.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
     private let match = NSButton(checkboxWithTitle: "Match keyboard colour palette", target: nil, action: nil)
     private let swatches = PaletteSwatches()
@@ -13,15 +24,84 @@ final class SettingsWindow: NSObject, TabPage {
     private let appearance = ThemedSegmentedControl(labels: Theme.Appearance.allCases.map(\.title), trackingMode: .selectOne,
                                                 target: nil, action: nil)
     private var labels: [NSTextField] = []
+    private var headings: [NSTextField] = []
+    private var notes: [NSTextField] { [repoNote, homeNote, deviceNote, hostNote, clearNote] }
     private let repoPath = NSTextField(labelWithString: "")
-    private let repoNote = NSTextField(labelWithString: "")
+    private let repoNote = NSTextField(wrappingLabelWithString: "")
     private let chooseRepo = ThemedButton(title: "Choose…", target: nil, action: nil)
     private let homeBase = NSButton(checkboxWithTitle: "Home base: I make firmware changes on this Mac", target: nil, action: nil)
     private let homeNote = NSTextField(wrappingLabelWithString: "")
     private let keyboardDevice = ThemedPopUpButton(), pedalDevice = ThemedPopUpButton()
     private let deviceNote = NSTextField(wrappingLabelWithString: "")
+    private let configPath: String
+    private let configFile = NSTextField(labelWithString: "")
+    private let editJSON = ThemedButton(title: "Edit as JSON…", target: nil, action: nil)
+    private let hostNote = NSTextField(wrappingLabelWithString: "")
+    private let logging: LoggingSummary
+    private let logFolder: URL
+    private let openLogs: [LogStore]
+    private let clear = ThemedButton(title: "Clear Temp Files and Logs…", target: nil, action: nil)
+    private let cancelClear = ThemedButton(title: "Cancel", target: nil, action: nil)
+    private let clearNote = NSTextField(wrappingLabelWithString: "")
+    /// What the first click found, waiting for the second to delete it.
+    private var toClear: [Cleanup.Item]?
+    private var disarm: Timer?
+    /// The last clean-up's result is showing, until the tab is left.
+    private var showingClearResult = false
+    private let host: HostConfigForm
+    /// The host's state at the top (the Host tab until 2026-12-19); nil in the render.
+    private let status: HostPage?
+    /// Follows a save's restart of the host; the app gives it the supervisor's state.
+    let restartWatch: RestartWatch
+    /// Brings the Settings tab to the front (the main window's), for the JSON side's quit question.
+    var present: () -> Void = {}
 
-    func willShow() { refresh() }
+    /// `restart` restarts the host, after the Host section's save.
+    /// `openLogs`: the logs the app has open (the host's, Build & Flash's), which the clean-up empties instead.
+    init(configPath: String, logFolder: URL, openLogs: [LogStore] = [], status: HostPage? = nil, restart: @escaping () -> Void = {}) {
+        self.configPath = configPath
+        self.status = status
+        self.logFolder = logFolder
+        self.openLogs = openLogs
+        logging = LoggingSummary(folder: logFolder)
+        let watch = RestartWatch(restart: restart)
+        restartWatch = watch
+        host = HostConfigForm(path: configPath, undoManager: formUndo) { label in watch.restartHost(reportingOn: label) }
+        var jsonStatus: NSTextField?
+        json = ConfigWindow(path: configPath) { jsonStatus.map { watch.restartHost(reportingOn: $0) } }
+        jsonStatus = json.status
+        super.init()
+        host.dirtyChanged = { [weak self] in self?.dirtyChanged() }
+        json.dirtyChanged = { [weak self] in self?.dirtyChanged() }
+        json.present = { [weak self] in
+            self?.present()
+            self?.show(json: true)
+        }
+    }
+
+    /// The Host section or the JSON has unsaved edits.
+    var isDirty: Bool { host.isDirty || json.isDirty }
+    var dirtyChanged: () -> Void = {}
+    func confirmDiscard() -> Bool {
+        if host.isDirty {
+            present()
+            show(json: false)
+        }
+        return host.confirmDiscard() && json.confirmDiscard()
+    }
+
+    /// The other side or the host may have rewritten the file.
+    func windowDidBecomeKey() {
+        host.refreshFromDisk()
+        json.windowDidBecomeKey()
+    }
+
+    func willShow() {
+        _ = view // the labels and headings are made with it
+        host.refreshFromDisk()
+        if showingJSON { json.willShow() }
+        refresh()
+    }
     /// The switch moved: the window dims Build & Flash away from home base.
     var onHomeBaseChange: (() -> Void)?
 
@@ -60,41 +140,154 @@ final class SettingsWindow: NSObject, TabPage {
         keyboardDevice.toolTip = "The keyboard the Keyboard tab draws; Automatic is the one last connected"
         pedalDevice.toolTip = "The foot pedals drawn under it; None hides them, and a profile's pedal slots are kept as they are"
         deviceNote.preferredMaxLayoutWidth = 460
-        let grid = NSGridView(views: [
+        editJSON.target = self
+        editJSON.action = #selector(editJSONClicked)
+        editJSON.toolTip = "The host's whole config file, on the JSON side of this tab; saving it restarts the host"
+        configFile.lineBreakMode = .byTruncatingMiddle
+        configFile.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        let config = NSStackView(views: [configFile, editJSON])
+        config.spacing = 8
+        let wled = NSStackView(views: [host.endpoint, host.test])
+        wled.spacing = 8
+        let delay = NSStackView(views: [host.delay, host.delayNote])
+        delay.spacing = 8
+        host.testResult.preferredMaxLayoutWidth = 460
+        let hostBar = NSStackView(views: [host.status, host.revert, host.save])
+        hostBar.spacing = 8
+        hostBar.widthAnchor.constraint(equalToConstant: 560).isActive = true
+        hostNote.preferredMaxLayoutWidth = 460
+        logging.preferredMaxLayoutWidth = 460
+        repoNote.preferredMaxLayoutWidth = 460
+        clear.target = self
+        clear.action = #selector(clearClicked)
+        clear.toolTip = "Deletes the app's logs and temp files; asks again first, saying what and how much"
+        cancelClear.target = self
+        cancelClear.action = #selector(cancelClearClicked)
+        cancelClear.isHidden = true
+        let clearButtons = NSStackView(views: [clear, cancelClear])
+        clearButtons.spacing = 8
+        clearNote.preferredMaxLayoutWidth = 460
+
+        func heading(_ text: String) -> [NSView] {
+            let field = NSTextField(labelWithString: text)
+            headings.append(field)
+            return [field, NSGridCell.emptyContentView]
+        }
+        let none = NSGridCell.emptyContentView
+        let status = self.status.map { [heading("Host")] + $0.rows } ?? []
+        let rows: [[NSView]] = status + [
+            heading("App"),
             [label("Look"), look],
-            [NSGridCell.emptyContentView, match],
-            [NSGridCell.emptyContentView, palette],
+            [none, match],
+            [none, palette],
             [label("Appearance"), appearance],
+            heading("This Mac"),
             [label("Firmware repo"), repo],
-            [NSGridCell.emptyContentView, repoNote],
-            [NSGridCell.emptyContentView, homeBase],
-            [NSGridCell.emptyContentView, homeNote],
+            [none, repoNote],
+            [none, homeBase],
+            [none, homeNote],
             [label("Keyboard"), keyboardDevice],
             [label("Pedals"), pedalDevice],
-            [NSGridCell.emptyContentView, deviceNote],
-        ])
-        grid.row(at: 8).topPadding = 8 // Keyboard, after the home base rows
-        grid.row(at: 4).topPadding = 8
+            [none, deviceNote],
+            heading("Host settings"),
+            [label("WLED"), wled],
+            [none, host.testResult],
+            [label("Reconnect delay"), delay],
+            [label("Devices"), host.devices],
+            [label("Config file"), config],
+            [none, hostNote],
+            [none, hostBar],
+            heading("Logs and temp files"),
+            [none, logging],
+            [none, clearButtons],
+            [none, clearNote],
+        ]
+        let grid = NSGridView(views: rows)
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
-        grid.row(at: 2).rowAlignment = .none
-        grid.row(at: 2).yPlacement = .center
-        grid.row(at: 3).topPadding = 8
+        for (i, row) in rows.enumerated() where row.first.map({ v in headings.contains { $0 === v } }) == true {
+            grid.mergeCells(inHorizontalRange: NSRange(location: 0, length: 2), verticalRange: NSRange(location: i, length: 1))
+            grid.cell(atColumnIndex: 0, rowIndex: i).xPlacement = .leading
+            if i > 0 { grid.row(at: i).topPadding = 22 }
+        }
+        func row(_ view: NSView) -> NSGridRow? { rows.firstIndex { $0.last === view }.map { grid.row(at: $0) } }
+        row(palette)?.rowAlignment = .none // the palette's swatches
+        row(palette)?.yPlacement = .center
+        row(appearance)?.topPadding = 8
+        row(keyboardDevice)?.topPadding = 8 // after the home base rows
+        if let devices = rows.firstIndex(where: { $0.last === host.devices }) { grid.row(at: devices + 1).topPadding = 8 } // Config file
         grid.columnSpacing = 12
         grid.rowSpacing = 10
         grid.translatesAutoresizingMaskIntoConstraints = false
 
+        // the form scrolls when the window is shorter than it
+        let document = FlippedView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(grid)
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.documentView = document
+        form = scroll
+        switcher.selectedSegment = 0
+        switcher.target = self
+        switcher.action = #selector(switched)
+        switcher.setToolTip("The settings, each with its own control", forSegment: 0)
+        switcher.setToolTip("The host's whole config file, qmk-hid-host.json, as JSON", forSegment: 1)
         let root = NSView()
-        root.addSubview(grid)
+        for v in [switcher, pane] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(v)
+        }
         NSLayoutConstraint.activate([
-            grid.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
-            grid.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            grid.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -20),
-            grid.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -20), // at the top left of the tab
+            switcher.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            switcher.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            pane.topAnchor.constraint(equalTo: switcher.bottomAnchor, constant: 4),
+            pane.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            pane.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            pane.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            grid.topAnchor.constraint(equalTo: document.topAnchor, constant: 20),
+            // a centred block, its rows left-aligned in it
+            grid.centerXAnchor.constraint(equalTo: document.centerXAnchor),
+            grid.leadingAnchor.constraint(greaterThanOrEqualTo: document.leadingAnchor, constant: 20),
+            grid.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -20),
         ])
         followTheme(nil, textViews: []) { [weak self] in self?.refresh() }
+        put(scroll)
         return root
     }
+
+    /// Shows one side in the pane; the other leaves the view, so its ⌘S doesn't answer.
+    private func put(_ side: NSView) {
+        pane.subviews.forEach { $0.removeFromSuperview() }
+        side.translatesAutoresizingMaskIntoConstraints = false
+        pane.addSubview(side)
+        NSLayoutConstraint.activate([
+            side.topAnchor.constraint(equalTo: pane.topAnchor),
+            side.bottomAnchor.constraint(equalTo: pane.bottomAnchor),
+            side.leadingAnchor.constraint(equalTo: pane.leadingAnchor),
+            side.trailingAnchor.constraint(equalTo: pane.trailingAnchor),
+        ])
+    }
+
+    private func show(json showJSON: Bool) {
+        _ = view
+        switcher.selectedSegment = showJSON ? 1 : 0
+        if showJSON {
+            json.willShow()
+            put(json.view)
+            view.window?.makeFirstResponder(json.text)
+        } else if let form {
+            host.refreshFromDisk()
+            put(form)
+        }
+    }
+
+    @objc private func switched() { show(json: showingJSON) }
 
     /// The controls from the current settings, and the colours and fonts that don't follow the look by themselves.
     private func refresh() {
@@ -108,6 +301,10 @@ final class SettingsWindow: NSObject, TabPage {
         labels.forEach {
             $0.textColor = Theme.secondaryText
             $0.font = Theme.label
+        }
+        headings.forEach {
+            $0.textColor = Theme.text
+            $0.font = Theme.sectionHeading
         }
         let name = Theme.keyboardPaletteName
         paletteNote.stringValue = name.map { "\($0), from the keyboard" } ?? "none from the keyboard yet (firmware 5.6.0)"
@@ -137,8 +334,16 @@ final class SettingsWindow: NSObject, TabPage {
         fillDevices(pedalDevice, kind: "pedals", none: true)
         deviceNote.stringValue = "Automatic follows the keyboard and pedals connected, and keeps the last ones seen. "
             + "Definitions are the app's devices/*.json; one in the config folder's devices/ is used instead."
-        deviceNote.textColor = Theme.secondaryText
-        deviceNote.font = paletteNote.font
+        configFile.stringValue = (configPath as NSString).abbreviatingWithTildeInPath
+        configFile.font = Theme.label
+        configFile.textColor = Theme.text
+        hostNote.stringValue = "Edit as JSON… (or JSON at the top) for the whole file. Saving either restarts the host."
+        host.applyTheme()
+        if toClear == nil, !showingClearResult { describeClear() }
+        notes.forEach {
+            $0.textColor = $0 === repoNote || $0 === clearNote ? $0.textColor : Theme.secondaryText
+            $0.font = paletteNote.font
+        }
     }
 
     /// A kind's choices: Automatic (naming what it is now), each definition found, and None for the pedals.
@@ -179,6 +384,83 @@ final class SettingsWindow: NSObject, TabPage {
             self?.refresh()
         }
     }
+
+    // MARK: clear temp files and logs
+
+    private var configDir: URL { URL(fileURLWithPath: configPath).deletingLastPathComponent() }
+
+    /// What the button would delete now, before it's pressed.
+    private func describeClear() {
+        let found = Cleanup.found(logFolder: logFolder, configDir: configDir)
+        clearNote.stringValue = "Deletes the logs (every qmk-* in \((logFolder.path as NSString).abbreviatingWithTildeInPath); "
+            + "the host's and Build & Flash's are emptied), the tests' temp folders and leftover .tmp files: "
+            + "\(Cleanup.summary(found)) now. Keeps the config, profiles, layers, backups (.bak, settings-backups, sync) "
+            + "and issue-logs."
+        clearNote.textColor = Theme.secondaryText
+    }
+
+    /// The first click finds what to delete and asks for a second; the second deletes it. Cancel, 15 s or leaving the
+    /// tab puts it back.
+    @objc private func clearClicked() {
+        guard let items = toClear else {
+            let found = Cleanup.found(logFolder: logFolder, configDir: configDir)
+            guard !found.isEmpty else {
+                clearNote.stringValue = "Nothing to clear."
+                return
+            }
+            toClear = found
+            clear.title = "Delete \(Cleanup.summary(found))"
+            cancelClear.isHidden = false
+            clearNote.stringValue = "Press Delete again to delete them. This can't be undone."
+            clearNote.textColor = Theme.problem
+            disarm?.invalidate()
+            disarm = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in self?.cancelClearClicked() }
+            return
+        }
+        let (removed, failed) = Cleanup.remove(items, openLogs: openLogs)
+        endClear()
+        var text = "Deleted \(Cleanup.summary(removed))."
+        if let (item, why) = failed.first {
+            text += " \(failed.count) couldn't be: \(item.url.lastPathComponent), \(why)"
+            clearNote.textColor = Theme.problem
+        } else {
+            clearNote.textColor = Theme.secondaryText
+        }
+        clearNote.stringValue = text
+        showingClearResult = true
+        openLogs.first?.append("[tray] settings: cleared temp files and logs: \(Cleanup.summary(removed)), \(failed.count) failed")
+        logging.needsLayout = true
+        refresh()
+    }
+
+    @objc private func cancelClearClicked() {
+        endClear()
+        describeClear()
+    }
+
+    private func endClear() {
+        disarm?.invalidate()
+        disarm = nil
+        toClear = nil
+        clear.title = "Clear Temp Files and Logs…"
+        cancelClear.isHidden = true
+    }
+
+    func didShow() { status?.didShow() }
+
+    /// The host's rows are at the top: the menu's Host item scrolls there.
+    func scrollToTop() {
+        _ = view
+        form.flatMap { ($0 as? NSScrollView)?.documentView }?.scroll(.zero)
+    }
+
+    func didHide() {
+        status?.didHide()
+        showingClearResult = false
+        if toClear != nil { endClear() }
+    }
+
+    @objc private func editJSONClicked() { show(json: true) }
 
     @objc private func homeBaseChanged() {
         HomeBase.set(homeBase.state == .on)

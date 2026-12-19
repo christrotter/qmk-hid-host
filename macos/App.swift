@@ -2,10 +2,10 @@ import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let log: LogStore, supervisor: Supervisor
-    private let logWindow: LogWindow, configWindow: ConfigWindow
+    private let logWindow: LogWindow
     private let picker = Picker(), profilesWindow: ProfilesWindow
     private let sync: SyncMonitor, backupWindow: BackupHistoryWindow
-    private let settingsWindow = SettingsWindow()
+    private let settingsWindow: SettingsWindow
     private let mainWindow: MainWindow
     private let hostPage: HostPage
     private let flashPage: FlashPage
@@ -26,27 +26,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         log = LogStore(path: logPath)
         let supervisor = Supervisor(host: host, config: config, log: log)
         self.supervisor = supervisor
-        configWindow = ConfigWindow(path: config, header: LoggingSummary(folder: URL(fileURLWithPath: logPath).deletingLastPathComponent())) {
+        let sync = SyncMonitor(configPath: config)
+        self.sync = sync
+        let hostPage = HostPage(supervisor: supervisor, log: log, sync: sync, hostPath: host, configPath: config)
+        self.hostPage = hostPage
+        settingsWindow = SettingsWindow(configPath: config, logFolder: URL(fileURLWithPath: logPath).deletingLastPathComponent(),
+                                        openLogs: [log, LogStore.flash], status: hostPage) {
             supervisor.restart()
         }
         profilesWindow = ProfilesWindow(configPath: config, picker: picker)
-        sync = SyncMonitor(configPath: config)
         backupWindow = BackupHistoryWindow(configPath: config) { supervisor.restart() }
         logWindow = LogWindow(logPath: logPath, backups: backupWindow)
-        hostPage = HostPage(supervisor: supervisor, log: log, sync: sync, hostPath: host, configPath: config)
         flashPage = FlashPage(configPath: config)
         firmware = FirmwareMonitor(configPath: config)
         flashPage.hostRunning = { if case .running = supervisor.state { return true } else { return false } }
         keycodesPage = KeycodesPage()
-        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .keycodes: keycodesPage, .flash: flashPage, .host: hostPage, .logs: logWindow,
-                                        .config: configWindow, .settings: settingsWindow])
+        mainWindow = MainWindow(pages: [.profiles: profilesWindow, .keycodes: keycodesPage, .flash: flashPage, .logs: logWindow,
+                                        .settings: settingsWindow])
         super.init()
         let main = mainWindow
         profilesWindow.present = { main.show(.profiles) }
         profilesWindow.hide = { main.orderOut() }
-        configWindow.present = { main.show(.config) }
         profilesWindow.dirtyChanged = { main.updateEdited() }
-        configWindow.dirtyChanged = { main.updateEdited() }
+        settingsWindow.dirtyChanged = { main.updateEdited() }
+        settingsWindow.present = { main.show(.settings) }
+        settingsWindow.restartWatch.host = { (supervisor.state, supervisor.startedAt) }
         let logs = logWindow
         hostPage.showLogs = {
             logs.showHostLog()
@@ -110,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        quitWithoutAsking || (confirmQuitDuringFlash() && configWindow.confirmDiscard() && profilesWindow.confirmDiscard()) ? .terminateNow : .terminateCancel
+        quitWithoutAsking || (confirmQuitDuringFlash() && settingsWindow.confirmDiscard() && profilesWindow.confirmDiscard()) ? .terminateNow : .terminateCancel
     }
 
     /// Quitting stops the host, which the flash walkthrough needs for every step after the copy.
@@ -224,7 +228,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func showHost() { mainWindow.show(.host) }
+    @objc private func showHost() { // the host's state is at the top of Settings
+        mainWindow.show(.settings)
+        settingsWindow.scrollToTop()
+    }
     @objc private func showSettings() { mainWindow.show(.settings) } // the main menu's Settings… (⌘,)
     @objc private func resolveConflict() {
         guard let status = sync.status else { return }

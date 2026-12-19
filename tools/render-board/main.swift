@@ -67,6 +67,14 @@ func render(fixtures: URL, out: URL) {
     let shown = layers.filter { !$0.host }
     guard let bottom = shown.first, let nav = shown.first(where: { $0.name == "_NAV" }) else { fail("fixtures: no _QWERTY or _NAV") }
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+    // the Settings tab's folders: empty ones, never the config folder or the logs (no home-base.json, no log files),
+    // and a firmware repo that doesn't exist, in the registration domain so nothing is written to the defaults
+    let empty = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("render-board-empty")
+    try? FileManager.default.removeItem(at: empty)
+    try? FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+    HomeBase.configDir = empty
+    Cleanup.tempFolder = empty
+    UserDefaults.standard.register(defaults: [FirmwareRepo.defaultsKey: "/opt/qmk_firmware"])
 
     let width: CGFloat = 1400
     let boardSize = NSSize(width: width, height: (width / DeviceBoardView(device: Devices.keyboard).aspect).rounded())
@@ -154,6 +162,13 @@ func render(fixtures: URL, out: URL) {
                                                             "term": 300, "holdMode": "permissive", "led": "RED"]))
             png(page.view, size: NSSize(width: 1400, height: 900), appearance: appearance, to: out.appendingPathComponent("keycodes-taphold-create-\(suffix)"))
             count += 6
+            // the Settings tab: a repo that isn't there and an empty config folder, so it's away, the same everywhere; the
+            // host's config is the fixture's
+            let settings = SettingsWindow(configPath: fixtures.appendingPathComponent("qmk-hid-host.json").path, logFolder: empty)
+            settings.willShow()
+            png(settings.view, size: NSSize(width: 1080, height: 1250), appearance: appearance,
+                to: out.appendingPathComponent("settings-\(suffix)"))
+            count += 1
         }
     }
     print("rendered \(count) images to \(out.path)")
