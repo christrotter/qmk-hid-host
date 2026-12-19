@@ -24,6 +24,9 @@ enum FirmwareRepo {
     }
 
     static var layersFile: URL? { url?.appendingPathComponent(keymapPath + "/layers.json") }
+    /// The board template the firmware is built from (the firmware's board-templates.md): the defaults, until a
+    /// keyboard has given its own layers-factory.json.
+    static var templateFile: URL? { url?.appendingPathComponent(keyboardPath + "/board-templates/arcboard-mk22/template.json") }
 
     /// Why the repo can't be used, or nil.
     static var problem: String? {
@@ -142,8 +145,8 @@ final class BaseLayers {
     }
 
     private(set) var source = Source.layerFile
-    /// What the dots and Use Factory compare with: the keyboard's layers-factory.json (the repo's layers.json with the
-    /// overlay, or when no keyboard has been seen at home base).
+    /// What the dots and Use Default compare with: the keyboard's layers-factory.json, the template its firmware was
+    /// built from (the repo's layers.json with the overlay; the repo's template when no keyboard has been seen).
     private(set) var factory: [BaseLayer] = []
     /// The layers as the keyboard should run them: layers.json (or the factory layers with the overlay over them).
     private(set) var layers: [BaseLayer] = []
@@ -190,7 +193,7 @@ final class BaseLayers {
         let configDir = configDir ?? HomeBase.configDir
         let factoryFile = configDir.appendingPathComponent(Self.factoryName)
         let namesFile = configDir.appendingPathComponent(Self.namesName)
-        let files: [URL?] = [HomeBase.layersFile, FirmwareRepo.layersFile, factoryFile, namesFile, overlayFile]
+        let files: [URL?] = [HomeBase.layersFile, FirmwareRepo.layersFile, FirmwareRepo.templateFile, factoryFile, namesFile, overlayFile]
         let stamp = ["\(source)", "\(HomeBase.isOn)"] + files.map { url in
             url.map { "\($0.path) \(Self.modified($0)?.timeIntervalSince1970 ?? 0)" } ?? "-"
         }
@@ -234,7 +237,8 @@ final class BaseLayers {
                 if let home = doc["homeBase"] as? [String: Any], let id = home["id"] as? String {
                     homeBase = (home["name"] as? String ?? "another Mac", id)
                 }
-                let factorySource = have(factoryFile) ? factoryFile : file
+                let template = FirmwareRepo.templateFile.flatMap { have($0) ? $0 : nil }
+                let factorySource = have(factoryFile) ? factoryFile : template ?? file
                 factory = (try? Self.parse(Data(contentsOf: factorySource))) ?? layers
             }
         } catch {

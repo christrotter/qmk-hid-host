@@ -709,12 +709,12 @@ mod tests {
         assert_eq!(&c.data[20..26], &[0, KIND_KEY, 0, 0, 0x01, 0x2B], "_QWERTY's first key, LCTL(KC_TAB)");
     }
 
-    // the firmware repo's layers.json and layer-names.json, every cell resolved (skipped on a Mac without the repo)
+    // the firmware repo's board template and layer-names.json, every cell resolved (skipped on a Mac without the repo)
     #[test]
     fn the_repo_layers_compile() {
         let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("git/qmk_firmware/keyboards/handwired/arcboard_mk22/keymaps/christrotter");
-        // as committed: a key or keycode the user made at home base isn't the factory's yet
-        let (Ok(doc), Ok(names)) = (crate::custom_keycodes::committed(&dir, "layers.json"), std::fs::read(dir.join("layer-names.json"))) else { return };
+        // the template, the factory layers: the keymap's layers.json is a board, which the user edits at home base
+        let (Ok(doc), Ok(names)) = (crate::custom_keycodes::repo_template(&dir), std::fs::read(dir.join("layer-names.json"))) else { return };
         let doc: Value = serde_json::from_slice(&doc).unwrap();
         let names: Value = serde_json::from_slice(&names).unwrap();
         // the keyboard's own keycodes, numbered as the keyboard would tell the host

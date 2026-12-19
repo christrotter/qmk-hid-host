@@ -17,10 +17,16 @@ use crate::layers::{DPAD_HALF, ENCODERS, ENCODER_LEDS, KEY_ROWS, LED_ROWS};
 pub const LAYERS_FILE: &str = "layers.json";
 pub const FACTORY_FILE: &str = "layers-factory.json";
 pub const NAMES_FILE: &str = "layer-names.json";
+/// A board's `{"id", "version"}`: the template it came from (the firmware's board-templates.md). The factory file has
+/// it from firmware built from a template, and a new factory file's replaces the board's (`factory_merge`).
+pub const TEMPLATE: &str = "template";
 // next to the config, written by the menu-bar app's Settings (phase 4): {"homeBase": true, "repo": "<qmk_firmware>"}
 pub const HOME_BASE_FILE: &str = "home-base.json";
 // the layer file's place in the firmware repo
 pub const REPO_LAYERS: &str = "keyboards/handwired/arcboard_mk22/keymaps/christrotter/layers.json";
+// the board template the firmware is built from (the firmware's board-templates.md): the factory layers as a template
+#[cfg(test)]
+pub const REPO_TEMPLATE: &str = "keyboards/handwired/arcboard_mk22/board-templates/arcboard-mk22/template.json";
 const DEFAULT_REPO: &str = "git/qmk_firmware"; // under the home folder, as the menu-bar app's Settings default it
 
 const TRANSPARENT_KEY: &str = "_______";
@@ -236,11 +242,11 @@ fn py_value(v: &Value) -> String {
     }
 }
 
-// homeBase as gen-layers.py writes it: name, then id
-fn home_base_line(hb: &Value) -> String {
+// homeBase as gen-layers.py writes it: name, then id; template: id, then version
+fn fields_line(v: &Value, keys: &[&str]) -> String {
     let mut fields = Vec::new();
-    for key in ["name", "id"] {
-        if let Some(v) = hb.get(key) {
+    for key in keys {
+        if let Some(v) = v.get(key) {
             fields.push(format!("{}: {}", py_string(key), py_value(v)));
         }
     }
@@ -251,8 +257,12 @@ fn home_base_line(hb: &Value) -> String {
 /// one-line diff in the repo. Keep them in step.
 pub fn format(doc: &Value) -> Vec<u8> {
     let mut lines = vec!["{".to_string(), format!("  \"version\": {},", doc.get("version").map(|v| v.to_string()).unwrap_or("1".into()))];
+    // the template and version the board came from (the firmware's board-templates.md)
+    if let Some(t) = doc.get(TEMPLATE).filter(|v| v.is_object()) {
+        lines.push(format!("  \"{TEMPLATE}\": {},", fields_line(t, &["id", "version"])));
+    }
     if let Some(hb) = doc.get("homeBase").filter(|v| v.is_object()) {
-        lines.push(format!("  \"homeBase\": {},", home_base_line(hb)));
+        lines.push(format!("  \"homeBase\": {},", fields_line(hb, &["name", "id"])));
     }
     lines.push("  \"layers\": [".to_string());
     let layers = layer_list(doc);
@@ -345,7 +355,8 @@ pub struct FactoryMerge {
 /// A new factory file, merged into the keyboard's layers.json, the current file winning (layers-on-keyboard.md, "A new
 /// factory file"): a cell unchanged since the old factory file takes the new one's; a cell changed in the current file
 /// keeps it, and is listed in `not_taken` if the factory changed it too, differently. The layers are the new file's,
-/// since they're the firmware's; the current file's other fields (homeBase) are kept. With no old factory file to
+/// since they're the firmware's, and so is its template (the template and version it was built from); the current
+/// file's other fields (homeBase, and its template when the new file names none) are kept. With no old factory file to
 /// tell an edited cell from an untouched one, every cell the current file has is kept.
 ///
 /// Custom keycodes are the user's as much as the factory's: one only the current file has is kept (one the old
@@ -388,8 +399,9 @@ pub fn factory_merge(old: Option<&Value>, current: &Value, new: &Value) -> Facto
         doc.remove(KEYCODES); // the cells above say which there are
     }
     if let (Some(doc), Some(cur)) = (shape.as_object_mut(), current.as_object()) {
+        let new_template = new.get(TEMPLATE).is_some();
         for (k, v) in cur {
-            if k != "layers" && k != "version" && k != KEYCODES {
+            if k != "layers" && k != "version" && k != KEYCODES && !(k == TEMPLATE && new_template) {
                 doc.insert(k.clone(), v.clone());
             }
         }
@@ -601,9 +613,10 @@ mod tests {
         let d = json!({
             "version": 1,
             "homeBase": { "id": "a1b2", "name": "ChrisPro" },
+            "template": { "version": "1.0.0", "id": "arcboard-mk22" },
             "layers": [ { "name": "_APP", "host": true }, { "name": "_X", "keys": [["KC_A", "LT(0,KC_N)"], ["KC_\"Q"]], "dpad": [["CYAN", [20, 200]]] } ]
         });
-        let want = "{\n  \"version\": 1,\n  \"homeBase\": {\"name\": \"ChrisPro\", \"id\": \"a1b2\"},\n  \"layers\": [\n    {\n      \"name\": \"_APP\",\n      \"host\": true\n    },\n    {\n      \"name\": \"_X\",\n      \"keys\": [\n        [\"KC_A\", \"LT(0,KC_N)\"],\n        [\"KC_\\\"Q\"]\n      ],\n      \"dpad\": [\n        [\"CYAN\", [20, 200]]\n      ]\n    }\n  ]\n}\n";
+        let want = "{\n  \"version\": 1,\n  \"template\": {\"id\": \"arcboard-mk22\", \"version\": \"1.0.0\"},\n  \"homeBase\": {\"name\": \"ChrisPro\", \"id\": \"a1b2\"},\n  \"layers\": [\n    {\n      \"name\": \"_APP\",\n      \"host\": true\n    },\n    {\n      \"name\": \"_X\",\n      \"keys\": [\n        [\"KC_A\", \"LT(0,KC_N)\"],\n        [\"KC_\\\"Q\"]\n      ],\n      \"dpad\": [\n        [\"CYAN\", [20, 200]]\n      ]\n    }\n  ]\n}\n";
         assert_eq!(String::from_utf8(format(&d)).unwrap(), want);
         assert_eq!(py_string("é"), "\"\\u00e9\"");
     }
@@ -615,6 +628,20 @@ mod tests {
         let Ok(bytes) = std::fs::read(&path) else { return };
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(String::from_utf8(format(&v)).unwrap(), String::from_utf8(bytes).unwrap());
+    }
+
+    // and the image's factory file, which gen-layers.py writes from the template (its --factory), and the menu-bar
+    // app's LayerFile.swift the same (skipped on a Mac without the repo)
+    #[test]
+    fn format_matches_the_factory_file() {
+        let path = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO).join(REPO_TEMPLATE);
+        let Ok(gen) = std::process::Command::new("python3").arg(path.parent().unwrap().join("../../keymaps/christrotter/gen-layers.py")).arg("--factory").output() else { return };
+        if !gen.status.success() {
+            return;
+        }
+        let v: Value = serde_json::from_slice(&gen.stdout).unwrap();
+        assert_eq!(v[TEMPLATE]["id"], json!("arcboard-mk22"));
+        assert_eq!(String::from_utf8(format(&v)).unwrap(), String::from_utf8(gen.stdout).unwrap());
     }
 
     // layers-on-keyboard.md's table: untouched takes the new default; changed here and not in the factory keeps it;
@@ -636,6 +663,12 @@ mod tests {
         assert_eq!(m.left_out.len(), 74 + 58 + 8 + 12 + 18, "every _GONE cell");
         assert!(!c.keys().any(|k| k.starts_with("_GONE.")));
         assert_eq!(m.doc["homeBase"]["name"], json!("ChrisPro"), "the current file's homeBase is kept");
+        // the template: the new factory file's, the firmware's; the current one's when the new file has none
+        current["template"] = json!({ "id": "arcboard-mk22", "version": "1.0.0" });
+        let mut newer = new.clone();
+        newer["template"] = json!({ "id": "arcboard-mk22", "version": "1.1.0" });
+        assert_eq!(factory_merge(Some(&old), &current, &newer).doc["template"]["version"], json!("1.1.0"));
+        assert_eq!(factory_merge(Some(&old), &current, &new).doc["template"]["version"], json!("1.0.0"));
         // the firmware reseeded an untouched file: nothing changes, nothing listed
         let m = factory_merge(Some(&old), &new, &new);
         assert_eq!((cells(&m.doc), m.not_taken.len()), (cells(&new), 0));

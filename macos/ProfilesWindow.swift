@@ -572,7 +572,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerDiscard.toolTip = "Throw away the unsaved layer changes  ⌘."
         layerReset.target = self
         layerReset.action = #selector(resetLayer)
-        layerReset.toolTip = "Put this layer back to the factory layout the keyboard's firmware was built with; Save Layers to put that on the keyboard"
+        layerReset.toolTip = "Put this layer back to the template the keyboard's firmware was built with; Save Layers to put that on the keyboard"
         layerMessage.textColor = Theme.secondaryText
         layerMessage.lineBreakMode = .byTruncatingTail
         layerMessage.setContentCompressionResistancePriority(.init(1), for: .horizontal)
@@ -742,7 +742,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         let applied = layerStatus["applied"] as? Int ?? 0
         let errors = layerStatus["errors"] as? [String] ?? []
         let changes = { (n: Int) in n == 1 ? "1 change" : "\(n) changes" }
-        let fromFactory = saved == 0 ? "the factory layout" : "\(changes(saved)) from the factory layout"
+        let fromTemplate = saved == 0 ? "the template, unchanged" : "\(changes(saved)) from the template"
         var text: String
         var problem = false
         if layers.source == .layerFile {
@@ -750,47 +750,47 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             let mine = layers.savedURL.flatMap { try? Data(contentsOf: $0) }.map { String(format: "%08x", LayerFile.crc32($0)) }
             // shown on the keyboard as a live edit (firmware 5.21.0) while its flash catches up
             if let mine, layerStatus["built_from"] as? String != mine, (layerStatus["live"] as? [String: Any])?["target"] as? String == mine {
-                return ("Saved: \(fromFactory). On the keyboard now; saving it to the keyboard's flash.", false)
+                return ("Saved: \(fromTemplate). On the keyboard now; saving it to the keyboard's flash.", false)
             }
             if let mine, layerStatus["built_from"] as? String != mine, layerStatus["keyboard"] as? String != "offline" {
-                return ("Saved: \(fromFactory). Waiting for the host to put it on the keyboard (is it running?).", false)
+                return ("Saved: \(fromTemplate). Waiting for the host to put it on the keyboard (is it running?).", false)
             }
             switch layerStatus["keyboard"] as? String {
-            case "applied": text = "On the keyboard: \(fromFactory)."
+            case "applied": text = "On the keyboard: \(fromTemplate)."
             case "pending": text = "On the keyboard once every key is up."
             case "stale", "none": text = "Not on the keyboard yet: the host is building it."
             case "other-firmware": text = "The keyboard's firmware changed; the host is building the layers for it again."
-            case "damaged": text = "The keyboard couldn't read its layers, so it's using the factory layout; the host sends them once more."; problem = true
+            case "damaged": text = "The keyboard couldn't read its layers, so it's using the template it was built with; the host sends them once more."; problem = true
             case "refused":
-                text = "The keyboard refused these layers: no key would be QK_BOOT or reach _MGMT. It's using the factory layout."; problem = true
-            case "safe-start": text = "Safe start: the keyboard is using the factory layout until it's plugged in again."; problem = true
-            case "offline": text = HomeBase.isOn ? "Saved: \(fromFactory). On the keyboard when it connects." : "The keyboard's layers, as last seen."
-            case "paused": text = "Saved: \(fromFactory). A firmware flash is under way; the host checks the layers once it's over."
-            default: text = "Saved: \(fromFactory)."
+                text = "The keyboard refused these layers: no key would be QK_BOOT or reach _MGMT. It's using the template it was built with."; problem = true
+            case "safe-start": text = "Safe start: the keyboard is using the template it was built with until it's plugged in again."; problem = true
+            case "offline": text = HomeBase.isOn ? "Saved: \(fromTemplate). On the keyboard when it connects." : "The keyboard's layers, as last seen."
+            case "paused": text = "Saved: \(fromTemplate). A firmware flash is under way; the host checks the layers once it's over."
+            default: text = "Saved: \(fromTemplate)."
             }
             if let (pedals, bad) = pedalsLayerStatus() {
                 text += " " + pedals
                 problem = problem || bad
             }
             if let notTaken = layerStatus["factory_not_taken"] as? [String], let first = notTaken.first {
-                text += " \(notTaken.count == 1 ? "1 change" : "\(notTaken.count) changes") in the new firmware's factory layout not taken, "
-                    + "because you'd changed \(notTaken.count == 1 ? "that key" : "those keys") (\(first)\(notTaken.count > 1 ? ", …" : "")): Use Factory takes one."
+                text += " \(notTaken.count == 1 ? "1 change" : "\(notTaken.count) changes") in the new firmware's template not taken, "
+                    + "because you'd changed \(notTaken.count == 1 ? "that key" : "those keys") (\(first)\(notTaken.count > 1 ? ", …" : "")): Use Default takes one."
             }
         } else {
             let overlay = file.url.deletingLastPathComponent().appendingPathComponent(BaseLayers.overlayName)
             let savedAt = ((try? FileManager.default.attributesOfItem(atPath: overlay.path))?[.modificationDate] as? Date)
                 .map { Int($0.timeIntervalSince1970) } ?? 0
             let builtFrom = layerStatus["source_mtime"] as? Int ?? 0
-            if saved == 0, savedAt == 0 { return ("No changes from the factory layout.", false) }
+            if saved == 0, savedAt == 0 { return ("No changes from the template.", false) }
             if savedAt > builtFrom { return ("Saved. Waiting for the host to put it on the keyboard (is it running?).", false) }
             switch layerStatus["keyboard"] as? String {
-            case "applied": text = saved == 0 ? "The factory layout, on the keyboard." : "On the keyboard: \(changes(applied)) from the factory layout."
+            case "applied": text = saved == 0 ? "The template, unchanged, on the keyboard." : "On the keyboard: \(changes(applied)) from the template."
             case "pending": text = "On the keyboard once every key is up."
-            case "none": text = saved == 0 ? "The factory layout, on the keyboard." : "Not on the keyboard yet."
+            case "none": text = saved == 0 ? "The template, unchanged, on the keyboard." : "Not on the keyboard yet."
             case "other-firmware": text = "The keyboard's firmware changed; the host is building your changes for it again."
-            case "damaged": text = "The keyboard couldn't read your changes, so it's using the factory layout; the host sends them once more."; problem = true
+            case "damaged": text = "The keyboard couldn't read your changes, so it's using the template it was built with; the host sends them once more."; problem = true
             case "refused":
-                text = "The keyboard refused your changes: no key would be QK_BOOT or reach _MGMT. It's using the factory layout."; problem = true
+                text = "The keyboard refused your changes: no key would be QK_BOOT or reach _MGMT. It's using the template it was built with."; problem = true
             case "safe-start": text = "Safe start: the keyboard is ignoring your changes until it's plugged in again."; problem = true
             case "unsupported": text = "Saved, but the keyboard's firmware is older than 5.11.0, so it can't use them yet."; problem = true
             case "offline": text = "Saved. On the keyboard when one connects."
@@ -930,7 +930,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             let where_ = on.isEmpty ? "" : " on " + (on.count == 1 ? on[0] : on.dropLast().joined(separator: ", ") + " and " + on.last!)
             let n = cells == 1 ? "1 key" : "\(cells) keys"
             let text = writer == "firmware"
-                ? "The keyboard's layers were reset to the factory layout: \(n)\(where_) differ from the repo's layers.json. Bring the reset into layers.json, or put the repo's layers back on the keyboard?"
+                ? "The keyboard's layers were reset to the template: \(n)\(where_) differ from the repo's layers.json. Bring the reset into layers.json, or put the repo's layers back on the keyboard?"
                 : "\(writer) changed \(n)\(where_) while you were away. Bring them into layers.json?"
             band.show(text, buttons: ["Bring Them In", "Keep the Repo's", "Later"])
         case .rival(let name):
@@ -1122,7 +1122,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerBoard.changed = layers.isChanged(layerBoard.shown!, from: layers.factory.first { $0.name == layer.name })
         showPedals()
         let below = layerBoard.below.flatMap { $0.name == layer.name ? nil : $0.title }
-        layerNote.stringValue = "\(layer.title): \(layers.sourceNote), changes from the factory layout marked with a dot. Click a key, dpad, encoder or pedal to change it."
+        layerNote.stringValue = "\(layer.title): \(layers.sourceNote), changes from the template marked with a dot. Click a key, dpad, encoder or pedal to change it."
             + (below.map { " Faint labels are transparent keys, showing \($0)'s." } ?? "")
         updateLayerBar()
     }
@@ -1323,7 +1323,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             cell.icon.alphaValue = 1
             cell.title.stringValue = (layer?.title ?? name) + (edited ? "  •" : "")
             cell.title.toolTip = edited ? "Unsaved changes" : nil
-            cell.subtitle.stringValue = saved == 0 ? "factory layout" : saved == 1 ? "1 change" : "\(saved) changes"
+            cell.subtitle.stringValue = saved == 0 ? "template" : saved == 1 ? "1 change" : "\(saved) changes"
             cell.kind.stringValue = RowKind.baseLayer.rawValue
             cell.running = true
             cell.swatchColour = layer.flatMap(layerColour)

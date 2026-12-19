@@ -84,7 +84,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
     private let linesField = NSTextField(wrappingLabelWithString: "")
     private let warningsField = NSTextField(wrappingLabelWithString: "")
     private let factoryField = NSTextField(wrappingLabelWithString: "")
-    private lazy var factoryButton = ThemedButton(title: "Use Factory", target: self, action: #selector(useFactory))
+    private lazy var factoryButton = ThemedButton(title: "Use Default", target: self, action: #selector(useFactory))
     private lazy var factoryRow = NSStackView(views: [factoryField, factoryButton])
     private let cellControl = ThemedSegmentedControl()
     private let search = KeycodeEntry()
@@ -152,7 +152,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         warningsField.textColor = Theme.problem
         factoryButton.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: nil)
         factoryButton.imagePosition = .imageLeading
-        factoryButton.toolTip = "Go back to what the firmware has here: the key and its leds"
+        factoryButton.toolTip = "Go back to the template's default here: the key and its leds"
         factoryRow.alignment = .firstBaseline
         factoryRow.spacing = 8
         let words = NSStackView(views: [titleField, shownField, linesField, factoryRow])
@@ -265,7 +265,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         shownField.isHidden = cells.count != 1
         linesField.stringValue = header.lines.joined(separator: "\n")
         linesField.isHidden = header.lines.isEmpty
-        factoryField.stringValue = header.factory.map { "Factory: \($0)" } ?? ""
+        factoryField.stringValue = header.factory.map { "Default: \($0)" } ?? ""
         factoryRow.isHidden = header.factory == nil
         warningsField.stringValue = header.warnings.joined(separator: "\n")
         warningsField.isHidden = header.warnings.isEmpty

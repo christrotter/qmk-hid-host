@@ -482,7 +482,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             }
         default: break
         }
-        if changed?(target(part)) == true { lines.append("changed from the factory layout") }
+        if changed?(target(part)) == true { lines.append("changed from the template") }
         return lines.joined(separator: "\n")
     }
 

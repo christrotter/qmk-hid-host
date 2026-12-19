@@ -44,9 +44,14 @@ enum LayerFile {
         }
     }
 
-    /// The whole file, from its JSON (JSONSerialization's), homeBase as name then id.
+    /// The whole file, from its JSON (JSONSerialization's), template as id then version, homeBase as name then id.
     static func format(_ root: [String: Any]) -> Data {
         var lines = ["{", "  \"version\": \((root["version"] as? Int) ?? 1),"]
+        // the template and version the board came from (the firmware's board-templates.md)
+        if let template = root["template"] as? [String: Any] {
+            let fields = ["id", "version"].compactMap { k in template[k].map { "\(pyString(k)): \(pyValue($0))" } }
+            lines.append("  \"template\": {\(fields.joined(separator: ", "))},")
+        }
         if let home = root["homeBase"] as? [String: Any] {
             let fields = ["name", "id"].compactMap { k in home[k].map { "\(pyString(k)): \(pyValue($0))" } }
             lines.append("  \"homeBase\": {\(fields.joined(separator: ", "))},")

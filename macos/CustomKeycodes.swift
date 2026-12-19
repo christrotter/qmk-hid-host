@@ -228,7 +228,8 @@ final class CustomKeycodeStore {
         // the renders' fixtures have their own layer-names.json beside the layers.json
         let namesFile = fixedFile.map { $0.deletingLastPathComponent().appendingPathComponent(BaseLayers.namesName) }
             ?? configDir.appendingPathComponent(BaseLayers.namesName)
-        let now = [file, factoryFile, namesFile].map(Self.modified)
+        let template = fixedFile == nil ? FirmwareRepo.templateFile : nil
+        let now = [file, factoryFile, template, namesFile].map(Self.modified)
         guard now != stamp || keycodes.isEmpty && problem == nil else { return false }
         stamp = now
         guard let doc = Self.read(file) else {
@@ -240,7 +241,8 @@ final class CustomKeycodeStore {
         layersDoc = doc
         keycodes = doc["keycodes"] as? [String: [String: Any]] ?? [:]
         layerNames = (doc["layers"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
-        factory = fixedFile == nil ? Self.read(factoryFile)?["keycodes"] as? [String: [String: Any]] : nil
+        // the keyboard's factory file, else the repo's template (the firmware's board-templates.md)
+        factory = fixedFile == nil ? (Self.read(factoryFile) ?? Self.read(template))?["keycodes"] as? [String: [String: Any]] : nil
         let names: KeymapNames
         if let n = Self.read(namesFile) {
             names = KeymapNames(names: n)

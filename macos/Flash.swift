@@ -612,7 +612,7 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
     default:
         add("Layers overlay", .warn, "the keyboard says \(layers!); the host rebuilds it after the flash")
     }
-    add("Lockout", .pass, "the build checked its factory layers have a way out, and the keyboard refuses an overlay without one")
+    add("Lockout", .pass, "the build checked its template's layers have a way out, and the keyboard refuses an overlay without one")
     return (items, plan)
 }
 

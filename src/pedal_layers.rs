@@ -336,11 +336,11 @@ mod tests {
         assert_eq!(block.cells, 32);
     }
 
-    // the firmware repo's layers.json: every pedal cell resolves with the pedals' own keycodes (skipped without the repo)
+    // the firmware repo's board template: every pedal cell resolves with the pedals' own keycodes (skipped without the repo)
     #[test]
     fn the_repo_layers_compile() {
         let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("git/qmk_firmware/keyboards/handwired/arcboard_mk22/keymaps/christrotter");
-        let (Ok(doc), Ok(names)) = (std::fs::read(dir.join("layers.json")), std::fs::read(dir.join("layer-names.json"))) else { return };
+        let (Ok(doc), Ok(names)) = (crate::custom_keycodes::repo_template(&dir), std::fs::read(dir.join("layer-names.json"))) else { return };
         let doc: Value = serde_json::from_slice(&doc).unwrap();
         let names = Names::parse(&serde_json::from_slice(&names).unwrap());
         let block = compile(&doc, &names, &keyboard(1), &pedal_custom(), 2).unwrap();

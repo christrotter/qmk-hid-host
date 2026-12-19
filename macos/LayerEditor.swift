@@ -290,7 +290,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
     func editorUseFactory() {
         guard let (layerName, target, name) = current, let base = factory(layerName) else { return }
         let keys = values(base, target), ledCells = leds(base, target)
-        change(layerName, "Use Factory for \(name)") { l in
+        change(layerName, "Use Default for \(name)") { l in
             for (i, v) in keys.enumerated() { Self.put(key: v, row: i, target: target, in: &l) }
             for (i, v) in ledCells.enumerated() { Self.put(led: v, row: i, target: target, in: &l) }
         }

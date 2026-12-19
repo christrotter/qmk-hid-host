@@ -334,7 +334,7 @@ final class KeycodeForm: NSView {
             let describe = NSStackView(views: [label("Description"), detailField])
             describe.spacing = 10
             let delete = ThemedButton(title: "Delete", target: self, action: #selector(deletePressed))
-            let factory = ThemedButton(title: "Use Factory", target: self, action: #selector(factoryPressed))
+            let factory = ThemedButton(title: "Use Default", target: self, action: #selector(factoryPressed))
             deleteButton = delete
             factoryButton = factory
             let everywhere = ThemedButton(title: "Take Off and Delete", target: self, action: #selector(deleteEverywherePressed))
@@ -1155,7 +1155,7 @@ final class KeycodesPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewD
         let dot = NSTextField(labelWithString: changed ? "●" : "")
         dot.font = Theme.small
         dot.textColor = Theme.accent
-        dot.toolTip = changed ? (store.factoryEntry(k.name) == nil ? "yours: not in the factory keycodes" : "changed from the factory's") : nil
+        dot.toolTip = changed ? (store.factoryEntry(k.name) == nil ? "yours: not in the template" : "changed from the template's") : nil
         dot.translatesAutoresizingMaskIntoConstraints = false
         dot.widthAnchor.constraint(equalToConstant: 14).isActive = true
         let does = NSTextField(labelWithString: k.words)
@@ -1208,8 +1208,8 @@ final class KeycodesPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewD
             if !using.isEmpty { return "\(name) is part of \(using.joined(separator: ", ")): change those first." }
             if !uses.isEmpty {
                 let places = uses.count == 1 ? uses[0] : uses.dropLast().joined(separator: ", ") + " and " + uses.last!
-                form?.offerDeleteEverywhere("\(name) is on \(places). Take Off and Delete puts each of those keys back to the keyboard's "
-                    + "factory key (transparent where that was \(name) too), takes it out of the profiles, and deletes it. ⌘Z puts it all back.")
+                form?.offerDeleteEverywhere("\(name) is on \(places). Take Off and Delete puts each of those keys back to the template's "
+                    + "key (transparent where that was \(name) too), takes it out of the profiles, and deletes it. ⌘Z puts it all back.")
                 return nil
             }
             if let problem = self.apply(name, nil, action: "Delete \(name)") { return problem }

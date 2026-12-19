@@ -383,16 +383,12 @@ pub fn numbers(
 // what the profile pusher resolves custom keycodes by: a version that counts changes, and the numbers
 static PUBLISHED: std::sync::Mutex<(u64, Option<HashMap<String, u16>>)> = std::sync::Mutex::new((0, None));
 
-/// A file in the firmware repo as committed (`git show HEAD:`), else as it is on disk: the tests that compare the
-/// repo's layers.json with the firmware built from it (layers.c, the #defines) read this, so a keycode or key the user
-/// made at home base, which the app writes into the repo's file, doesn't fail them before it's committed.
+/// The board template the firmware is built from (the firmware's board-templates.md), read as the bytes of a file in
+/// the keymap folder: the tests that compare the repo's factory layers with the firmware built from them (layers.c,
+/// the #defines) read this. The keymap's own layers.json is a board, which the app edits at home base.
 #[cfg(test)]
-pub(crate) fn committed(dir: &std::path::Path, name: &str) -> std::io::Result<Vec<u8>> {
-    let shown = std::process::Command::new("git").arg("-C").arg(dir).arg("show").arg(format!("HEAD:./{name}")).output();
-    match shown {
-        Ok(out) if out.status.success() => Ok(out.stdout),
-        _ => std::fs::read(dir.join(name)),
-    }
+pub(crate) fn repo_template(keymap_dir: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(keymap_dir.join("../../board-templates/arcboard-mk22/template.json"))
 }
 
 /// Hands the pusher a layers.json's single custom keycodes as this keyboard numbers them (the sync worker, each time
@@ -448,7 +444,7 @@ mod tests {
     fn repo_keycodes_match_the_keymap() {
         let dir = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default()
             .join("git/qmk_firmware/keyboards/handwired/arcboard_mk22/keymaps/christrotter");
-        let (Ok(doc), Ok(names)) = (committed(&dir, "layers.json"), std::fs::read(dir.join("layer-names.json"))) else { return };
+        let (Ok(doc), Ok(names)) = (repo_template(&dir), std::fs::read(dir.join("layer-names.json"))) else { return };
         let doc: Value = serde_json::from_slice(&doc).unwrap();
         let names = crate::layer_file::Names::parse(&serde_json::from_slice(&names).unwrap());
         let layer_names: Vec<String> = doc["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
@@ -533,7 +529,7 @@ mod tests {
     fn repo_section_matches_the_compiled_table() {
         let dir = repo_dir();
         let (Ok(doc), Ok(names), Ok(c)) =
-            (committed(&dir, "layers.json"), std::fs::read(dir.join("layer-names.json")), std::fs::read_to_string(dir.join("layers.c")))
+            (repo_template(&dir), std::fs::read(dir.join("layer-names.json")), std::fs::read_to_string(dir.join("layers.c")))
         else {
             return;
         };
