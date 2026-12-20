@@ -1,5 +1,8 @@
 import AppKit
 
+private let demoAboutText = "Runs each of the board's animation presets in turn on the keys, fins, encoders and WLED, "
+    + "until a key is pressed or the keyboard sleeps. Firmware 5.34.0."
+
 /// The Settings tab (Settings…, ⌘,): one form in sections. Host: the host's state, with Start / Restart / Stop
 /// (`HostPage`). App: the look, whether 8-bit takes the keyboard's colour
 /// palette, light / dark. This Mac: the firmware repo and home base, and the keyboard and pedals the board draws. Host
@@ -43,6 +46,10 @@ final class SettingsWindow: NSObject, TabPage {
     private let clear = ThemedButton(title: "Clear Temp Files and Logs…", target: nil, action: nil)
     private let cancelClear = ThemedButton(title: "Cancel", target: nil, action: nil)
     private let clearNote = NSTextField(wrappingLabelWithString: "")
+    private let startDemo = ThemedButton(title: "Start Demo", target: nil, action: nil)
+    private let stopDemo = ThemedButton(title: "Stop", target: nil, action: nil)
+    private let demoNote = NSTextField(wrappingLabelWithString: demoAboutText)
+    private static let demoAbout = demoAboutText
     /// What the first click found, waiting for the second to delete it.
     private var toClear: [Cleanup.Item]?
     private var disarm: Timer?
@@ -179,6 +186,15 @@ final class SettingsWindow: NSObject, TabPage {
         let clearButtons = NSStackView(views: [clear, cancelClear])
         clearButtons.spacing = 8
         clearNote.preferredMaxLayoutWidth = 460
+        startDemo.target = self
+        startDemo.action = #selector(demoClicked(_:))
+        startDemo.toolTip = "Asks the keyboard for demo mode (the host's demo-request.json)"
+        stopDemo.target = self
+        stopDemo.action = #selector(demoClicked(_:))
+        stopDemo.toolTip = "Ends demo mode, as a key press does"
+        let demoButtons = NSStackView(views: [startDemo, stopDemo])
+        demoButtons.spacing = 8
+        demoNote.preferredMaxLayoutWidth = 460
 
         func heading(_ text: String) -> [NSView] {
             let field = NSTextField(labelWithString: text)
@@ -215,6 +231,8 @@ final class SettingsWindow: NSObject, TabPage {
             [label("One-shot timeout"), oneShotRow],
             [none, k.explain],
             [none, keyboardBar],
+            [label("Demo"), demoButtons],
+            [none, demoNote],
             heading("Logs and temp files"),
             [none, logging],
             [none, clearButtons],
@@ -233,6 +251,7 @@ final class SettingsWindow: NSObject, TabPage {
         row(palette)?.yPlacement = .center
         row(appearance)?.topPadding = 8
         row(keyboardDevice)?.topPadding = 8 // after the home base rows
+        if let demo = rows.firstIndex(where: { $0.last === demoNote }) { grid.row(at: demo - 1).topPadding = 12 } // after the keyboard's bar
         if let devices = rows.firstIndex(where: { $0.last === host.devices }) { grid.row(at: devices + 1).topPadding = 8 } // Config file
         grid.columnSpacing = 12
         grid.rowSpacing = 10
@@ -335,6 +354,8 @@ final class SettingsWindow: NSObject, TabPage {
         repoNote.stringValue = FirmwareRepo.problem ?? (HomeBase.isOn ? "The Keyboard tab's layers are its layers.json." : "Not used: this Mac is away.")
         repoNote.textColor = FirmwareRepo.problem == nil || !HomeBase.isOn ? Theme.secondaryText : Theme.problem
         repoNote.font = paletteNote.font
+        demoNote.font = paletteNote.font
+        demoNote.textColor = Theme.secondaryText
         homeBase.state = HomeBase.isOn ? .on : .off
         homeBase.attributedTitle = NSAttributedString(string: homeBase.title, attributes: [
             .foregroundColor: Theme.text, .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
@@ -405,6 +426,22 @@ final class SettingsWindow: NSObject, TabPage {
             FirmwareRepo.url = url
             HomeBase.set(HomeBase.isOn) // the host reads the repo from home-base.json
             self?.refresh()
+        }
+    }
+
+    // MARK: demo mode (the firmware's led-animations.md, R5)
+
+    /// Start Demo or Stop: demo-request.json next to the config, which the host takes and deletes (providers/demo.rs).
+    @objc private func demoClicked(_ sender: NSButton) {
+        let start = sender === startDemo
+        let url = configDir.appendingPathComponent("demo-request.json")
+        do {
+            try Data("{\"action\": \"\(start ? "start" : "stop")\"}\n".utf8).write(to: url, options: .atomic)
+            demoNote.stringValue = start ? "Asked the keyboard for the demo: a key press ends it. " + Self.demoAbout : "Asked the keyboard to end the demo."
+            demoNote.textColor = Theme.secondaryText
+        } catch {
+            demoNote.stringValue = "Couldn't write \(url.path): \(error.localizedDescription)"
+            demoNote.textColor = Theme.problem
         }
     }
 

@@ -120,6 +120,8 @@ fn get_providers(
         providers::meeting::MeetingProvider::new(host_to_device_sender.clone(), device_to_host_sender.clone()),
         // a Build & Flash run under way: the keyboard's construction stripes, see providers/flash_run.rs
         providers::flash_run::FlashRunProvider::new(host_to_device_sender.clone()),
+        // demo mode from the app's Start Demo, see providers/demo.rs
+        providers::demo::DemoProvider::new(host_to_device_sender.clone()),
     ];
 }
 
