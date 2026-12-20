@@ -192,6 +192,19 @@ enum FirmwareHistory {
         return all.sorted { ($0.built ?? .distantPast, $0.name) > ($1.built ?? .distantPast, $1.name) }
     }
 
+    /// What the list is made from, as names and modification times: each `.uf2` and its sidecar `.json`, in the folder
+    /// and known-good. A change means a build was added, kept, trashed or got its sidecar, here or outside the app.
+    static func signature(_ dir: URL) -> String {
+        func entries(_ folder: URL) -> [String] {
+            let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            return urls.filter { ["uf2", "json"].contains($0.pathExtension) }.map { url in
+                let time = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince1970 ?? 0
+                return "\(url.lastPathComponent)@\(time)"
+            }
+        }
+        return (entries(dir) + entries(dir.appendingPathComponent("known-good")).map { "known-good/" + $0 }).sorted().joined(separator: "|")
+    }
+
     /// The build whose image a half reports, if any.
     static func matching(_ crc: UInt32?, length: Int?, in builds: [ArchivedBuild]) -> ArchivedBuild? {
         guard let crc else { return nil }

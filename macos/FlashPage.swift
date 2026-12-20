@@ -22,6 +22,10 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private var building: Process?
     private var timer: Timer?
     private var showing = false
+    /// The archive as the list last read it (`FirmwareHistory.signature`), and when it was last compared, once a second
+    /// while the tab shows, so a build made, kept or trashed outside the app turns up by itself
+    private var archiveSignature = ""
+    private var archiveChecked = Date.distantPast
     private var drive: (url: URL, info: String)?
     /// Flash Keyboard was pressed with a half already on the build: the page asks, in its instructions line, before it starts
     private var confirming: (build: String, question: String, both: Bool)?
@@ -167,10 +171,14 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
 
     private func reload() {
         let keep = selected?.uf2
+        let acknowledged = acknowledge.state
+        archiveSignature = historyDir.map(FirmwareHistory.signature) ?? ""
+        archiveChecked = Date()
         builds = historyDir.map(FirmwareHistory.load) ?? []
         table.reloadData()
         let row = builds.firstIndex { $0.uf2 == keep } ?? (builds.isEmpty ? -1 : 0)
         if row >= 0 { table.selectRowIndexes([row], byExtendingSelection: false) }
+        if keep != nil && selected?.uf2 == keep { acknowledge.state = acknowledged } // the same build: its warnings stay accepted
         status = FirmwareStatus.read(dir: dir)
         refreshChecks()
     }
@@ -355,7 +363,15 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
             run.tick()
         }
         FlashRunFlag.update(dir: dir, build: isFlashing ? run?.build.name : nil)
-        if key != statusKey || driveChanged {
+        var archiveChanged = false
+        if showing && Date().timeIntervalSince(archiveChecked) >= 1 {
+            archiveChecked = Date()
+            archiveChanged = (historyDir.map(FirmwareHistory.signature) ?? "") != archiveSignature
+        }
+        if archiveChanged {
+            statusKey = key
+            reload() // rereads the list and the status, and refreshes the checks
+        } else if key != statusKey || driveChanged {
             statusKey = key
             if showing { refreshChecks(); table.reloadData() }
         } else {
