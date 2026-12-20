@@ -131,6 +131,11 @@ struct BaseLayer: Equatable {
     /// The wing's led panel: each half's logo, then its surround, the left half first. layers.json's optional
     /// panelLeds; without them transparent. The keyboard reads them from firmware 5.28.0.
     var panelLeds: [String] = Array(repeating: "___t___", count: BaseLayers.panelCount)
+    /// Each key led's and dpad led's animation (the firmware's led-animations.md, R1; firmware 5.30.0), in leds' and
+    /// dpad's order: `___t___` (none), a preset's name, or a tuned cell as its JSON text (`{"period": 4000, "preset":
+    /// "breathe"}`, BaseLayers.animCell). layers.json's optional ledAnims and dpadAnims; without them none.
+    var ledAnims: [String] = Array(repeating: "___t___", count: BaseLayers.ledCount)
+    var dpadAnims: [String] = Array(repeating: "___t___", count: BaseLayers.dpadCount)
 
     var title: String { name.hasPrefix("_") ? String(name.dropFirst()) : name }
     /// What the keyboard's screens show for it.
@@ -330,7 +335,9 @@ final class BaseLayers {
                 + (a.pedalLeds[i] != b.pedalLeds[i] ? ["\(a.name).pedalLeds.\(at)"] : [])
         }
         let panel = (0..<panelCount).filter { a.panelLeds[$0] != b.panelLeds[$0] }.map { "\(a.name).panelLeds.\($0 / 2).\($0 % 2)" }
-        return fields + cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals + panel
+        let anims = (0..<ledCount).filter { a.ledAnims[$0] != b.ledAnims[$0] }.map { cell(a.name, "ledAnims", $0, rows: ledRows) }
+            + (0..<dpadCount).filter { a.dpadAnims[$0] != b.dpadAnims[$0] }.map { cell(a.name, "dpadAnims", $0, rows: [4, 4]) }
+        return fields + cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals + panel + anims
     }
 
     private var overlayCells: [String: Any] { overlay["cells"] as? [String: Any] ?? [:] }
@@ -399,8 +406,8 @@ final class BaseLayers {
         return { target in
             let names: [String]
             switch target {
-            case .key(let index, let led): names = [cell("keys", index)] + (led.map { [cell("leds", $0)] } ?? [])
-            case .dpad(let index, let led): names = [cell("keys", index)] + (led.map { [cell("dpad", $0)] } ?? [])
+            case .key(let index, let led): names = [cell("keys", index)] + (led.map { [cell("leds", $0), cell("ledAnims", $0)] } ?? [])
+            case .dpad(let index, let led): names = [cell("keys", index)] + (led.map { [cell("dpad", $0), cell("dpadAnims", $0)] } ?? [])
             case .encoder(let e): names = (0..<2).map { "\(layer).encoders.\(e).\($0)" } + (0..<3).map { "\(layer).encoderLeds.\(e).\($0)" }
             case .pedal(let i): names = [cell("pedalKeys", i), cell("pedalLeds", i)]
             case .panel(let i): names = [cell("panelLeds", i)]
@@ -414,8 +421,12 @@ final class BaseLayers {
         { target in
             guard let factory else { return false }
             switch target {
-            case .key(let index, let led): return layer.keys[index] != factory.keys[index] || led.map { layer.leds[$0] != factory.leds[$0] } == true
-            case .dpad(let index, let led): return layer.keys[index] != factory.keys[index] || led.map { layer.dpad[$0] != factory.dpad[$0] } == true
+            case .key(let index, let led):
+                return layer.keys[index] != factory.keys[index]
+                    || led.map { layer.leds[$0] != factory.leds[$0] || layer.ledAnims[$0] != factory.ledAnims[$0] } == true
+            case .dpad(let index, let led):
+                return layer.keys[index] != factory.keys[index]
+                    || led.map { layer.dpad[$0] != factory.dpad[$0] || layer.dpadAnims[$0] != factory.dpadAnims[$0] } == true
             case .encoder(let e): return layer.encoders[e] != factory.encoders[e] || layer.encoderLeds[e] != factory.encoderLeds[e]
             case .pedal(let i): return layer.pedalKeys[i] != factory.pedalKeys[i] || layer.pedalLeds[i] != factory.pedalLeds[i]
             case .panel(let i): return layer.panelLeds[i] != factory.panelLeds[i]
@@ -477,6 +488,14 @@ final class BaseLayers {
                 // and the wing panel's
                 if list[i]["panelLeds"] != nil || layer.panelLeds.contains(where: { $0 != "___t___" }) {
                     list[i]["panelLeds"] = LayerFile.rows(layer.panelLeds, [2, 2]).map(json)
+                }
+                // and the led animations
+                let anim = { (cells: [String]) in cells.map(Self.animJSON) }
+                if list[i]["ledAnims"] != nil || layer.ledAnims.contains(where: { $0 != "___t___" }) {
+                    list[i]["ledAnims"] = LayerFile.rows(layer.ledAnims, Self.ledRows).map(anim)
+                }
+                if list[i]["dpadAnims"] != nil || layer.dpadAnims.contains(where: { $0 != "___t___" }) {
+                    list[i]["dpadAnims"] = LayerFile.rows(layer.dpadAnims, [4, 4]).map(anim)
                 }
             }
             root["layers"] = list
@@ -569,6 +588,24 @@ final class BaseLayers {
         }
     }
 
+    /// An animation cell as BaseLayer keeps it: a name as it is, a tuned cell as its JSON text, fields sorted.
+    static func animCell(_ value: Any) -> String? {
+        switch value {
+        case let s as String: return s
+        case let d as [String: Any]: return LayerFile.pyValue(d)
+        default: return nil
+        }
+    }
+
+    /// An animation cell as layers.json has it.
+    static func animJSON(_ cell: String) -> Any {
+        guard cell.hasPrefix("{"), let data = cell.data(using: .utf8), let v = try? JSONSerialization.jsonObject(with: data) else { return cell }
+        return v
+    }
+
+    /// The animation presets by name (layers.json's `animations`), the file's as read.
+    var animationPresets: [String: [String: Any]] { doc["animations"] as? [String: [String: Any]] ?? [:] }
+
     static func parse(_ data: Data) throws -> [BaseLayer] {
         // a board (version 1) or a board template (format 1)
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any], root["version"] as? Int == 1 || root["format"] as? Int == 1,
@@ -609,6 +646,14 @@ final class BaseLayers {
             if layer["pedalKeys"] != nil { out.pedalKeys = try flat("pedalKeys", pedalCount) }
             if layer["pedalLeds"] != nil { out.pedalLeds = try flat("pedalLeds", pedalCount) }
             if layer["panelLeds"] != nil { out.panelLeds = try flat("panelLeds", panelCount) }
+            func anims(_ field: String, _ count: Int) throws -> [String]? {
+                guard let rows = layer[field] as? [[Any]] else { return nil }
+                let cells = rows.flatMap { $0 }.compactMap(animCell)
+                guard cells.count == count else { throw BadFile(errorDescription: "\(name): \(field) should have \(count) cells") }
+                return cells
+            }
+            if let a = try anims("ledAnims", ledCount) { out.ledAnims = a }
+            if let a = try anims("dpadAnims", dpadCount) { out.dpadAnims = a }
             return out
         }
     }

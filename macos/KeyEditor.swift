@@ -69,6 +69,10 @@ protocol KeyEditorSource: AnyObject {
     func editorLedStart(led: Int) -> (hue: Int, sat: Int)
     func editorSetLedCustom(hue: Int, sat: Int, led: Int)
     func editorUseFactory()
+    /// A led's animation (KeyEditorAnimation.swift): nil where the led can't animate, which hides the section; the
+    /// default, for an app profile's slot until R3.
+    func editorAnim(led: Int) -> KeyEditorAnim?
+    func editorSetAnim(preset: String?, tuning: [String: Any], led: Int)
 }
 
 final class KeyEditor: NSObject, NSPopoverDelegate {
@@ -94,6 +98,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
     private let ledControl = ThemedSegmentedControl()
     private let swatches = SwatchGrid()
     private let accessoryHolder = NSStackView()
+    private let animation = AnimationControls()
     private var built = false
     private var cell = 0, led = 0
     private var keyMonitor: Any?
@@ -184,6 +189,11 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
             self.reload()
         }
         swatches.onCustom = { [weak self] anchor in self?.customColour(anchor) }
+        animation.onChange = { [weak self] preset, tuning in
+            guard let self else { return }
+            self.source?.editorSetAnim(preset: preset, tuning: tuning, led: self.led)
+            self.reload()
+        }
         swatches.onRemove = { [weak self] swatch in
             guard let self, let source = self.source, let hs = swatch.palette else { return }
             // a led of this part that has it goes back to transparent, so the block goes now, not at the next pick; which
@@ -202,7 +212,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         stack.alignment = .leading
         stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
-        for v in [header, warningsField, cellControl, search.view, ledTitle, ledControl, swatches, accessoryHolder] as [NSView] {
+        for v in [header, warningsField, cellControl, search.view, ledTitle, ledControl, swatches, animation.view, accessoryHolder] as [NSView] {
             stack.addArrangedSubview(v)
         }
         stack.setCustomSpacing(14, after: search.view)
@@ -232,6 +242,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
     private func restyle() {
         titleField.font = Theme.heading
         for f in [shownField, linesField, warningsField, factoryField, ledTitle] { f.font = Theme.label }
+        animation.restyle()
         shownField.textColor = Theme.text
         linesField.textColor = Theme.secondaryText
         factoryField.textColor = Theme.secondaryText
@@ -301,6 +312,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         ledTitle.isHidden = !hasLeds
         ledControl.isHidden = leds.count < 2
         swatches.isHidden = !hasLeds
+        animation.show(hasLeds ? source.editorAnim(led: min(led, leds.count - 1)) : nil)
         guard hasLeds else { return }
         let l = leds[led]
         ledTitle.stringValue = leds.count == 1 ? "LED · \(l.shown)" : "LEDs · \(l.title): \(l.shown)"

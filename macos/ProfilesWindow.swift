@@ -1196,6 +1196,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerEditor.keymap = layers.keymap
             layerEditor.colours = layers.colours
             layerEditor.pedalKeymap = layers.pedalKeymap
+            layerEditor.animationPresets = { [weak self] in self?.layers.animationPresets ?? [:] }
         }
         if changed || !names.contains(shownLayer) { showLayer(names.contains(shownLayer) ? shownLayer : Self.appLayer) }
         if changed { refreshList() }
@@ -1219,6 +1220,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if !isApp { selectShownRow() } // a profile's row is selected by select(), which follows
         guard let layer, !isApp else { return }
         layerBoard.colours = layers.colours
+        layerBoard.animationPresets = layers.animationPresets
         layerBoard.below = layers.layers.first { !$0.host }
         layerBoard.below = layerDrafts[layerBoard.below?.name ?? ""] ?? layerBoard.below
         layerBoard.shown = layerDrafts[layer.name] ?? layer

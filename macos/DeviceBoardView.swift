@@ -297,6 +297,8 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     }
 
     override func drawBoard() {
+        defer { followAnimation() }
+        animating = false
         let size = Self.size(of: device)
         drawTitleBar(NSRect(x: origin.x, y: origin.y, width: size.width * scale, height: titleBar * scale), device: device.title, title: title)
         if keyboardCase != nil { drawKeyboardCase() }
@@ -400,7 +402,8 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             case .off?: return StackLed()
             case .hsv(let colour)?:
                 let inherited = appMode || depth > 0
-                return StackLed(colour: colour, inherited: inherited, from: inherited ? "\(colours.title(cell)) from \(layer.title)" : nil)
+                return StackLed(colour: animated(colour, part, in: layer), inherited: inherited,
+                                from: inherited ? "\(colours.title(cell)) from \(layer.title)" : nil)
             case .base? where panel != nil: return StackLed(inherited: depth > 0 || appMode, from: "the base effect")
             case .base?, nil: return fallback()
             }
@@ -587,6 +590,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { stopAnimation() }
         // the focus outline only while the window is key
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             NotificationCenter.default.removeObserver(self, name: name, object: nil)
@@ -595,6 +599,80 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     }
 
     @objc private func keyChanged() { needsDisplay = true }
+
+    // MARK: led animations
+
+    /// The board's animation presets (layers.json's `animations`), for its layers' `ledAnims` and `dpadAnims`.
+    var animationPresets: [String: [String: Any]] = [:] { didSet { needsDisplay = true } }
+    /// The clock the animations run on, in ms (not the keyboard's: the board runs beside it, not in step).
+    var animationClock: () -> Double = { CACurrentMediaTime() * 1000 }
+    private var animating = false // the last draw had an animated led
+    private var animationTimer: Timer?
+
+    /// A key's or dpad's led as its animation shows it now, as the firmware's `led_anim_draw`: the animation set on the
+    /// layer the colour comes from (a base layer's; app profiles don't animate yet, R3). Stagger sweeps once across the
+    /// board per cycle, by where the led is drawn.
+    private func animated(_ colour: NSColor, _ part: Part, in layer: BaseLayer) -> NSColor {
+        guard !appMode else { return colour }
+        let cell: String
+        switch part.kind {
+        case .key(_, let led?) where led < layer.ledAnims.count: cell = layer.ledAnims[led]
+        case .dpad(_, let led?, _) where led < layer.dpadAnims.count: cell = layer.dpadAnims[led]
+        default: return colour
+        }
+        guard let anim = LedAnims.resolve(cell, presets: animationPresets), let effect = anim.effect, anim.period > 0 else { return colour }
+        animating = true
+        var t = animationClock()
+        if anim.stagger {
+            let width = Self.size(of: device).width * scale
+            t += Double(max(0, min(1, (path(part).bounds.midX - origin.x) / max(width, 1)))) * Double(anim.period)
+        }
+        let phase = t.truncatingRemainder(dividingBy: Double(anim.period)) / Double(anim.period) // 0..<1
+        guard let rgb = colour.usingColorSpace(.deviceRGB) else { return colour }
+        var (h, s, v) = (rgb.hueComponent, rgb.saturationComponent, rgb.brightnessComponent)
+        if let own = anim.colour.flatMap(animColour)?.usingColorSpace(.deviceRGB) { (h, s) = (own.hueComponent, own.saturationComponent) }
+        if effect.name == "rainbow" {
+            return NSColor(hue: (h + phase).truncatingRemainder(dividingBy: 1), saturation: s < 0.5 ? 1 : s, brightness: v, alpha: 1)
+        }
+        guard h != 0 || s > 0.01 else { return colour } // white shows the base effect, as an unanimated led does
+        let from = NSColor(hue: h, saturation: s, brightness: v, alpha: 1)
+        let to = anim.colour2.flatMap(animColour)?.usingColorSpace(.deviceRGB)
+            .map { NSColor(hue: $0.hueComponent, saturation: $0.saturationComponent, brightness: v, alpha: 1) } ?? .black
+        let level: Double
+        switch effect.name {
+        case "breathe": level = (1 - cos(phase * 2 * .pi)) / 2
+        case "pulse": level = phase < 0.125 ? 1 - phase * 8 : (phase - 0.125) / 0.875
+        default: level = phase < 0.5 ? 0 : 1 // blink, construction
+        }
+        return from.blended(withFraction: level * Double(min(anim.depth, 100)) / 100, of: to) ?? from
+    }
+
+    /// An animation's colour field: a colour name, or `[h, s]`.
+    private func animColour(_ value: Any) -> NSColor? {
+        if let name = value as? String { return led(name) }
+        if let hs = value as? [Int], hs.count == 2 { return NSColor(hue: CGFloat(hs[0]) / 255, saturation: CGFloat(hs[1]) / 255, brightness: 1, alpha: 1) }
+        return nil
+    }
+
+    /// Redraws 20 times a second while an animated led is drawn and the board shows; stops otherwise.
+    private func followAnimation() {
+        let want = animating && window?.isVisible == true && !isHiddenOrHasHiddenAncestor
+        if want, animationTimer == nil {
+            let timer = Timer(timeInterval: 1.0 / 20, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                if self.window?.isVisible == true, !self.isHiddenOrHasHiddenAncestor { self.needsDisplay = true } else { self.stopAnimation() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            animationTimer = timer
+        } else if !want {
+            stopAnimation()
+        }
+    }
+
+    private func stopAnimation() {
+        animationTimer?.invalidate()
+        animationTimer = nil
+    }
 
     override func keyDown(with event: NSEvent) {
         let slots = slotParts

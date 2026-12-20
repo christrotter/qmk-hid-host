@@ -18,6 +18,8 @@ final class LayerEditController: NSObject, KeyEditorSource {
     /// The pedals' own keycodes, for a pedal's search and check in place of the keyboard's (BaseLayers.pedalKeymap).
     var pedalKeymap = KeymapNames()
     var colours = LedColours(defines: [:])
+    /// The board's animation presets (layers.json's `animations`).
+    var animationPresets: () -> [String: [String: Any]] = { [:] }
     /// The popover closed.
     var onClose: () -> Void = {}
 
@@ -192,6 +194,9 @@ final class LayerEditController: NSObject, KeyEditorSource {
             for (i, v) in wasLeds.enumerated() where i < ledCells.count && ledCells[i] != v {
                 parts.append((wasLeds.count > 1 ? ["LED still ", "LED ⟲ ", "LED ⟳ "][i] : "LED ") + ledTitle(v).lowercased())
             }
+            if let was = anim(base, target), let now = anim(layer, target), was != now {
+                parts.append(was == LedAnims.none ? "no animation" : "animation \(LedAnims.resolve(was, presets: animationPresets())?.preset ?? was)")
+            }
             header.factory = parts.isEmpty ? nil : parts.joined(separator: ", ")
         }
         return header
@@ -296,13 +301,51 @@ final class LayerEditController: NSObject, KeyEditorSource {
         setLed("{\(h), \(s), 255}", row: led)
     }
 
+    // MARK: the led's animation (the firmware's led-animations.md, R1: a key or dpad led)
+
+    private func anim(_ layer: BaseLayer, _ target: BoardTarget) -> String? {
+        switch target {
+        case .key(_, let led?): return layer.ledAnims[led]
+        case .dpad(_, let led?): return layer.dpadAnims[led]
+        default: return nil
+        }
+    }
+
+    func editorAnim(led: Int) -> KeyEditorAnim? {
+        guard let (layerName, target, _) = current, let layer = layer(layerName), let cell = anim(layer, target) else { return nil }
+        let presets = animationPresets()
+        let r = LedAnims.resolve(cell, presets: presets)
+        let effect = r?.effect ?? LedAnims.effects.first
+        return KeyEditorAnim(preset: r?.preset, presets: presets.keys.sorted(), effectWords: r.map { $0.effect?.words ?? "not one of the board's presets" } ?? "",
+                             period: r?.period ?? effect?.period ?? 1000, depth: r?.depth ?? effect?.depth ?? 60, stagger: r?.stagger ?? false,
+                             tuned: Set(r?.tuning.keys.map { $0 } ?? []))
+    }
+
+    func editorSetAnim(preset: String?, tuning: [String: Any], led: Int) {
+        guard let (layerName, target, name) = current else { return }
+        let cell = preset.map { LedAnims.cell(preset: $0, tuning: tuning, presets: animationPresets()) } ?? LedAnims.none
+        change(layerName, preset == nil ? "Stop \(name)'s Animation" : "Animate \(name)") { l in
+            switch target {
+            case .key(_, let i?): l.ledAnims[i] = cell
+            case .dpad(_, let i?): l.dpadAnims[i] = cell
+            default: break
+            }
+        }
+    }
+
     /// The part's key and leds as the firmware has them, in one change.
     func editorUseFactory() {
         guard let (layerName, target, name) = current, let base = factory(layerName) else { return }
         let keys = values(base, target), ledCells = leds(base, target)
+        let anim = self.anim(base, target)
         change(layerName, "Use Default for \(name)") { l in
             for (i, v) in keys.enumerated() { Self.put(key: v, row: i, target: target, in: &l) }
             for (i, v) in ledCells.enumerated() { Self.put(led: v, row: i, target: target, in: &l) }
+            switch (target, anim) {
+            case (.key(_, let i?), let a?): l.ledAnims[i] = a
+            case (.dpad(_, let i?), let a?): l.dpadAnims[i] = a
+            default: break
+            }
         }
     }
 
