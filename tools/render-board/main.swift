@@ -5,6 +5,9 @@ import AppKit
 // from macos/*.swift (all but main.swift) and this file.
 //
 //   render-board render <fixtures dir> <out dir>       every view, look and appearance, one PNG each
+//   render-board leds <fixtures dir> <positions json> <out png>
+//                                                      the keyboard's board with each led where tools/led-positions.py
+//                                                      puts it, labelled (led-animations.md, R0)
 //   render-board compare <baseline dir> <current dir> <diff dir>
 //                                                      per PNG: same, or how many pixels differ, with a diff image
 //
@@ -46,7 +49,8 @@ func png(_ view: NSView, size: NSSize, appearance: NSAppearance, to url: URL) {
     }
 }
 
-func render(fixtures: URL, out: URL) {
+/// The font, the repo's device definitions and the fixtures' layers and colours, as every render uses them.
+func setUp(fixtures: URL) -> (layers: [BaseLayer], colours: LedColours) {
     if let font = URL(string: "../../macos/Resources/VT323-Regular.ttf", relativeTo: URL(fileURLWithPath: #filePath)) {
         CTFontManagerRegisterFontsForURL(font.absoluteURL as CFURL, .process, nil)
     }
@@ -54,16 +58,18 @@ func render(fixtures: URL, out: URL) {
     // the repo's device definitions, never the config folder's copy
     Devices.useConfigFolder = false
     Devices.folder = URL(string: "../../devices/", relativeTo: URL(fileURLWithPath: #filePath))?.absoluteURL
-    let layers: [BaseLayer]
-    let colours: LedColours
     do {
-        layers = try BaseLayers.parse(Data(contentsOf: fixtures.appendingPathComponent("layers.json")))
+        let layers = try BaseLayers.parse(Data(contentsOf: fixtures.appendingPathComponent("layers.json")))
         var names = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtures.appendingPathComponent("layer-names.json"))) as? [String: Any] ?? [:]
         // the layer colours, which the keyboard's layer-names.json doesn't carry (yet)
         let extra = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtures.appendingPathComponent("layer-colours.json"))) as? [String: Any]
         names["colours"] = (names["colours"] as? [[String: Any]] ?? []) + (extra?["colours"] as? [[String: Any]] ?? [])
-        colours = LedColours(names: names)
+        return (layers, LedColours(names: names))
     } catch { fail("fixtures: \(error.localizedDescription)") }
+}
+
+func render(fixtures: URL, out: URL) {
+    let (layers, colours) = setUp(fixtures: fixtures)
     let shown = layers.filter { !$0.host }
     guard let bottom = shown.first, let nav = shown.first(where: { $0.name == "_NAV" }) else { fail("fixtures: no _QWERTY or _NAV") }
     try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -196,6 +202,77 @@ func render(fixtures: URL, out: URL) {
 // MARK: compare
 
 /// A PNG as 8-bit RGBA bytes, drawn into one known layout so two files compare byte for byte.
+// MARK: leds
+
+/// One led as tools/led-positions.py places it: in the right half's render pixels (the left half mirrored when drawn),
+/// with its segment's short name and its place in that segment's chain.
+struct LedPosition: Decodable {
+    let index: Int
+    let left: Bool
+    let segment: String
+    let label: String
+    let x: CGFloat, y: CGFloat
+}
+
+/// Draws the leds over a board, at the board's own mapping, so they sit where the app draws the parts.
+final class LedOverlay: NSView {
+    let board: DeviceBoardView
+    let leds: [LedPosition]
+    init(board: DeviceBoardView, leds: [LedPosition]) {
+        self.board = board
+        self.leds = leds
+        super.init(frame: .zero)
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+
+    static let colours: [String: NSColor] = ["key": .systemBlue, "thumb": .systemGreen, "dpad": .systemOrange, "ring": .systemPurple,
+                                             "encoder": .systemPink, "fin": .systemYellow, "panel": .systemGray, "logo": .systemTeal]
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(0.35).setFill()
+        bounds.fill()
+        let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .bold)
+        for led in leds {
+            let p = board.place(NSPoint(x: led.x, y: led.y), left: led.left)
+            let colour = Self.colours[led.segment] ?? .white
+            let dot = NSBezierPath(ovalIn: NSRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10))
+            colour.setFill()
+            dot.fill()
+            NSColor.black.setStroke()
+            dot.lineWidth = 1.5
+            dot.stroke()
+            let text = NSAttributedString(string: led.label, attributes: [
+                .font: font, .foregroundColor: NSColor.white, .strokeColor: NSColor.black, .strokeWidth: -4])
+            text.draw(at: NSPoint(x: p.x + 6, y: p.y - 7))
+        }
+    }
+}
+
+/// The keyboard's base layer, plain, in the System look's dark appearance, with the leds over it.
+func renderLeds(fixtures: URL, positions: URL, out: URL) {
+    let (layers, colours) = setUp(fixtures: fixtures)
+    let leds: [LedPosition]
+    do { leds = try JSONDecoder().decode([LedPosition].self, from: Data(contentsOf: positions)) } catch { fail("positions: \(error)") }
+    guard let bottom = layers.first(where: { !$0.host }) else { fail("fixtures: no base layer") }
+    Theme.look = .system
+    let appearance = NSAppearance(named: .darkAqua)!
+    NSApp.appearance = appearance
+    let width: CGFloat = 2800
+    let size = NSSize(width: width, height: (width / DeviceBoardView(device: Devices.keyboard).aspect).rounded())
+    let board = DeviceBoardView(device: Devices.keyboard)
+    board.colours = colours
+    board.below = bottom
+    board.shown = bottom
+    let container = NSView(frame: NSRect(origin: .zero, size: size))
+    board.frame = container.bounds
+    container.addSubview(board)
+    let overlay = LedOverlay(board: board, leds: leds)
+    overlay.frame = container.bounds
+    container.addSubview(overlay)
+    png(container, size: size, appearance: appearance, to: out)
+}
+
 func pixels(_ url: URL) -> (width: Int, height: Int, bytes: [UInt8])? {
     guard let data = try? Data(contentsOf: url), let source = NSBitmapImageRep(data: data), let image = source.cgImage else { return nil }
     let (w, h) = (image.width, image.height)
@@ -259,7 +336,9 @@ let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
 switch (arguments.count, arguments.count > 1 ? arguments[1] : "") {
 case (4, "render"): render(fixtures: URL(fileURLWithPath: arguments[2]), out: URL(fileURLWithPath: arguments[3]))
+case (5, "leds"): renderLeds(fixtures: URL(fileURLWithPath: arguments[2]), positions: URL(fileURLWithPath: arguments[3]),
+                             out: URL(fileURLWithPath: arguments[4]))
 case (5, "compare"): compare(baseline: URL(fileURLWithPath: arguments[2]), current: URL(fileURLWithPath: arguments[3]),
                              diffs: URL(fileURLWithPath: arguments[4]))
-default: fail("usage: render-board render <fixtures dir> <out dir> | compare <baseline dir> <current dir> <diff dir>")
+default: fail("usage: render-board render <fixtures dir> <out dir> | compare <baseline dir> <current dir> <diff dir> | leds <fixtures dir> <positions json> <out png>")
 }
