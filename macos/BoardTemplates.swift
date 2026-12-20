@@ -94,6 +94,7 @@ enum BoardTemplates {
                 for part in ["keys", "encoders", "pedalKeys"] { out["\(name).\(part)"] = layer[part] as? NSObject }
             }
             out["keycodes"] = root["keycodes"] as? NSObject
+            out["animations"] = root["animations"] as? NSObject // the presets; a key's animation is a patch, as its led
             return out
         }
         return NSDictionary(dictionary: keysOf(committed)).isEqual(to: keysOf(current)) ? .patch : .minor

@@ -472,6 +472,7 @@ final class SettingsWindow: NSObject, TabPage {
     func didShow() {
         status?.didShow()
         keyboardSettings.didShow()
+        host.didShow()
     }
 
     /// The host's rows are at the top: the menu's Host item scrolls there.
@@ -483,6 +484,7 @@ final class SettingsWindow: NSObject, TabPage {
     func didHide() {
         status?.didHide()
         keyboardSettings.didHide()
+        host.didHide()
         showingClearResult = false
         if toClear != nil { endClear() }
     }

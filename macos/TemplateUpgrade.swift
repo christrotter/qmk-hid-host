@@ -100,9 +100,10 @@ struct TemplateMerge {
     }
 
     /// The parts whose values are rows of cells, as layers.json has them; a layer's other fields are cells themselves.
-    static let rowParts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds"]
+    static let rowParts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds", "ledAnims", "dpadAnims"]
 
-    /// Every cell of a board or template, by the host's names (`layer.part.row.column`, `layer.label`, `keycodes.NAME`).
+    /// Every cell of a board or template, by the host's names (`layer.part.row.column`, `layer.label`, `keycodes.NAME`,
+    /// `animations.NAME`).
     static func cells(_ doc: [String: Any]) -> [String: Any] {
         var out: [String: Any] = [:]
         for layer in doc["layers"] as? [[String: Any]] ?? [] {
@@ -117,7 +118,9 @@ struct TemplateMerge {
                 }
             }
         }
-        for (name, entry) in doc["keycodes"] as? [String: Any] ?? [:] { out["keycodes.\(name)"] = entry }
+        for section in LayerFile.sections {
+            for (name, entry) in doc[section] as? [String: Any] ?? [:] { out["\(section).\(name)"] = entry }
+        }
         return out
     }
 
@@ -157,11 +160,11 @@ struct TemplateMerge {
         for clash in clashes where yes.contains(clash.cell) { set[clash.cell] = clash.theirs }
         var out = mine
         var layers = out["layers"] as? [[String: Any]] ?? []
-        var keycodes = out["keycodes"] as? [String: Any] ?? [:]
+        var named = Dictionary(uniqueKeysWithValues: LayerFile.sections.map { ($0, out[$0] as? [String: Any] ?? [:]) })
         for (cell, value) in set {
             let parts = cell.split(separator: ".").map(String.init)
-            if parts[0] == "keycodes" {
-                keycodes[parts.dropFirst().joined(separator: ".")] = value
+            if LayerFile.sections.contains(parts[0]) {
+                named[parts[0]]![parts.dropFirst().joined(separator: ".")] = value
                 continue
             }
             guard let li = layers.firstIndex(where: { $0["name"] as? String == parts[0] }) else { continue }
@@ -177,7 +180,7 @@ struct TemplateMerge {
             }
         }
         out["layers"] = layers
-        if !keycodes.isEmpty || out["keycodes"] != nil { out["keycodes"] = keycodes }
+        for section in LayerFile.sections where !named[section]!.isEmpty || out[section] != nil { out[section] = named[section] }
         out["template"] = ["id": template.id, "version": template.version]
         return out
     }

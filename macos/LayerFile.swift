@@ -5,9 +5,12 @@ import Foundation
 // its own against the repo's file.
 
 enum LayerFile {
-    /// A layer's parts in the file's order; then the foot pedals' two (the pedals' layers-on-pedals.md) and the wing
-    /// panel's leds, optional.
-    static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds"]
+    /// A layer's parts in the file's order; then the foot pedals' two (the pedals' layers-on-pedals.md), the wing
+    /// panel's leds and the led animations (the firmware's led-animations.md), optional.
+    static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds", "ledAnims", "dpadAnims"]
+    /// The top-level sections of named entries, after the layers in this order: the custom keycodes and the led
+    /// animation presets.
+    static let sections = ["keycodes", "animations"]
     /// A layer's own fields, after its name (and host), before its parts; optional, a host layer's too (firmware 5.20.0).
     static let fields = ["label", "colour"]
 
@@ -114,18 +117,18 @@ enum LayerFile {
             }
             lines.append("    {\n      " + fields.joined(separator: ",\n      ") + "\n    }" + (i + 1 < list.count ? "," : ""))
         }
-        // the custom keycodes (CustomKeycodes.swift), one a line by name
-        if let keycodes = root["keycodes"] as? [String: Any] {
-            lines.append("  ],")
-            if keycodes.isEmpty {
-                lines.append("  \"keycodes\": {}")
+        // the custom keycodes (CustomKeycodes.swift), then the led animation presets, one a line by name
+        lines.append("  ]")
+        for section in sections {
+            guard let entries = root[section] as? [String: Any] else { continue }
+            lines[lines.count - 1] += ","
+            if entries.isEmpty {
+                lines.append("  \"\(section)\": {}")
             } else {
-                lines.append("  \"keycodes\": {")
-                lines.append(keycodes.keys.sorted().map { "    \(pyString($0)): \(pyValue(keycodes[$0]!))" }.joined(separator: ",\n"))
+                lines.append("  \"\(section)\": {")
+                lines.append(entries.keys.sorted().map { "    \(pyString($0)): \(pyValue(entries[$0]!))" }.joined(separator: ",\n"))
                 lines.append("  }")
             }
-        } else {
-            lines.append("  ]")
         }
         lines += ["}", ""]
         return Data(lines.joined(separator: "\n").utf8)

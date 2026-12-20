@@ -180,6 +180,7 @@ pub fn merge_layers(base: Option<&Value>, local: &Value, keyboard: &Value) -> Me
         let mut m = object(v);
         m.remove("layers");
         m.remove(crate::layer_file::KEYCODES);
+        m.remove(crate::layer_file::ANIMATIONS);
         m
     };
     let mut top = Map::new();
@@ -216,7 +217,7 @@ pub fn resolve_layers(merged: &mut Value, conflicts: &[Conflict], keep_keyboard:
             }
         } else if let Some(v) = &c.keyboard {
             cells.insert(c.name.clone(), v.clone());
-        } else if crate::layer_file::is_keycode_cell(&c.name) {
+        } else if crate::layer_file::is_named_cell(&c.name) {
             cells.insert(c.name.clone(), Value::Null); // the keyboard's side deleted it
         }
     }

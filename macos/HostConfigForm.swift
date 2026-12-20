@@ -41,6 +41,10 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         let upgrade = ThemedButton(title: "Upgrade…", target: nil, action: nil)
     }
     private var popover: NSPopover?
+    /// While the tab shows: the boards' templates are worked out again when git or this Mac's board changes (a commit
+    /// that adds a template version, an upgrade, a save), not only when the rows are built.
+    private var templateWatch: Timer?
+    private var templateSignature: [Date?] = []
 
     private let url: URL
     private let restart: (NSTextField) -> Void
@@ -195,6 +199,26 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
     }
 
     // MARK: the boards' templates
+
+    func didShow() {
+        refreshTemplatesIfChanged()
+        templateWatch?.invalidate()
+        templateWatch = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refreshTemplatesIfChanged() }
+    }
+
+    func didHide() {
+        templateWatch?.invalidate()
+        templateWatch = nil
+    }
+
+    // the git index (a commit, a checkout) and this Mac's board, by their modification times
+    private func refreshTemplatesIfChanged() {
+        let modified = { (url: URL?) in url.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date } }
+        let now = [modified(BoardTemplates.gitIndex), modified(HomeBase.layersFile)] // the path alone: board parses the file
+        guard now != templateSignature else { return }
+        templateSignature = now
+        refreshTemplates()
+    }
 
     /// Whether a row is a keyboard's: its name is a keyboard definition's id, or it was given a template.
     private func isKeyboard(_ row: Row) -> Bool {

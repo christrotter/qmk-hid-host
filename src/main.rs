@@ -11,6 +11,7 @@ mod ident;
 mod keyboard;
 mod layer_file;
 mod layers;
+mod led_anims;
 mod pedal_layers;
 mod profiles;
 mod providers;

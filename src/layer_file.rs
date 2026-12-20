@@ -48,9 +48,14 @@ pub const PANEL_PARTS: [&str; 1] = ["panelLeds"];
 pub const PANEL_HALVES: usize = 2;
 pub const PANEL_LEDS: usize = 2; // the logo, the surround
 
+/// A layer's led animations (the firmware's led-animations.md, R1, firmware 5.30.0), shaped as `leds` and `dpad`: each
+/// cell `___t___` (none), a preset's name, or `{"preset": NAME, ...}` with the fields it tunes. Optional and not filled
+/// in when absent, as the panel's. layers.bin has them as entry kinds 9 and 10 (led_anims.rs).
+pub const ANIM_PARTS: [&str; 2] = ["ledAnims", "dpadAnims"];
+
 // the parts a layer may leave out, with no cells then
 fn optional_part(part: &str) -> bool {
-    PEDAL_PARTS.contains(&part) || PANEL_PARTS.contains(&part)
+    PEDAL_PARTS.contains(&part) || PANEL_PARTS.contains(&part) || ANIM_PARTS.contains(&part)
 }
 
 /// A layer's own fields, as an app profile has them (firmware 5.20.0): `label`, its name on the keyboard's screens, and
@@ -62,10 +67,32 @@ pub const LAYER_FIELDS: [&str; 2] = ["label", "colour"];
 /// `keycodes.NAME`, holding the whole entry, so they merge, sync and take a new factory file one keycode at a time.
 pub const KEYCODES: &str = "keycodes";
 const KEYCODE_PREFIX: &str = "keycodes.";
+/// The led animation presets (led_anims.rs): `"animations": {"NAME": {preset}}`, optional, after `keycodes`. Cells
+/// `animations.NAME`, the whole preset, as the keycodes are.
+pub const ANIMATIONS: &str = "animations";
+const ANIMATION_PREFIX: &str = "animations.";
+// the top-level sections whose entries are cells by name, in the file's order
+const NAMED: [(&str, &str); 2] = [(KEYCODES, KEYCODE_PREFIX), (ANIMATIONS, ANIMATION_PREFIX)];
 
 /// Whether a cell is a custom keycode's (`keycodes.NAME`) rather than a layer's.
 pub fn is_keycode_cell(cell: &str) -> bool {
     cell.starts_with(KEYCODE_PREFIX)
+}
+
+/// Whether a cell is an animation preset's (`animations.NAME`).
+pub fn is_animation_cell(cell: &str) -> bool {
+    cell.starts_with(ANIMATION_PREFIX)
+}
+
+/// Whether a cell is a named entry of a top-level section (a keycode or an animation preset), which are the user's as
+/// much as the factory's (factory_merge) and deleted by a null.
+pub fn is_named_cell(cell: &str) -> bool {
+    is_keycode_cell(cell) || is_animation_cell(cell)
+}
+
+/// Whether a cell (`layer.part.row.column`) is a led animation's.
+pub fn is_anim_cell(cell: &str) -> bool {
+    cell.split('.').nth(1).is_some_and(|part| ANIM_PARTS.contains(&part))
 }
 
 /// Whether a cell is one of a layer's own fields (`layer.label`, `layer.colour`) rather than a part's.
@@ -75,7 +102,7 @@ pub fn is_layer_field(cell: &str) -> bool {
 }
 
 // a layer's parts in layers.json's order (gen-layers.py's canonical_json), each with its rows' lengths
-fn parts() -> [(&'static str, Vec<usize>); 8] {
+fn parts() -> [(&'static str, Vec<usize>); 10] {
     [
         ("keys", KEY_ROWS.to_vec()),
         ("leds", LED_ROWS.to_vec()),
@@ -85,6 +112,8 @@ fn parts() -> [(&'static str, Vec<usize>); 8] {
         ("pedalKeys", vec![PEDALS_PER_FOOT; PEDAL_FEET]),
         ("pedalLeds", vec![PEDALS_PER_FOOT; PEDAL_FEET]),
         ("panelLeds", vec![PANEL_LEDS; PANEL_HALVES]),
+        ("ledAnims", LED_ROWS.to_vec()),
+        ("dpadAnims", vec![DPAD_HALF; 2]),
     ]
 }
 
@@ -113,11 +142,14 @@ fn layer_name(layer: &Value) -> &str {
 /// Every cell of every layer the keyboard fills itself (not a host layer like `_APP`), as `layer.part.row.column`,
 /// the overlay's names for them, and every layer's own fields it has (`layer.label`, `layer.colour`, a host layer's
 /// too). A layer without `encoderLeds` has them all `___t___`, as gen-layers.py fills them; a layer without a pedal
-/// or panel part or a field has no cells for it. Then each custom keycode, `keycodes.NAME`.
+/// or panel part, animations or a field has no cells for it. Then each custom keycode, `keycodes.NAME`, and each
+/// animation preset, `animations.NAME`.
 pub fn cells(doc: &Value) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
-    for (name, entry) in doc.get(KEYCODES).and_then(|k| k.as_object()).into_iter().flatten() {
-        out.insert(format!("{KEYCODE_PREFIX}{name}"), entry.clone());
+    for (section, prefix) in NAMED {
+        for (name, entry) in doc.get(section).and_then(|k| k.as_object()).into_iter().flatten() {
+            out.insert(format!("{prefix}{name}"), entry.clone());
+        }
     }
     for layer in layer_list(doc) {
         let name = layer_name(layer);
@@ -156,21 +188,23 @@ fn empty_part(part: &str, rows: &[usize]) -> Value {
 }
 
 /// `doc` with `cells` set in it. A cell names its layer, part and place as `cells` gives them; one on a layer `doc`
-/// doesn't have, a host layer, or a place the part doesn't have is left out and returned. A custom keycode's cell
-/// set to null removes it.
+/// doesn't have, a host layer, or a place the part doesn't have is left out and returned. A custom keycode's or
+/// animation preset's cell set to null removes it.
 pub fn with_cells(doc: &Value, cells: &BTreeMap<String, Value>) -> (Value, Vec<String>) {
     let mut doc = doc.clone();
     let mut left_out = Vec::new();
-    let (keycodes, cells): (BTreeMap<&String, &Value>, BTreeMap<&String, &Value>) = cells.iter().partition(|(c, _)| is_keycode_cell(c));
-    if let Some(obj) = doc.as_object_mut().filter(|_| !keycodes.is_empty()) {
-        let map = obj.entry(KEYCODES).or_insert_with(|| Value::Object(Map::new()));
+    let (named, cells): (BTreeMap<&String, &Value>, BTreeMap<&String, &Value>) = cells.iter().partition(|(c, _)| is_named_cell(c));
+    for (section, prefix) in NAMED {
+        let mine: Vec<(&&String, &&Value)> = named.iter().filter(|(c, _)| c.starts_with(prefix)).collect();
+        let Some(obj) = doc.as_object_mut().filter(|_| !mine.is_empty()) else { continue };
+        let map = obj.entry(section).or_insert_with(|| Value::Object(Map::new()));
         if let Some(map) = map.as_object_mut() {
-            for (cell, value) in keycodes {
-                let name = &cell[KEYCODE_PREFIX.len()..];
+            for (cell, value) in mine {
+                let name = &cell[prefix.len()..];
                 if value.is_null() {
                     map.remove(name);
                 } else {
-                    map.insert(name.to_string(), (*value).clone());
+                    map.insert(name.to_string(), (**value).clone());
                 }
             }
         }
@@ -304,20 +338,22 @@ pub fn format(doc: &Value) -> Vec<u8> {
         let comma = if i + 1 < layers.len() { "," } else { "" };
         lines.push(format!("    {{\n      {}\n    }}{comma}", fields.join(",\n      ")));
     }
-    match doc.get(KEYCODES).and_then(|k| k.as_object()) {
-        // the custom keycodes, one a line by name, each entry's fields sorted (json.dumps(sort_keys=True))
-        Some(map) if !map.is_empty() => {
-            lines.push("  ],".to_string());
-            lines.push(format!("  \"{KEYCODES}\": {{"));
-            let inner: Vec<String> = map.iter().map(|(k, v)| format!("    {}: {}", py_string(k), py_value(v))).collect();
-            lines.push(inner.join(",\n"));
-            lines.push("  }".to_string());
+    // the custom keycodes, then the animation presets: one a line by name, each entry's fields sorted
+    // (json.dumps(sort_keys=True))
+    lines.push("  ]".to_string());
+    for (section, _) in NAMED {
+        let Some(map) = doc.get(section).and_then(|k| k.as_object()) else { continue };
+        if let Some(last) = lines.last_mut() {
+            last.push(',');
         }
-        Some(_) => {
-            lines.push("  ],".to_string());
-            lines.push(format!("  \"{KEYCODES}\": {{}}"));
+        if map.is_empty() {
+            lines.push(format!("  \"{section}\": {{}}"));
+            continue;
         }
-        None => lines.push("  ]".to_string()),
+        lines.push(format!("  \"{section}\": {{"));
+        let inner: Vec<String> = map.iter().map(|(k, v)| format!("    {}: {}", py_string(k), py_value(v))).collect();
+        lines.push(inner.join(",\n"));
+        lines.push("  }".to_string());
     }
     lines.extend(["}".to_string(), String::new()]);
     lines.join("\n").into_bytes()
@@ -385,14 +421,14 @@ pub fn factory_merge(old: Option<&Value>, current: &Value, new: &Value) -> Facto
     let before = old.map(cells);
     let mut out = BTreeMap::new();
     let mut not_taken = Vec::new();
-    for (cell, value) in cur.iter().filter(|(c, _)| is_keycode_cell(c) && !fresh.contains_key(*c)) {
+    for (cell, value) in cur.iter().filter(|(c, _)| is_named_cell(c) && !fresh.contains_key(*c)) {
         let dropped = before.as_ref().and_then(|b| b.get(cell)) == Some(value);
         if !dropped {
             out.insert(cell.clone(), value.clone());
         }
     }
     for (cell, n) in &fresh {
-        if is_keycode_cell(cell) && !cur.contains_key(cell) {
+        if is_named_cell(cell) && !cur.contains_key(cell) {
             match before.as_ref().map(|b| b.get(cell)) {
                 Some(Some(o)) if o == n => continue, // deleted by the user, and the factory's is the same
                 _ => {}
@@ -411,15 +447,16 @@ pub fn factory_merge(old: Option<&Value>, current: &Value, new: &Value) -> Facto
         };
         out.insert(cell.clone(), value.clone());
     }
-    let left_out: Vec<String> = cur.keys().filter(|c| !fresh.contains_key(*c) && !is_keycode_cell(c)).cloned().collect();
+    let left_out: Vec<String> = cur.keys().filter(|c| !fresh.contains_key(*c) && !is_named_cell(c)).cloned().collect();
     let mut shape = new.clone();
     if let Some(doc) = shape.as_object_mut() {
         doc.remove(KEYCODES); // the cells above say which there are
+        doc.remove(ANIMATIONS);
     }
     if let (Some(doc), Some(cur)) = (shape.as_object_mut(), current.as_object()) {
         let new_template = new.get(TEMPLATE).is_some();
         for (k, v) in cur {
-            if k != "layers" && k != "version" && k != KEYCODES && !(k == TEMPLATE && new_template) {
+            if k != "layers" && k != "version" && k != KEYCODES && k != ANIMATIONS && !(k == TEMPLATE && new_template) {
                 doc.insert(k.clone(), v.clone());
             }
         }
@@ -675,6 +712,45 @@ mod tests {
         let Ok(bytes) = std::fs::read(&path) else { return };
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(String::from_utf8(format(&v)).unwrap(), String::from_utf8(bytes).unwrap());
+    }
+
+    // the led animations: a layer's parts after the panel's, a tuned cell's fields sorted, the presets after the
+    // keycodes; as gen-layers.py's --format-board writes them (skipped on a Mac without the repo)
+    #[test]
+    fn animations_format_as_gen_layers() {
+        let mut d: Value = {
+            let path = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO).join(REPO_LAYERS);
+            let Ok(bytes) = std::fs::read(&path) else { return };
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        // the board's own animations out first, so the test sets every one there is
+        for layer in d["layers"].as_array_mut().unwrap() {
+            for part in ANIM_PARTS {
+                layer.as_object_mut().unwrap().remove(part);
+            }
+        }
+        d[ANIMATIONS] = json!({"slow": {"stagger": true, "effect": "breathe", "period": 5000}, "blink": {"effect": "blink"}});
+        let cells_set = BTreeMap::from([
+            ("_QWERTY.ledAnims.0.3".to_string(), json!("blink")),
+            ("_QWERTY.ledAnims.4.0".to_string(), json!({"preset": "slow", "depth": 40})),
+            ("_NAV.dpadAnims.1.2".to_string(), json!("slow")),
+            ("animations.gone".to_string(), Value::Null),
+        ]);
+        let (d, missed) = with_cells(&d, &cells_set);
+        assert!(missed.is_empty(), "{missed:?}");
+        assert!(cells(&d).keys().any(|k| is_anim_cell(k)) && cells(&d).contains_key("animations.slow"));
+        assert!(d["layers"][0]["dpadAnims"].is_null(), "only the parts set");
+        let text = String::from_utf8(format(&d)).unwrap();
+        assert!(text.contains("[{\"depth\": 40, \"preset\": \"slow\"}, \"___t___\""), "a tuned cell's fields sorted");
+        let tmp = std::env::temp_dir().join(format!("qmk-anim-format-{}.json", std::process::id()));
+        std::fs::write(&tmp, &text).unwrap();
+        let gen = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO).join(REPO_LAYERS).with_file_name("gen-layers.py");
+        let ran = std::process::Command::new("python3").arg(&gen).arg("--format-board").arg(&tmp).output();
+        let after = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let Ok(ran) = ran else { return };
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert_eq!(after, text);
     }
 
     // and the image's factory file, which gen-layers.py writes from the template (its --factory), and the menu-bar

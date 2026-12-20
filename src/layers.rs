@@ -67,6 +67,7 @@ const KIND_LAYER_LABEL: u8 = 7;
 // firmware 5.28.0, _IDENT layers 8: a wing panel part's colour (index half * 2 + part: 0 the logo, 1 its surround)
 const KIND_PANEL_LED: u8 = 8;
 const PANEL_LEDS_FROM_IDENT: u8 = 8;
+const ANIMS_FROM_IDENT: u8 = 9;
 const LABEL_PAIRS: u8 = 4;
 // layers.json's shape (the firmware's gen-layers.py): LAYOUT's rows, LEDMAP's rows, 4 dpad leds per half, 6 encoders
 pub(crate) const KEY_ROWS: [usize; 7] = [12, 12, 12, 12, 10, 6, 10];
@@ -96,6 +97,8 @@ pub struct KeyboardLayers {
     pub layer_fields: bool,
     pub keycode_section: bool,
     pub panel_leds: bool,
+    /// the led animations, entry kinds 9 and 10 (layers byte 9, firmware 5.30.0; led_anims.rs)
+    pub anims: bool,
 }
 
 impl KeyboardLayers {
@@ -278,7 +281,7 @@ fn place(cell: &str, layers: &HashMap<&str, usize>, host: &[bool], encoder_leds:
 /// keyboard's layout id, the entries' crc-32), then 6 bytes per cell (layer, kind, index, direction or which encoder
 /// colour, then a keycode or h and s). A cell that doesn't resolve is left out and reported, so one bad cell doesn't take the rest down.
 pub fn compile(overlay: &Overlay, kb: &KeyboardLayers, custom: &CustomKeycodes) -> Compiled {
-    build(overlay.cells.iter(), &overlay.defines, &|v| led(v), &|_, _| false, kb, custom, None)
+    build(overlay.cells.iter(), &overlay.defines, &|v| led(v), &|_, _| false, kb, custom, None, Vec::new())
 }
 
 /// layers.bin from every cell of a layers.json (format 2): its leds by name, through layer-names.json's colours, its
@@ -302,8 +305,11 @@ pub fn compile_layers(
 ) -> Compiled {
     // the pedals' cells are for the pedals' own block (the pedals' layers-on-pedals.md), never the keyboard's file;
     // the custom keycodes are read as defines, not sent as cells (custom_keycodes.rs)
+    // the led animations go in whole or not at all (led_anims.rs)
     let mut cells = crate::layer_file::cells(doc);
-    cells.retain(|cell, _| !crate::layer_file::is_pedal_cell(cell) && !crate::layer_file::is_keycode_cell(cell));
+    cells.retain(|cell, _| {
+        !crate::layer_file::is_pedal_cell(cell) && !crate::layer_file::is_named_cell(cell) && !crate::layer_file::is_anim_cell(cell)
+    });
     let base = kb.behaviour_base(custom);
     let defines = crate::custom_keycodes::with_defines(&names.defines, doc, base);
     let mut errors: Vec<String> = crate::custom_keycodes::defines(doc).1;
@@ -330,7 +336,20 @@ pub fn compile_layers(
         Value::String(name) => colours.get(name).copied().ok_or_else(|| format!("no colour {name} in layer-names.json")),
         other => led(other),
     };
-    let mut built = build(cells.iter(), &defines, &named, &quiet, kb, custom, Some(source_crc));
+    let layer_numbers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+    let (anims, mut why) = crate::led_anims::entries(doc, factory_doc, &layer_numbers, &kb.host, &named);
+    let anims = if kb.anims {
+        errors.append(&mut why);
+        anims
+    } else {
+        // an older keyboard would take the whole file as damaged: one line for them all
+        let leds = anims.iter().filter(|e| e[1] == crate::led_anims::KIND_ANIM).count();
+        if leds > 0 {
+            errors.push(format!("{leds} led animations: need keyboard firmware 5.30.0 or later"));
+        }
+        Vec::new()
+    };
+    let mut built = build(cells.iter(), &defines, &named, &quiet, kb, custom, Some(source_crc), anims);
     errors.append(&mut built.errors);
     built.errors = errors;
     if let Some(factory_crc) = sparse {
@@ -361,9 +380,10 @@ fn build<'a>(
     kb: &KeyboardLayers,
     custom: &CustomKeycodes,
     source_crc: Option<u32>,
+    extra: Vec<[u8; 6]>, // entries already built (the led animations)
 ) -> Compiled {
     let layers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-    let mut entries: Vec<[u8; 6]> = Vec::new();
+    let mut entries: Vec<[u8; 6]> = extra;
     let mut errors = Vec::new();
     let mut fields_not_taken = 0;
     let mut panel_not_taken = 0;
@@ -585,7 +605,8 @@ impl LayersClient {
         let layer_fields = matches!(support, crate::ident::Support::Has(v) if v >= 4);
         let keycode_section = matches!(support, crate::ident::Support::Has(v) if v >= KEYCODES_FROM_IDENT);
         let panel_leds = matches!(support, crate::ident::Support::Has(v) if v >= PANEL_LEDS_FROM_IDENT);
-        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds, layer_fields, keycode_section, panel_leds })
+        let anims = matches!(support, crate::ident::Support::Has(v) if v >= ANIMS_FROM_IDENT);
+        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds, layer_fields, keycode_section, panel_leds, anims })
     }
 }
 
@@ -604,6 +625,7 @@ mod tests {
             layer_fields: true,
             keycode_section: false,
             panel_leds: true,
+            anims: true,
         }
     }
 
@@ -713,6 +735,28 @@ mod tests {
         assert!(c.errors.is_empty(), "the factory's: the keyboard has them compiled in: {:?}", c.errors);
     }
 
+    // the led animations (firmware 5.30.0): the table (kind 10) and each animated led (kind 9), in the file's crc; an
+    // older keyboard gets none and one line
+    #[test]
+    fn animations_are_kinds_9_and_10() {
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "___t___", "values": [255, 255] }, { "name": "YELLOW", "values": [43, 255] } ] }));
+        let layer = |name: &str| json!({ "name": name, "keys": [], "leds": [], "dpad": [], "encoders": [] });
+        let mut nav = layer("_NAV");
+        nav["dpadAnims"] = json!([["blink", "___t___", "___t___", "___t___"], ["___t___", "___t___", "___t___", "blink"]]);
+        let doc = json!({ "version": 1, "layers": [layer("_QWERTY"), { "name": "_APP", "host": true }, nav], "animations": { "blink": { "effect": "blink" } } });
+        let c = compile_layers(&doc, None, &names, &keyboard(), &CustomKeycodes::new(), 0, None);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        let kinds = |k: u8| c.data[20..].chunks(6).filter(|e| e[1] == k).count();
+        assert_eq!((kinds(crate::led_anims::KIND_ANIM_FIELD), kinds(crate::led_anims::KIND_ANIM)), (6, 2));
+        assert!(c.data[20..].chunks(6).any(|e| e == [4, crate::led_anims::KIND_ANIM, 7, 1, 0, 0]), "the right dpad's last led, entry 0");
+        let c2 = compile_layers(&doc, Some(&doc), &names, &keyboard(), &CustomKeycodes::new(), 0, None);
+        assert_eq!(c2.data[20..].chunks(6).filter(|e| e[1] >= crate::led_anims::KIND_ANIM).count(), 0, "the factory's: compiled in");
+        let old = KeyboardLayers { anims: false, ..keyboard() };
+        let c = compile_layers(&doc, None, &names, &old, &CustomKeycodes::new(), 0, None);
+        assert!(c.data[20..].chunks(6).all(|e| e[1] < crate::led_anims::KIND_ANIM));
+        assert_eq!(c.errors, vec!["2 led animations: need keyboard firmware 5.30.0 or later".to_string()]);
+    }
+
     #[test]
     fn encoder_leds_only_for_firmware_that_takes_them() {
         let o = overlay(json!({ "cells": { "_NAV.encoderLeds.0.1": [0, 255], "_NAV.encoderLeds.6.0": [0, 255], "_NAV.keys.0.0": "KC_A" } }));
@@ -785,7 +829,7 @@ mod tests {
             .map(|(i, k)| (k["name"].as_str().unwrap().to_string(), 0x7E00 + i as u16)).collect();
         let layer_names: Vec<String> = names["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
         let host = names["layers"].as_array().unwrap().iter().map(|l| l["host"] == true).collect();
-        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false, panel_leds: true };
+        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false, panel_leds: true, anims: true };
         let names = crate::layer_file::Names::parse(&names);
         let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, None);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
