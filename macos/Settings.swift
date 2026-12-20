@@ -46,8 +46,11 @@ final class SettingsWindow: NSObject, TabPage {
     private let clear = ThemedButton(title: "Clear Temp Files and Logs…", target: nil, action: nil)
     private let cancelClear = ThemedButton(title: "Cancel", target: nil, action: nil)
     private let clearNote = NSTextField(wrappingLabelWithString: "")
-    private let startDemo = ThemedButton(title: "Start Demo", target: nil, action: nil)
-    private let stopDemo = ThemedButton(title: "Stop", target: nil, action: nil)
+    /// Start Demo, or Stop Demo while the keyboard's demo runs (demo-status.json, which the host writes from the
+    /// keyboard's layer state; read every second while the tab shows, R6).
+    private let demoButton = ThemedButton(title: "Start Demo", target: nil, action: nil)
+    private var demoOn = false
+    private var demoWatch: Timer?
     private let demoNote = NSTextField(wrappingLabelWithString: demoAboutText)
     private static let demoAbout = demoAboutText
     /// What the first click found, waiting for the second to delete it.
@@ -186,14 +189,10 @@ final class SettingsWindow: NSObject, TabPage {
         let clearButtons = NSStackView(views: [clear, cancelClear])
         clearButtons.spacing = 8
         clearNote.preferredMaxLayoutWidth = 460
-        startDemo.target = self
-        startDemo.action = #selector(demoClicked(_:))
-        startDemo.toolTip = "Asks the keyboard for demo mode (the host's demo-request.json)"
-        stopDemo.target = self
-        stopDemo.action = #selector(demoClicked(_:))
-        stopDemo.toolTip = "Ends demo mode, as a key press does"
-        let demoButtons = NSStackView(views: [startDemo, stopDemo])
-        demoButtons.spacing = 8
+        demoButton.target = self
+        demoButton.action = #selector(demoClicked(_:))
+        showDemo()
+        let demoButtons = NSStackView(views: [demoButton])
         demoNote.preferredMaxLayoutWidth = 460
 
         func heading(_ text: String) -> [NSView] {
@@ -433,16 +432,35 @@ final class SettingsWindow: NSObject, TabPage {
 
     /// Start Demo or Stop: demo-request.json next to the config, which the host takes and deletes (providers/demo.rs).
     @objc private func demoClicked(_ sender: NSButton) {
-        let start = sender === startDemo
+        let start = !demoOn
         let url = configDir.appendingPathComponent("demo-request.json")
         do {
             try Data("{\"action\": \"\(start ? "start" : "stop")\"}\n".utf8).write(to: url, options: .atomic)
             demoNote.stringValue = start ? "Asked the keyboard for the demo: a key press ends it. " + Self.demoAbout : "Asked the keyboard to end the demo."
             demoNote.textColor = Theme.secondaryText
+            demoOn = start // until the keyboard says otherwise
+            showDemo()
         } catch {
             demoNote.stringValue = "Couldn't write \(url.path): \(error.localizedDescription)"
             demoNote.textColor = Theme.problem
         }
+    }
+
+    private var demoStatusURL: URL { configDir.appendingPathComponent("demo-status.json") }
+
+    /// The keyboard's demo state from the host's demo-status.json: off without the file (no keyboard, or older firmware).
+    private func readDemo() {
+        let data = try? Data(contentsOf: demoStatusURL)
+        let on = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["on"] as? Bool ?? false
+        guard on != demoOn else { return }
+        demoOn = on
+        showDemo()
+        if !on { demoNote.stringValue = Self.demoAbout }
+    }
+
+    private func showDemo() {
+        demoButton.title = demoOn ? "Stop Demo" : "Start Demo"
+        demoButton.toolTip = demoOn ? "Ends demo mode, as a key press does" : "Asks the keyboard for demo mode (the host's demo-request.json)"
     }
 
     // MARK: clear temp files and logs
@@ -507,6 +525,9 @@ final class SettingsWindow: NSObject, TabPage {
     }
 
     func didShow() {
+        readDemo()
+        demoWatch?.invalidate()
+        demoWatch = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.readDemo() }
         status?.didShow()
         keyboardSettings.didShow()
         host.didShow()
@@ -519,6 +540,8 @@ final class SettingsWindow: NSObject, TabPage {
     }
 
     func didHide() {
+        demoWatch?.invalidate()
+        demoWatch = nil
         status?.didHide()
         keyboardSettings.didHide()
         host.didHide()

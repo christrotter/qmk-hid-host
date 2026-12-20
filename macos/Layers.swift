@@ -141,6 +141,9 @@ struct BaseLayer: Equatable {
     /// encoderTurns, one row of six each.
     var encoderAnims: [String] = Array(repeating: "___t___", count: BaseLayers.encoderCount)
     var encoderTurns: [String] = Array(repeating: "___t___", count: BaseLayers.encoderCount)
+    /// Each pedal led's animation (R6, the pedals 1.6.0), in pedalLeds' order, a cell as ledAnims'. layers.json's
+    /// optional pedalAnims, the last of a layer's parts; the pedals take them from the host's layer block.
+    var pedalAnims: [String] = Array(repeating: "___t___", count: BaseLayers.pedalCount)
     /// The layer's own animation (R2, firmware 5.31.0): `___t___` (none), a preset's name, or a cell's JSON text with its
     /// tuning and `targets` (`leds`, `fin`, `wled`; leds and fin without). layers.json's optional `animation`.
     var animation = "___t___"
@@ -342,6 +345,7 @@ final class BaseLayers {
             let at = "\(i / 4).\(i % 4)"
             return (a.pedalKeys[i] != b.pedalKeys[i] ? ["\(a.name).pedalKeys.\(at)"] : [])
                 + (a.pedalLeds[i] != b.pedalLeds[i] ? ["\(a.name).pedalLeds.\(at)"] : [])
+                + (a.pedalAnims[i] != b.pedalAnims[i] ? ["\(a.name).pedalAnims.\(at)"] : [])
         }
         let panel = (0..<panelCount).filter { a.panelLeds[$0] != b.panelLeds[$0] }.map { "\(a.name).panelLeds.\($0 / 2).\($0 % 2)" }
         let anims = (0..<ledCount).filter { a.ledAnims[$0] != b.ledAnims[$0] }.map { cell(a.name, "ledAnims", $0, rows: ledRows) }
@@ -422,7 +426,7 @@ final class BaseLayers {
             case .encoder(let e):
                 names = (0..<2).map { "\(layer).encoders.\(e).\($0)" } + (0..<3).map { "\(layer).encoderLeds.\(e).\($0)" }
                     + ["\(layer).encoderAnims.0.\(e)", "\(layer).encoderTurns.0.\(e)"]
-            case .pedal(let i): names = [cell("pedalKeys", i), cell("pedalLeds", i)]
+            case .pedal(let i): names = [cell("pedalKeys", i), cell("pedalLeds", i), cell("pedalAnims", i)]
             case .panel(let i): names = [cell("panelLeds", i)]
             }
             return names.contains { marks.cells.contains($0) }
@@ -443,7 +447,9 @@ final class BaseLayers {
             case .encoder(let e):
                 return layer.encoders[e] != factory.encoders[e] || layer.encoderLeds[e] != factory.encoderLeds[e]
                     || layer.encoderAnims[e] != factory.encoderAnims[e] || layer.encoderTurns[e] != factory.encoderTurns[e]
-            case .pedal(let i): return layer.pedalKeys[i] != factory.pedalKeys[i] || layer.pedalLeds[i] != factory.pedalLeds[i]
+            case .pedal(let i):
+                return layer.pedalKeys[i] != factory.pedalKeys[i] || layer.pedalLeds[i] != factory.pedalLeds[i]
+                    || layer.pedalAnims[i] != factory.pedalAnims[i]
             case .panel(let i): return layer.panelLeds[i] != factory.panelLeds[i]
             }
         }
@@ -518,6 +524,9 @@ final class BaseLayers {
                 }
                 if list[i]["encoderTurns"] != nil || layer.encoderTurns.contains(where: { $0 != "___t___" }) {
                     list[i]["encoderTurns"] = [layer.encoderTurns]
+                }
+                if list[i]["pedalAnims"] != nil || layer.pedalAnims.contains(where: { $0 != "___t___" }) {
+                    list[i]["pedalAnims"] = LayerFile.rows(layer.pedalAnims, [4, 4]).map(anim)
                 }
             }
             root["layers"] = list
@@ -678,6 +687,7 @@ final class BaseLayers {
             if let a = layer["animation"].flatMap(animCell) { out.animation = a }
             if let a = try anims("dpadAnims", dpadCount) { out.dpadAnims = a }
             if let a = try anims("encoderAnims", encoderCount) { out.encoderAnims = a }
+            if let a = try anims("pedalAnims", pedalCount) { out.pedalAnims = a }
             if let t = layer["encoderTurns"] as? [[Any]] {
                 let cells = t.flatMap { $0 }.compactMap { $0 as? String }
                 guard cells.count == encoderCount else { throw BadFile(errorDescription: "\(name): encoderTurns should have \(encoderCount) cells") }

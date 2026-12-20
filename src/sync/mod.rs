@@ -1179,7 +1179,7 @@ impl Worker {
             let names = Names::parse(&parse(names_bytes).unwrap_or_default());
             let p = &mut self.layers.pedals;
             let custom = p.keycodes.as_ref().map(|k| &k.1).unwrap();
-            match pedal_layers::compile(&doc, &names, keyboard, custom, info.layout_id) {
+            match pedal_layers::compile(&doc, &names, keyboard, custom, info.layout_id, info.format) {
                 Ok(block) => {
                     for e in &block.errors {
                         tracing::warn!("pedal layers: transparent {e}");

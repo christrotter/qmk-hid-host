@@ -145,6 +145,9 @@ impl Keyboard {
                         if !is_connected.load(Relaxed) {
                             tracing::warn!("{}: disconnected", name);
                             crate::ident::IDENTS.forget(&name);
+                            if crate::ident::IDENTS.devices_with(crate::ident::DEMO).is_empty() {
+                                let _ = std::fs::remove_file(crate::providers::demo::demo_status_path()); // no demo without it
+                            }
                             let _ = is_connected_sender.blocking_send(false);
                             terminate_flag.store(true, Relaxed); // Set immediately
                             break;
@@ -188,6 +191,11 @@ fn handle_packet(wled: &std::sync::mpsc::Sender<[u8; 32]>, name: &String, data: 
         }
         8 => start_screensaver(name),
         PALETTE_TYPE => save_keyboard_palette(&keyboard_palette_path(), name, data),
+        crate::ident::LAYER_STATE_TYPE => {
+            if let Some(on) = crate::providers::demo::demo_in_layer_state(data) {
+                crate::providers::demo::save_demo_status(&crate::providers::demo::demo_status_path(), name, on);
+            }
+        }
         crate::telemetry::TELEMETRY_TYPE => crate::telemetry::record(name, data),
         crate::firmware::FIRMWARE_TYPE if data[3] == FLASH_OTHER => flash_other_progress(&flash_other_status_path(), name, data),
         _ => {}

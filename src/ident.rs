@@ -53,9 +53,11 @@ pub const WLED: usize = 11;
 #[allow(dead_code)]
 pub const WLED_SLEEP: usize = 12;
 pub const FLASH_RUN: usize = 13;
-/// the pedals' layers: 1 follows the keyboard's _LAYER_STATE (pedals 1.4.0); the pedals' layers-on-pedals.md
+/// the pedals' layers: 1 follows the keyboard's _LAYER_STATE (pedals 1.4.0); 2 the layer block (1.5.0); 3 its format 2,
+/// with animations (1.6.0; pedal_layers.rs, which goes by the block's format in their info); the pedals' layers-on-pedals.md
 pub const PEDAL_LAYERS: usize = 14;
-/// the keyboard's layer state, _LAYER_STATE, and the pedals' layer keys (keyboard 5.19.0)
+/// the keyboard's layer state, _LAYER_STATE, and the pedals' layer keys (keyboard 5.19.0); 2 with its clock and the
+/// demo's preset, for the pedals' animations (5.35.0; the host only relays it)
 #[allow(dead_code)]
 pub const LAYER_STATE: usize = 15;
 /// demo mode, _DEMO (keyboard 5.34.0; providers/demo.rs)

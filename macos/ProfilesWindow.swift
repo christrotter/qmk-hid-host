@@ -912,6 +912,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard let shown = shownBaseLayer else { return }
         let bottom = layers.layers.first { !$0.host }
         layerPedals.colours = layers.colours
+        layerPedals.animationPresets = layers.animationPresets
         layerPedals.below = bottom.map { layerDrafts[$0.name] ?? $0 }
         layerPedals.shown = shown
         layerPedals.changed = layers.isChanged(shown, from: layers.factory.first { $0.name == shown.name })

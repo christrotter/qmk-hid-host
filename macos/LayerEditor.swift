@@ -308,6 +308,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
         case .key(_, let led?): return layer.ledAnims[led]
         case .dpad(_, let led?): return layer.dpadAnims[led]
         case .encoder(let e): return layer.encoderAnims[e] // its still colour's, whichever led is chosen
+        case .pedal(let i): return layer.pedalAnims[i] // the pedals 1.6.0 (R6)
         default: return nil
         }
     }
@@ -337,6 +338,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
             case .key(_, let i?): l.ledAnims[i] = cell
             case .dpad(_, let i?): l.dpadAnims[i] = cell
             case .encoder(let e): l.encoderAnims[e] = cell
+            case .pedal(let i): l.pedalAnims[i] = cell
             default: break
             }
         }
@@ -356,6 +358,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
             case (.encoder(let e), let a?):
                 l.encoderAnims[e] = a
                 l.encoderTurns[e] = base.encoderTurns[e]
+            case (.pedal(let i), let a?): l.pedalAnims[i] = a
             default: break
             }
         }

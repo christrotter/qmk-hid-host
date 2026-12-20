@@ -28,11 +28,26 @@ const REPLY_WAIT: Duration = Duration::from_millis(300);
 const COMMIT_WAIT: Duration = Duration::from_millis(1000); // the commit writes the eeprom
 const ATTEMPTS: usize = 3;
 
-const FORMAT: u8 = 1;
+/// The block's format: 1 the cells (pedals 1.5.0), 2 with animations (pedals 1.6.0, the firmware's led-animations.md R6)
+pub const FORMAT_CELLS: u8 = 1;
+pub const FORMAT_ANIMS: u8 = 2;
 const HEADER: usize = 16;
 const CELLS: usize = PEDAL_FEET * PEDALS_PER_FOOT;
-const LAYER_BYTES: usize = 1 + CELLS * 2 + CELLS * 2;
-const BLOCK_MAX: usize = 256; // the pedals' EECONFIG_USER_DATA_SIZE
+const CELL_BYTES: usize = CELLS * 2 + CELLS * 2;
+const ANIM_BYTES: usize = CELLS + 2; // each pedal led's table entry, then the layer's own entry and targets
+const ANIMS_MAX: usize = 8; // the pedals' BLOCK_ANIMS_MAX
+const ANIM_NONE: u8 = 255;
+// the pedals' EECONFIG_USER_DATA_SIZE, by format
+fn block_max(format: u8) -> usize {
+    if format >= FORMAT_ANIMS { 512 } else { 256 }
+}
+// the most a layer takes in a format
+fn layer_bytes(format: u8) -> usize {
+    1 + CELL_BYTES + if format >= FORMAT_ANIMS { ANIM_BYTES } else { 0 }
+}
+fn table_bytes(format: u8) -> usize {
+    if format >= FORMAT_ANIMS { 1 + ANIMS_MAX * crate::led_anims::WIRE_BYTES } else { 0 }
+}
 const CHUNK_MAX: usize = 20;
 const KC_TRNS: u16 = 0x0001;
 const LED_TRANSPARENT: (u8, u8) = (255, 255);
@@ -63,6 +78,7 @@ impl Block {
 /// What the pedals say about their block (sub 0x01)
 #[derive(Clone, Debug, PartialEq)]
 pub struct Info {
+    pub format: u8,              // FORMAT_CELLS or FORMAT_ANIMS
     pub status: u8,
     pub layout_id: u32,          // the pedals' numbering, which a block must carry
     pub crc: u32,                // the live block's cells, 0 with none
@@ -116,9 +132,14 @@ fn led(value: &Value, colours: &HashMap<String, (u8, u8)>) -> Result<(u8, u8), S
 /// transparent; a host layer (`_APP`, the profile's) none. A cell that doesn't resolve goes in as transparent and is
 /// reported. Keycodes are QMK's and the pedals' own (`pedal_custom`), never the keyboard's custom ones. None when the
 /// keyboard has more layers than the pedals' eeprom holds.
-pub fn compile(doc: &Value, names: &Names, kb: &KeyboardLayers, pedal_custom: &CustomKeycodes, pedals_layout_id: u32) -> Result<Block, String> {
-    if HEADER + kb.names.len() * LAYER_BYTES > BLOCK_MAX {
-        return Err(format!("the keyboard's {} layers don't fit the pedals' {BLOCK_MAX}-byte block", kb.names.len()));
+///
+/// Format 2 (FORMAT_ANIMS, pedals 1.6.0) puts the block's animation table after the header (a count, at most 8, then
+/// each entry's led_anims::WIRE_BYTES), and a layer's flag has 2 when it has animations, which follow its cells: each
+/// pedal led's entry (`pedalAnims`, 255 none) and the layer's own `animation` with its targets (leds, fin).
+pub fn compile(doc: &Value, names: &Names, kb: &KeyboardLayers, pedal_custom: &CustomKeycodes, pedals_layout_id: u32, format: u8) -> Result<Block, String> {
+    let max = block_max(format);
+    if HEADER + table_bytes(format) + kb.names.len() * layer_bytes(format) > max {
+        return Err(format!("the keyboard's {} layers don't fit the pedals' {max}-byte block", kb.names.len()));
     }
     let layer_numbers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let colours = names.colour_map();
@@ -127,21 +148,81 @@ pub fn compile(doc: &Value, names: &Names, kb: &KeyboardLayers, pedal_custom: &C
     let mut count = 0;
     for layer in &doc_layers {
         let name = layer.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        let has = crate::layer_file::PEDAL_PARTS.iter().any(|p| layer.get(*p).is_some());
+        let has = crate::layer_file::PEDAL_PARTS.iter().chain(&crate::layer_file::PEDAL_ANIM_PARTS).any(|p| layer.get(*p).is_some());
         if has && !layer_numbers.contains_key(name) {
             errors.push(format!("{name}: the keyboard has no layer {name}; its pedal cells are left out"));
         }
     }
+    let presets = doc.get(crate::layer_file::ANIMATIONS).and_then(|a| a.as_object()).cloned().unwrap_or_default();
+    let anim_colour = |v: &Value| led(v, &colours);
+    let mut table: Vec<crate::led_anims::Anim> = Vec::new();
     let mut cells = Vec::new();
     for (index, name) in kb.names.iter().enumerate() {
         let layer = doc_layers.iter().find(|l| l.get("name").and_then(|n| n.as_str()) == Some(name.as_str()));
         let keys = layer.and_then(|l| l.get("pedalKeys"));
         let leds = layer.and_then(|l| l.get("pedalLeds"));
-        if kb.host.get(index) == Some(&true) || (keys.is_none() && leds.is_none()) {
-            cells.push(0);
+        let host = kb.host.get(index) == Some(&true);
+        // format 2: the layer's animations, resolved into the table
+        let mut anims: Option<[u8; ANIM_BYTES]> = None;
+        if format >= FORMAT_ANIMS && !host {
+            let mut a = [ANIM_NONE; ANIM_BYTES];
+            a[CELLS + 1] = 0;
+            let mut entry = |what: String, cell: &Value, errors: &mut Vec<String>| -> Option<u8> {
+                match crate::led_anims::resolve(cell, &presets, &anim_colour) {
+                    Ok(None) => None,
+                    Ok(Some(anim)) => match table.iter().position(|t| *t == anim) {
+                        Some(i) => Some(i as u8),
+                        None if table.len() < ANIMS_MAX => {
+                            table.push(anim);
+                            Some(table.len() as u8 - 1)
+                        }
+                        None => {
+                            errors.push(format!("{what}: more than {ANIMS_MAX} different animations on the pedals"));
+                            None
+                        }
+                    },
+                    Err(why) => {
+                        errors.push(format!("{what}: {why}"));
+                        None
+                    }
+                }
+            };
+            let part = layer.and_then(|l| l.get("pedalAnims"));
+            for foot in 0..PEDAL_FEET {
+                for pedal in 0..PEDALS_PER_FOOT {
+                    if let Some(v) = part.and_then(|p| p.get(foot)).and_then(|r| r.get(pedal)) {
+                        if let Some(e) = entry(format!("{name}.pedalAnims.{foot}.{pedal}"), v, &mut errors) {
+                            a[foot * PEDALS_PER_FOOT + pedal] = e;
+                        }
+                    }
+                }
+            }
+            if let Some(cell) = layer.and_then(|l| l.get(crate::layer_file::LAYER_ANIMATION)) {
+                let what = format!("{name}.{}", crate::layer_file::LAYER_ANIMATION);
+                match crate::led_anims::targets(cell) {
+                    // WLED's is the keyboard's; the pedals take the leds and the fin (their indicators)
+                    Ok(t) if t & 3 != 0 => {
+                        if let Some(e) = entry(what, cell, &mut errors) {
+                            a[CELLS] = e;
+                            a[CELLS + 1] = t & 3;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(why) => errors.push(format!("{what}: {why}")),
+                }
+            }
+            if a[..CELLS].iter().any(|e| *e != ANIM_NONE) || a[CELLS] != ANIM_NONE {
+                anims = Some(a);
+            }
+        }
+        let flag = if host || (keys.is_none() && leds.is_none()) { 0 } else { 1 } | if anims.is_some() { 2 } else { 0 };
+        cells.push(flag);
+        if flag & 1 == 0 {
+            if let Some(a) = anims {
+                cells.extend_from_slice(&a);
+            }
             continue;
         }
-        cells.push(1);
         fn cell(part: Option<&Value>, foot: usize, pedal: usize) -> Option<&Value> {
             part.and_then(|p| p.get(foot)).and_then(|r| r.get(pedal))
         }
@@ -178,10 +259,20 @@ pub fn compile(doc: &Value, names: &Names, kb: &KeyboardLayers, pedal_custom: &C
                 cells.extend_from_slice(&[h, s]);
             }
         }
+        if let Some(a) = anims {
+            cells.extend_from_slice(&a);
+        }
+    }
+    if format >= FORMAT_ANIMS {
+        let mut t = vec![table.len() as u8];
+        for anim in &table {
+            t.extend_from_slice(&anim.wire());
+        }
+        cells.splice(0..0, t);
     }
     let mut data = Vec::with_capacity(HEADER + cells.len());
     data.extend_from_slice(b"PL");
-    data.push(FORMAT);
+    data.push(format);
     data.push(kb.names.len() as u8);
     data.extend_from_slice(&kb.layout_id.to_be_bytes());
     data.extend_from_slice(&pedals_layout_id.to_be_bytes());
@@ -230,12 +321,12 @@ impl PedalLayersClient {
 
     pub fn info(&mut self) -> Option<Info> {
         let r = self.request(SUB_INFO, &[], REPLY_WAIT, ATTEMPTS)?;
-        if r[6] != FORMAT {
-            tracing::warn!("pedal layers: the pedals' block format is {}, this host's {FORMAT}", r[6]);
+        if r[6] != FORMAT_CELLS && r[6] != FORMAT_ANIMS {
+            tracing::warn!("pedal layers: the pedals' block format is {}, this host's {FORMAT_CELLS} or {FORMAT_ANIMS}", r[6]);
             return None;
         }
         let u32_at = |i: usize| u32::from_be_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
-        Some(Info { status: r[7], layout_id: u32_at(8), crc: u32_at(12), keyboard_layout_id: u32_at(16), other_foot: r[20], pending: r[25] != 0 })
+        Some(Info { format: r[6], status: r[7], layout_id: u32_at(8), crc: u32_at(12), keyboard_layout_id: u32_at(16), other_foot: r[20], pending: r[25] != 0 })
     }
 
     /// The pedals' own keycodes (KC_KB_RECT and the like), by name
@@ -324,7 +415,7 @@ mod tests {
             {"name": "_MGMT", "pedalKeys": [["_______", "KC_M", "_______", "_______"], ["_______", "_______", "_______", "_______"]],
              "pedalLeds": [[t, b, t, t], [t, t, t, t]]},
         ]});
-        let block = compile(&doc, &Names::default(), &keyboard(0), &pedal_custom(), 0x2AE2_0187).unwrap();
+        let block = compile(&doc, &Names::default(), &keyboard(0), &pedal_custom(), 0x2AE2_0187, FORMAT_CELLS).unwrap();
         assert!(block.errors.is_empty(), "{:?}", block.errors);
         assert_eq!(block.data.len(), 87, "the test tool wrote 87 bytes");
         assert_eq!(block.crc(), 0x314B_C9F9);
@@ -332,7 +423,7 @@ mod tests {
         assert_eq!(&block.data[8..12], &[0x2A, 0xE2, 0x01, 0x87]);
         assert_eq!(block.data[16], 1, "_QWERTY has cells");
         assert_eq!(&block.data[17..19], &[0, 0x04], "the left foot's left pedal, KC_A");
-        assert_eq!(block.data[16 + LAYER_BYTES], 0, "_APP is the profile's");
+        assert_eq!(block.data[16 + layer_bytes(FORMAT_CELLS)], 0, "_APP is the profile's");
         assert_eq!(block.cells, 32);
     }
 
@@ -343,9 +434,11 @@ mod tests {
         let (Ok(doc), Ok(names)) = (crate::custom_keycodes::repo_template(&dir), std::fs::read(dir.join("layer-names.json"))) else { return };
         let doc: Value = serde_json::from_slice(&doc).unwrap();
         let names = Names::parse(&serde_json::from_slice(&names).unwrap());
-        let block = compile(&doc, &names, &keyboard(1), &pedal_custom(), 2).unwrap();
-        assert!(block.errors.is_empty(), "{:?}", block.errors);
-        assert!(block.data.len() <= BLOCK_MAX);
+        for format in [FORMAT_CELLS, FORMAT_ANIMS] {
+            let block = compile(&doc, &names, &keyboard(1), &pedal_custom(), 2, format).unwrap();
+            assert!(block.errors.is_empty(), "{:?}", block.errors);
+            assert!(block.data.len() <= block_max(format));
+        }
     }
 
     // a led with no colour name, as the app's Custom… writes it
@@ -366,7 +459,7 @@ mod tests {
              "pedalLeds": [["___b___", "NOPE", "___o___", "{255, 0, 255}"], ["{1, 2}"]]},
             {"name": "_GONE", "pedalKeys": []},
         ]});
-        let block = compile(&doc, &Names::default(), &keyboard(0), &pedal_custom(), 0).unwrap();
+        let block = compile(&doc, &Names::default(), &keyboard(0), &pedal_custom(), 0, FORMAT_CELLS).unwrap();
         let cells = &block.data[17..17 + 32];
         assert_eq!(&cells[0..8], &[0, 1, 0, 0x04, 0x52, 0x24, 0x7E, 0x45], "DRG_TOG (the keyboard's) transparent, MO(4), the pedals' own");
         assert_eq!(&cells[8..10], &[0, 1], "a missing foot is transparent");
@@ -380,6 +473,42 @@ mod tests {
         let mut kb = keyboard(0);
         kb.names.push("_EIGHTH".into());
         kb.host.push(false);
-        assert!(compile(&json!({"layers": []}), &Names::default(), &kb, &pedal_custom(), 0).is_err());
+        assert!(compile(&json!({"layers": []}), &Names::default(), &kb, &pedal_custom(), 0, FORMAT_CELLS).is_err());
+        assert!(compile(&json!({"layers": []}), &Names::default(), &kb, &pedal_custom(), 0, FORMAT_ANIMS).is_ok(), "512 bytes hold eight");
+    }
+
+    // format 2 (pedals 1.6.0): the table after the header, a layer's flag 2 with each pedal led's entry and its own
+    #[test]
+    fn format_2_has_the_animations() {
+        let t = "___t___";
+        let doc = json!({"animations": {"slow": {"effect": "breathe", "period": 4000}, "blink": {"effect": "blink"}},
+          "layers": [
+            {"name": "_QWERTY", "pedalLeds": [["{85, 255, 255}", t, t, t], [t, t, t, t]],
+             "pedalAnims": [["slow", t, t, {"preset": "slow", "depth": 20}], [t, t, t, "slow"]]},
+            {"name": "_APP", "host": true},
+            {"name": "_MOUSE", "animation": {"preset": "blink", "targets": ["fin", "wled"]}},
+            {"name": "_NAV", "animation": {"preset": "blink", "targets": ["wled"]}},
+            {"name": "_RECT", "pedalAnims": [["nope", t, t, t], [t, t, t, t]]},
+        ]});
+        let block = compile(&doc, &Names::default(), &keyboard(0), &pedal_custom(), 0, FORMAT_ANIMS).unwrap();
+        assert_eq!(block.data[2], FORMAT_ANIMS);
+        let d = &block.data[HEADER..];
+        assert_eq!(d[0], 3, "slow, slow at depth 20, blink: {:?}", block.errors);
+        assert_eq!(&d[1..5], &[1, 60, 0x0F, 0xA0], "breathe, the default depth, 4000 ms");
+        let mut at = 1 + 3 * crate::led_anims::WIRE_BYTES;
+        assert_eq!(d[at], 3, "_QWERTY: cells and animations");
+        at += 1 + CELL_BYTES;
+        assert_eq!(&d[at..at + ANIM_BYTES], &[0, 255, 255, 1, 255, 255, 255, 0, 255, 0]);
+        at += ANIM_BYTES;
+        assert_eq!(d[at], 0, "_APP is the profile's");
+        at += 1;
+        assert_eq!(d[at], 2, "_MOUSE: only its own animation");
+        assert_eq!(&d[at + 1 + CELLS..at + 1 + ANIM_BYTES], &[2, 2], "blink on the fin, WLED left to the keyboard");
+        at += 1 + ANIM_BYTES;
+        assert_eq!(d[at], 0, "_SYMBOLS: nothing");
+        assert_eq!(d[at + 1], 0, "_NAV: only WLED, which the pedals don't have");
+        assert_eq!(d[at + 2], 0, "_RECT: its one cell doesn't resolve");
+        assert!(block.errors.iter().any(|e| e.contains("_RECT.pedalAnims.0.0")), "{:?}", block.errors);
+        assert_eq!(block.crc(), crate::sync::crc32(d));
     }
 }

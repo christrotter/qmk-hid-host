@@ -41,7 +41,9 @@ extension DeviceBoardView {
 
     /// Each foot: the rails, the plate and the indicator posts, cut off at the shown part's edges.
     func drawFeet() {
-        let indicators = appMode ? (layerColour?() ?? .white) : shownColour ?? Self.fixtureIndicators
+        // the indicators run the layer's (or profile's) own animation when it's on the fin, as the pedals do (R6)
+        let lit = appMode ? (layerColour?() ?? .white) : shownColour ?? Self.fixtureIndicators
+        let indicators = appMode || shown != nil ? animatedFin(lit) : lit
         for left in [true, false] { drawFoot(left: left, indicators: indicators) }
     }
 

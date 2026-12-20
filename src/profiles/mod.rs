@@ -418,9 +418,10 @@ impl Profiles {
             for slot in slots {
                 let Some(cell) = &spec.slots[slot].anim else { continue };
                 let encoder = ENCODERS.iter().position(|n| n == slot).map(|i| ENCODER_LED_FIRST + i as u8);
-                let result = match key_slot(slot).or(encoder) {
+                let pedal = PEDAL_SLOTS.iter().find(|(n, _)| n == slot).map(|(_, s)| *s); // the pedals' (1.6.0)
+                let result = match key_slot(slot).or(encoder).or(pedal) {
                     Some(number) => anims.add(number, cell, None, presets),
-                    None => Err("only a key, a dpad direction or an encoder animates".to_string()),
+                    None => Err("only a key, a dpad direction, an encoder or a pedal animates".to_string()),
                 };
                 if let Err(e) = result {
                     tracing::warn!("profiles: {name}: {slot}: animation: {e}; left out");
@@ -528,7 +529,8 @@ mod tests {
         std::fs::write(&path, r#"{"version": 1, "profiles": {"Code": {"match": [{"bundleId": "x"}],
             "animation": {"preset": "breathe", "targets": ["fin", "wled"]},
             "slots": {"L_DPAD_UP": {"anim": "breathe"}, "R_R1_C1": {"keycode": "KC_A", "anim": {"preset": "breathe", "period": 900}},
-                      "L_RING": {"led": "RED", "anim": "breathe", "turn": "meter"}, "R_TOP_UPPER": {"anim": "breathe"}}}}}"#).unwrap();
+                      "L_RING": {"led": "RED", "anim": "breathe", "turn": "meter"}, "R_TOP_UPPER": {"anim": "breathe"},
+                      "PEDAL_R_TOE": {"anim": "breathe"}}}}}"#).unwrap();
         let presets = serde_json::json!({"breathe": {"effect": "breathe"}}).as_object().unwrap().clone();
         let p = Profiles::load_with(&path, &CustomKeycodes::new(), &presets).unwrap();
         let e = &p.profiles[0].entries;
@@ -543,6 +545,7 @@ mod tests {
         assert!(e.contains(&[0xF2, 4, 0, 0, 0, 0, 0, 0]), "L_RING's still colour breathes");
         assert!(e.contains(&[0xF2, 5, 2, 0, 0, 0, 0, 0]), "L_RING's turn is the meter");
         assert!(e.contains(&[0xF4, 4, 0, 0, 0, 0, 0, 0]), "R_TOP_UPPER, only an animation");
+        assert!(e.contains(&[0xE5, 4, 0, 0, 0, 0, 0, 0]), "PEDAL_R_TOE, the pedals' (1.6.0)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

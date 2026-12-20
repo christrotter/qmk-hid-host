@@ -594,13 +594,16 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         animRow.addArrangedSubview(targets)
         animRow.alignment = .top
         animRow.spacing = 20
-        keyboardBoard.profileAnimation = { [weak self] in self?.profileAnim ?? LedAnims.none }
-        keyboardBoard.slotAnimation = { [weak self] slot in self?.slotAnims[slot] }
+        for b in [keyboardBoard, board] { // the pedals animate too (R6)
+            b.profileAnimation = { [weak self] in self?.profileAnim ?? LedAnims.none }
+            b.slotAnimation = { [weak self] slot in self?.slotAnims[slot] }
+        }
     }
 
     private func showAnimation() {
         let presets = animationPresets()
         keyboardBoard.animationPresets = presets
+        board.animationPresets = presets
         let r = LedAnims.resolve(profileAnim, presets: presets)
         animation.show(Self.editorAnim(r, presets: presets))
         let targets = LedAnims.targets(profileAnim)
@@ -999,10 +1002,10 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     /// A profile has no factory to go back to: Revert, at the bottom of the tab, goes back to its saved version.
     func editorUseFactory() {}
 
-    // a key or dpad direction animates (R3), and an encoder's still colour (R4); the wing panel and the pedals not yet
+    // a key or dpad direction animates (R3), an encoder's still colour (R4) and a pedal (R6); the wing panel not yet
     private var openAnimSlot: String? {
         guard let name = openSlotName, let slot = editorSlots.first(where: { $0.name == name }),
-              !slot.panel, !slot.pedal, slot.led || slot.encoder else { return nil }
+              !slot.panel, slot.led || slot.encoder else { return nil }
         return name
     }
 

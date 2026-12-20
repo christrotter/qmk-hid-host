@@ -56,10 +56,17 @@ pub const ANIM_PARTS: [&str; 3] = ["ledAnims", "dpadAnims", "encoderAnims"];
 /// Each encoder's turn style (R4, 5.33.0): one row of six, `___t___`, `sides` or `meter`; layers.bin entry kind 12.
 /// Optional, as the animations.
 pub const TURN_PARTS: [&str; 1] = ["encoderTurns"];
+/// The pedals' led animations (R6, pedals 1.6.0): shaped as `pedalLeds`, cells as `ledAnims`'. The last of a layer's
+/// parts; optional. The pedals' layer block carries them (pedal_layers.rs), never the keyboard's layers.bin.
+pub const PEDAL_ANIM_PARTS: [&str; 1] = ["pedalAnims"];
 
 // the parts a layer may leave out, with no cells then
 fn optional_part(part: &str) -> bool {
-    PEDAL_PARTS.contains(&part) || PANEL_PARTS.contains(&part) || ANIM_PARTS.contains(&part) || TURN_PARTS.contains(&part)
+    PEDAL_PARTS.contains(&part)
+        || PANEL_PARTS.contains(&part)
+        || ANIM_PARTS.contains(&part)
+        || TURN_PARTS.contains(&part)
+        || PEDAL_ANIM_PARTS.contains(&part)
 }
 
 /// A layer's own fields, as an app profile has them (firmware 5.20.0): `label`, its name on the keyboard's screens, and
@@ -113,7 +120,7 @@ pub fn is_layer_field(cell: &str) -> bool {
 }
 
 // a layer's parts in layers.json's order (gen-layers.py's canonical_json), each with its rows' lengths
-fn parts() -> [(&'static str, Vec<usize>); 12] {
+fn parts() -> [(&'static str, Vec<usize>); 13] {
     [
         ("keys", KEY_ROWS.to_vec()),
         ("leds", LED_ROWS.to_vec()),
@@ -127,12 +134,13 @@ fn parts() -> [(&'static str, Vec<usize>); 12] {
         ("dpadAnims", vec![DPAD_HALF; 2]),
         ("encoderAnims", vec![ENCODERS]),
         ("encoderTurns", vec![ENCODERS]),
+        ("pedalAnims", vec![PEDALS_PER_FOOT; PEDAL_FEET]),
     ]
 }
 
 /// Whether a cell (`layer.part.row.column`) is one of the pedals'.
 pub fn is_pedal_cell(cell: &str) -> bool {
-    cell.split('.').nth(1).is_some_and(|part| PEDAL_PARTS.contains(&part))
+    cell.split('.').nth(1).is_some_and(|part| PEDAL_PARTS.contains(&part) || PEDAL_ANIM_PARTS.contains(&part))
 }
 
 /// Whether a cell (`layer.part.row.column`) is the wing panel's.

@@ -20,6 +20,34 @@ pub fn demo_request_path() -> PathBuf {
     crate::config::config_dir().join(DEMO_REQUEST_FILE)
 }
 
+/// demo-status.json next to the config, `{"on": true | false}`: whether the keyboard's demo is running, from its
+/// _LAYER_STATE (byte 9's 2, keyboard 5.35.0), written when that changes and removed when the keyboard goes, so the
+/// app's Demo button says Start Demo or Stop Demo (R6).
+pub const DEMO_STATUS_FILE: &str = "demo-status.json";
+
+pub fn demo_status_path() -> PathBuf {
+    crate::config::config_dir().join(DEMO_STATUS_FILE)
+}
+
+/// The keyboard's demo state from a _LAYER_STATE packet: None from a keyboard older than 5.35.0 (no clock flag).
+pub fn demo_in_layer_state(data: &[u8]) -> Option<bool> {
+    let flags = *data.get(9)?;
+    (flags & 1 != 0).then_some(flags & 2 != 0)
+}
+
+/// Writes the demo state when it differs from the file's (written beside, renamed over).
+pub fn save_demo_status(path: &Path, name: &str, on: bool) {
+    let text = format!("{{\"on\": {on}}}\n");
+    if std::fs::read_to_string(path).ok().as_deref() == Some(text.as_str()) {
+        return;
+    }
+    let tmp = path.with_extension("json.tmp");
+    match std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, path)) {
+        Ok(()) => tracing::info!("{name}: demo {}", if on { "on" } else { "off" }),
+        Err(e) => tracing::warn!("{name}: couldn't write {}: {e}", path.display()),
+    }
+}
+
 fn make_packet(on: bool) -> Vec<u8> {
     let mut data = vec![0u8; 32];
     data[0..2].copy_from_slice(&SOURCE_ID);
@@ -103,6 +131,26 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         assert_eq!(take_request(&path), None);
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // the keyboard's _LAYER_STATE (5.35.0): byte 9's 1 says it has the clock, its 2 a demo
+    #[test]
+    fn the_demo_state_comes_from_the_layer_state() {
+        let mut d = [0u8; 32];
+        d[..3].copy_from_slice(&[0xF0, 0x22, 0x14]);
+        assert_eq!(demo_in_layer_state(&d), None, "an older keyboard says nothing");
+        d[9] = 1;
+        assert_eq!(demo_in_layer_state(&d), Some(false));
+        d[9] = 3;
+        assert_eq!(demo_in_layer_state(&d), Some(true));
+        let dir = std::env::temp_dir().join(format!("qmk-demo-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DEMO_STATUS_FILE);
+        save_demo_status(&path, "test", true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"on\": true}\n");
+        save_demo_status(&path, "test", false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"on\": false}\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

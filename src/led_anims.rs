@@ -62,7 +62,21 @@ pub struct Anim {
     stagger: bool,
 }
 
+/// An animation's bytes on the pedals' layer block (pedal_layers.rs): effect, depth, period (big-endian), colour,
+/// colour2, flags.
+pub const WIRE_BYTES: usize = 9;
+
 impl Anim {
+    /// As the pedals' layer block has it (WIRE_BYTES)
+    pub fn wire(&self) -> [u8; WIRE_BYTES] {
+        let flags = if self.stagger { FLAG_STAGGER } else { 0 }
+            | if self.colour.is_some() { FLAG_COLOUR } else { 0 }
+            | if self.colour2.is_some() { FLAG_COLOUR2 } else { 0 };
+        let (h, s) = self.colour.unwrap_or((0, 0));
+        let (h2, s2) = self.colour2.unwrap_or((0, 0));
+        [self.effect, self.depth, (self.period >> 8) as u8, self.period as u8, h, s, h2, s2, flags as u8]
+    }
+
     // its table entry's fields, as kind 10 entries
     fn entries(&self, slot: u8) -> Vec<[u8; 6]> {
         let num = |sub: u8, v: u16| [0, KIND_ANIM_FIELD, slot, sub, (v >> 8) as u8, v as u8];

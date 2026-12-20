@@ -640,6 +640,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         switch part.kind {
         case .key(_, let led?) where led < layer.ledAnims.count: cell = layer.ledAnims[led]
         case .dpad(_, let led?, _) where led < layer.dpadAnims.count: cell = layer.dpadAnims[led]
+        case .pedal(let i, _) where i < layer.pedalAnims.count: cell = layer.pedalAnims[i] // R6
         default: return colour
         }
         var wave = false
@@ -664,7 +665,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         guard let colour else { return nil }
         let rect = path(part).bounds, at = NSPoint(x: rect.midX, y: rect.midY)
         switch part.kind {
-        case .key, .dpad: break
+        case .key, .dpad, .pedal: break
         case .wheel, .ring:
             // the slot's own animation on the encoder's still colour (R4); without one, the layers' (stackLed)
             guard own, let cell = part.slot.flatMap({ slotAnimation?($0) }), cell != LedAnims.none else { return colour }
@@ -685,6 +686,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         switch part.kind {
         case .key(_, let led?) where led < layer.ledAnims.count: return layer.ledAnims[led]
         case .dpad(_, let led?, _) where led < layer.dpadAnims.count: return layer.dpadAnims[led]
+        case .pedal(let i, _) where i < layer.pedalAnims.count: return layer.pedalAnims[i]
         default: return LedAnims.none
         }
     }
