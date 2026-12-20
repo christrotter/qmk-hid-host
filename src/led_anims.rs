@@ -5,7 +5,8 @@
 // number: entry kind 10 is a table entry's field, kind 9 a led's entry. A file with any kind 10 replaces the compiled
 // table and every compiled cell, so when this Mac's animations differ from the factory file's at all, every animated
 // led goes in; when they're the same, none do and the compiled ones show. gen-layers.py resolves them the same way
-// (anim_tables); keep them in step.
+// (anim_tables); keep them in step. A layer's own animation (R2, firmware 5.31.0), `layer.animation`, is entry kind
+// 11: its table entry and its targets.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,6 +16,10 @@ use crate::layers::{DPAD_HALF, LED_ROWS};
 
 pub const KIND_ANIM: u8 = 9;
 pub const KIND_ANIM_FIELD: u8 = 10;
+pub const KIND_LAYER_ANIM: u8 = 11;
+// a layer's own animation's targets (R2; the firmware's LED_ANIM_TARGET_*), and those it has without "targets"
+const TARGETS: [(&str, u8); 3] = [("leds", 1), ("fin", 2), ("wled", 4)];
+const DEFAULT_TARGETS: u8 = 1 | 2;
 pub const TABLE_MAX: usize = 32; // the firmware's LED_ANIMS_MAX
 const NONE: &str = "___t___";
 // each effect: its number in the firmware's led_anims.h, and its defaults (period ms, depth %, colour)
@@ -119,6 +124,33 @@ fn animations(doc: &Value) -> BTreeMap<String, Value> {
         .collect()
 }
 
+// an animation's table entry, added if it's new; None when the table is full
+fn slot_of(table: &mut Vec<Anim>, anim: Anim) -> Option<u8> {
+    match table.iter().position(|a| *a == anim) {
+        Some(i) => Some(i as u8),
+        None if table.len() < TABLE_MAX => {
+            table.push(anim);
+            Some(table.len() as u8 - 1)
+        }
+        None => None,
+    }
+}
+
+/// A layer's own animation's targets, as the firmware's bits: `leds` and `fin` without them.
+pub fn targets(cell: &Value) -> Result<u8, String> {
+    let Some(list) = cell.get("targets") else { return Ok(DEFAULT_TARGETS) };
+    let list = list.as_array().filter(|l| !l.is_empty()).ok_or("targets is one or more of leds, fin, wled")?;
+    let mut bits = 0;
+    for t in list {
+        let &(_, bit) = TARGETS.iter().find(|(n, _)| Some(*n) == t.as_str()).ok_or("targets is one or more of leds, fin, wled")?;
+        if bits & bit != 0 {
+            return Err("a target is listed twice".to_string());
+        }
+        bits |= bit;
+    }
+    Ok(bits)
+}
+
 /// layers.bin's animation entries for `doc` (kind 10, then kind 9; unsorted), and why any cell was left out: none when
 /// its animations are the factory file's, or it has none and there's no factory file (the compiled ones show).
 pub fn entries(
@@ -137,6 +169,26 @@ pub fn entries(
     let (mut table, mut leds, mut errors) = (Vec::<Anim>::new(), Vec::new(), Vec::new());
     for (cell, value) in mine.iter().filter(|(c, _)| crate::layer_file::is_anim_cell(c)) {
         let bits: Vec<&str> = cell.split('.').collect();
+        if let [layer, crate::layer_file::LAYER_ANIMATION] = bits[..] {
+            let Some(&l) = layers.get(layer) else {
+                errors.push(format!("{cell}: no such layer on the keyboard"));
+                continue;
+            };
+            if host.get(l).copied().unwrap_or(false) {
+                errors.push(format!("{cell}: not on a host layer yet"));
+                continue;
+            }
+            let result = targets(value).and_then(|t| Ok((resolve(value, &presets, colour)?, t)));
+            match result {
+                Ok((Some(anim), targets)) => match slot_of(&mut table, anim) {
+                    Some(slot) => leds.push([l as u8, KIND_LAYER_ANIM, 0, 0, slot, targets]),
+                    None => errors.push(format!("{cell}: more than {TABLE_MAX} different animations")),
+                },
+                Ok((None, _)) => {}
+                Err(why) => errors.push(format!("{cell}: {why}")),
+            }
+            continue;
+        }
         let [layer, part, row, col] = bits[..] else { continue };
         let (Some(&l), Ok(row), Ok(col)) = (layers.get(layer), row.parse::<usize>(), col.parse::<usize>()) else {
             errors.push(format!("{cell}: no such layer on the keyboard"));
@@ -162,18 +214,11 @@ pub fn entries(
                 continue;
             }
         };
-        let slot = match table.iter().position(|a| *a == anim) {
-            Some(i) => i,
-            None if table.len() < TABLE_MAX => {
-                table.push(anim);
-                table.len() - 1
-            }
-            None => {
-                errors.push(format!("{cell}: more than {TABLE_MAX} different animations"));
-                continue;
-            }
+        let Some(slot) = slot_of(&mut table, anim) else {
+            errors.push(format!("{cell}: more than {TABLE_MAX} different animations"));
+            continue;
         };
-        leds.push([l as u8, KIND_ANIM, place.0, place.1, slot as u8, 0]);
+        leds.push([l as u8, KIND_ANIM, place.0, place.1, slot, 0]);
     }
     let mut out: Vec<[u8; 6]> = table.iter().enumerate().flat_map(|(i, a)| a.entries(i as u8)).collect();
     if out.is_empty() {
@@ -266,6 +311,28 @@ mod tests {
         assert!(entries(&all_none, Some(&bare), &layers(), &[false, true], &colour).0.is_empty(), "___t___ is no animation");
         let (e, _) = entries(&bare, Some(&d), &layers(), &[false, true], &colour);
         assert_eq!(e, vec![[0, KIND_ANIM_FIELD, 0, FIELD_EFFECT, 0, 1]], "a table, no leds: the compiled ones go");
+    }
+
+    #[test]
+    fn a_layers_own_animation_is_kind_11_with_its_targets() {
+        let mut d = doc();
+        d["layers"][0]["animation"] = json!({"preset": "construction", "targets": ["leds", "wled"]});
+        let (e, errors) = entries(&d, None, &layers(), &[false, true], &colour);
+        assert!(errors.is_empty(), "{errors:?}");
+        let own: Vec<_> = e.iter().filter(|e| e[1] == KIND_LAYER_ANIM).collect();
+        let construction = e.iter().find(|e| e[0] == 0 && e[1] == KIND_ANIM && e[2] == 0 && e[3] == 1).unwrap()[4];
+        assert_eq!(own, vec![&[0, KIND_LAYER_ANIM, 0, 0, construction, 1 | 4]], "the dpad's construction's entry, leds and wled");
+        d["layers"][0]["animation"] = json!("rainbow");
+        let (e, _) = entries(&d, None, &layers(), &[false, true], &colour);
+        assert_eq!(e.iter().find(|e| e[1] == KIND_LAYER_ANIM).unwrap()[5], 1 | 2, "leds and fin without targets");
+        for bad in [json!({"preset": "rainbow", "targets": []}), json!({"preset": "rainbow", "targets": ["fin", "fin"]}), json!({"preset": "rainbow", "targets": ["x"]})] {
+            d["layers"][0]["animation"] = bad;
+            assert!(!entries(&d, None, &layers(), &[false, true], &colour).1.is_empty());
+        }
+        d["layers"][0]["animation"] = json!("___t___");
+        d["layers"][1]["animation"] = json!("rainbow");
+        let (e, errors) = entries(&d, None, &layers(), &[false, true], &colour);
+        assert!(errors.iter().any(|e| e.starts_with("_APP.animation")) && !e.iter().any(|e| e[1] == KIND_LAYER_ANIM));
     }
 
     #[test]

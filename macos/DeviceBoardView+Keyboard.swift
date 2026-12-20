@@ -142,7 +142,7 @@ extension DeviceBoardView {
             // shift, cmd or the automouse, so they're unlit here
             let unlit = shell.blended(withFraction: 0.35, of: .white) ?? shell
             for (i, fin) in g.fins.enumerated() {
-                let colour = i == g.fins.count - 1 ? finColour : unlit
+                let colour = i == g.fins.count - 1 ? animatedFin(finColour) : unlit
                 let p = NSBezierPath(roundedRect: NSRect(x: -fin.size.width / 2, y: -fin.size.height / 2, width: fin.size.width,
                                                          height: fin.size.height), xRadius: 22, yRadius: 22)
                 p.transform(using: transform(fin, left: left))

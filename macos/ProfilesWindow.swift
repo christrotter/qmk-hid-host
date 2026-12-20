@@ -211,6 +211,17 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private let layerLabelField = NSTextField()
     private let layerNameValue = NSTextField(labelWithString: "")
     private let layerColour = ColourPopup(none: "None (white)")
+    /// The layer's own animation (R2): its preset and tuning, and what it runs on.
+    private let layerAnimation = AnimationControls()
+    private let layerAnimTargets = [("leds", "Keys", "The keys whose colour falls through this layer to a lower one: construction runs as moving stripes"),
+                                    ("fin", "Fin", "The layer fin, in front"),
+                                    ("wled", "WLED", "WLED's layer segment, as WLED's nearest effect")].map { name, title, tip -> NSButton in
+        let box = NSButton(checkboxWithTitle: title, target: nil, action: nil)
+        box.identifier = NSUserInterfaceItemIdentifier(name)
+        box.toolTip = tip
+        return box
+    }
+    private let layerAnimRow = NSStackView()
     private var layerFieldLabels: [NSTextField] = []
     private let layerSave = ThemedButton(title: "Save Layers", target: nil, action: nil)
     private let layerDiscard = ThemedButton(title: "Discard Changes", target: nil, action: nil)
@@ -601,7 +612,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerFields.topAnchor.constraint(equalTo: layerPage.topAnchor, constant: 8),
             layerFields.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
             layerFields.trailingAnchor.constraint(lessThanOrEqualTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
-            layerNote.topAnchor.constraint(equalTo: layerFields.bottomAnchor, constant: 8),
+            layerAnimRow.topAnchor.constraint(equalTo: layerFields.bottomAnchor, constant: 8),
+            layerAnimRow.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
+            layerAnimRow.trailingAnchor.constraint(lessThanOrEqualTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
+            layerNote.topAnchor.constraint(equalTo: layerAnimRow.bottomAnchor, constant: 8),
             layerNote.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
             layerNote.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
             // the keyboard, its own shape, as wide as the page when the page is tall enough for it and the pedals
@@ -654,6 +668,47 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerFields.spacing = 8
         layerFields.translatesAutoresizingMaskIntoConstraints = false
         layerPage.addSubview(layerFields)
+
+        layerAnimation.animateTip = "Animate the layer itself, while it's on: the keys that fall through it, its fin, WLED, as ticked"
+        layerAnimation.onChange = { [weak self] preset, tuning in self?.setLayerAnimation(preset: preset, tuning: tuning) }
+        let targets = NSStackView()
+        targets.spacing = 10
+        let on = NSTextField(labelWithString: "On:")
+        on.font = Theme.label
+        layerFieldLabels.append(on)
+        targets.addArrangedSubview(on)
+        for box in layerAnimTargets {
+            box.target = self
+            box.action = #selector(layerAnimTargetToggled(_:))
+            box.font = Theme.label
+            targets.addArrangedSubview(box)
+        }
+        layerAnimRow.addArrangedSubview(layerAnimation.view)
+        layerAnimRow.addArrangedSubview(targets)
+        layerAnimRow.alignment = .top
+        layerAnimRow.spacing = 20
+        layerAnimRow.translatesAutoresizingMaskIntoConstraints = false
+        layerPage.addSubview(layerAnimRow)
+    }
+
+    /// Sets the layer's own animation: a preset (nil: none), its tuning, and its targets (the ticked ones without).
+    private func setLayerAnimation(preset: String?, tuning: [String: Any], targets: [String]? = nil) {
+        guard let layer = shownBaseLayer else { return }
+        var tuning = tuning
+        let targets = targets ?? LedAnims.targets(layer.animation)
+        if targets != LedAnims.defaultTargets { tuning["targets"] = targets }
+        let cell = preset.map { LedAnims.cell(preset: $0, tuning: tuning, presets: layers.animationPresets) } ?? LedAnims.none
+        editLayer(layer.name, preset == nil ? "Stop the Layer's Animation" : "Animate the Layer") { $0.animation = cell }
+    }
+
+    @objc private func layerAnimTargetToggled(_ sender: NSButton) {
+        guard let layer = shownBaseLayer, let r = LedAnims.resolve(layer.animation, presets: layers.animationPresets) else { return }
+        let ticked = layerAnimTargets.filter { $0.state == .on }.compactMap { $0.identifier?.rawValue }
+        guard !ticked.isEmpty else {
+            sender.state = .on // at least one
+            return
+        }
+        setLayerAnimation(preset: r.preset, tuning: r.tuning.filter { $0.key != "targets" }, targets: ticked)
     }
 
     @objc private func layerLabelChanged() {
@@ -677,6 +732,19 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         for control in [layerLabelField, layerColour.popup] as [NSControl] {
             control.isEnabled = why == nil
         }
+        let presets = layers.animationPresets
+        let r = LedAnims.resolve(layer.animation, presets: presets)
+        let effect = r?.effect ?? LedAnims.effects.first
+        layerAnimation.show(KeyEditorAnim(preset: r?.preset, presets: presets.keys.sorted(),
+                                          effectWords: r.map { $0.effect?.words ?? "not one of the board's presets" } ?? "",
+                                          period: r?.period ?? effect?.period ?? 1000, depth: r?.depth ?? effect?.depth ?? 60,
+                                          stagger: r?.stagger ?? false, tuned: Set(r?.tuning.keys.filter { $0 != "targets" } ?? [])))
+        let targets = LedAnims.targets(layer.animation)
+        for box in layerAnimTargets {
+            box.state = targets.contains(box.identifier?.rawValue ?? "") ? .on : .off
+            box.isEnabled = r != nil && why == nil
+        }
+        layerAnimRow.isHidden = layers.source != .layerFile
         layerFields.toolTip = why
     }
 
@@ -1240,6 +1308,8 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerNote.font = Theme.label
         layerNote.textColor = Theme.secondaryText
         layerFieldLabels.forEach { $0.font = Theme.label }
+        layerAnimation.restyle()
+        layerAnimTargets.forEach { $0.font = Theme.label }
         layerLabelField.font = Theme.field
         layerNameValue.font = Theme.field
         layerMessage.font = Theme.label

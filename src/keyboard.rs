@@ -444,18 +444,55 @@ fn handle_wled_packet(wled: &Wled, name: &String, data: &[u8; 32]) {
 // wled segment id of the qmk-layer segment (wled-pipeline's create_qmk_segment)
 const WLED_LAYER_SEGMENT: u8 = 1;
 
-// the keyboard's layer: data[3] is the highest layer (never the mouse layer), data[4..7] its colour as rgb. the colour
-// is the firmware's (LAYER_<name>_COLOUR), so it's set straight on the layer segment, instantly. only that segment is
-// touched, so the mouse segment (make_wled_mouse_call's) keeps its state
+// the keyboard's layer: data[3] is the highest layer (never the mouse layer), data[4..7] its colour as rgb, and from
+// firmware 5.31.0 its animation (wled_layer_payload). the colour is the firmware's (layers.json's), so it's set straight
+// on the layer segment, instantly. only that segment is touched, so the mouse segment (make_wled_mouse_call's) keeps
+// its state
 fn make_wled_api_call(wled: &Wled, name: &String, data: &[u8; 32]) {
     if wled.asleep() {
         tracing::debug!("{}: wled asleep, layer colour ignored", name);
         return;
     }
-    let rgb = [data[4], data[5], data[6]];
-    tracing::debug!("{}: layer {} colour {:?}", name, data[3], rgb);
-    post_wled_state(wled, name, &json!({ "tt": 0, "seg": [{ "id": WLED_LAYER_SEGMENT, "col": [rgb] }] }));
+    let payload = wled_layer_payload(data);
+    tracing::debug!("{}: layer {}: {}", name, data[3], payload);
+    post_wled_state(wled, name, &payload);
 }
+
+// the layer segment's state for a _WLED packet: solid in the layer's colour, or the layer's own animation when it runs on
+// WLED (firmware 5.31.0; the firmware's led-animations.md, R2): data[7] its effect (0 none; led_anims.rs's numbers),
+// [8..9] its period in ms, [10] its depth, [12..14] its colour2 (when its flags, [11], have 4), its colour in [4..6].
+// WLED can't run the keyboard's effects frame for frame, so each is WLED's nearest (open question 1 there), its speed
+// guessed from the period, and the colour it goes towards is colour2, or the colour dimmed by the depth
+fn wled_layer_payload(data: &[u8; 32]) -> serde_json::Value {
+    let rgb = [data[4], data[5], data[6]];
+    let (effect, period, depth, flags) = (data[7], u16::from_be_bytes([data[8], data[9]]), data[10].min(100), data[11]);
+    let stagger = flags & 1 != 0;
+    let fx = match effect {
+        1 => WLED_FX_BREATHE,
+        2 => WLED_FX_HEARTBEAT,
+        3 => WLED_FX_BLINK,
+        4 => WLED_FX_RUNNING, // a layer's construction: moving yellow and black bands
+        5 if stagger => WLED_FX_RAINBOW,
+        5 => WLED_FX_COLORLOOP,
+        _ => return json!({ "tt": 0, "seg": [{ "id": WLED_LAYER_SEGMENT, "col": [rgb], "fx": WLED_FX_SOLID }] }),
+    };
+    let to = if flags & 4 != 0 {
+        [data[12], data[13], data[14]]
+    } else {
+        rgb.map(|c| (c as u16 * (100 - depth as u16) / 100) as u8)
+    };
+    // WLED's speed is 0-255, faster higher; the keyboard's period 200-20000 ms
+    let sx = (256 - (period as i32 / 40).min(250)).clamp(0, 255);
+    json!({ "tt": 0, "seg": [{ "id": WLED_LAYER_SEGMENT, "col": [rgb, to], "fx": fx, "sx": sx, "ix": 128, "pal": 0 }] })
+}
+
+// WLED's effects nearest the keyboard's animations (wled_layer_payload)
+const WLED_FX_BLINK: u8 = 1;
+const WLED_FX_BREATHE: u8 = 2;
+const WLED_FX_COLORLOOP: u8 = 8;
+const WLED_FX_RAINBOW: u8 = 9;
+const WLED_FX_RUNNING: u8 = 15;
+const WLED_FX_HEARTBEAT: u8 = 100;
 
 // wled segment id of the qmk-mouse segment (wled-pipeline's create_mouse_segment)
 const WLED_MOUSE_SEGMENT: u8 = 2;

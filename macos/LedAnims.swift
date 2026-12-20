@@ -22,6 +22,16 @@ enum LedAnims {
     ]
     static let periodRange = 200...20000
     static let none = "___t___"
+    /// What a layer's own animation runs on (R2): the leds that fall through it, its fin, WLED's layer segment; and
+    /// those it has without `targets`.
+    static let targets = ["leds", "fin", "wled"]
+    static let defaultTargets = ["leds", "fin"]
+
+    /// A layer's animation cell's targets, in `targets`' order.
+    static func targets(_ cell: String) -> [String] {
+        guard cell.hasPrefix("{"), let d = BaseLayers.animJSON(cell) as? [String: Any], let list = d["targets"] as? [String] else { return defaultTargets }
+        return targets.filter(list.contains)
+    }
 
     /// What a cell runs at: its preset's name, and the period, depth and stagger its tuning gives over the preset's, over
     /// the effect's defaults; and which fields the cell sets itself.

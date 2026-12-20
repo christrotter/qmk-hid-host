@@ -60,8 +60,12 @@ fn optional_part(part: &str) -> bool {
 
 /// A layer's own fields, as an app profile has them (firmware 5.20.0): `label`, its name on the keyboard's screens, and
 /// `colour`, a QMK colour name or `[hue, sat]` (the layer fin, WLED's layer segment). Optional, and not filled in when
-/// absent; a host layer (`_APP`) has them too. Their cells are `layer.label` and `layer.colour`.
-pub const LAYER_FIELDS: [&str; 2] = ["label", "colour"];
+/// absent; a host layer (`_APP`) has them too. Their cells are `layer.label` and `layer.colour`. And `animation`, the
+/// layer's own led animation (the firmware's led-animations.md, R2, 5.31.0: a preset's name or `{"preset", ...tuning,
+/// "targets"}`; led_anims.rs), not on a host layer yet: cell `layer.animation`.
+pub const LAYER_FIELDS: [&str; 3] = ["label", "colour", "animation"];
+/// A layer's own animation's field.
+pub const LAYER_ANIMATION: &str = "animation";
 
 /// The custom keycodes (custom_keycodes.rs): `"keycodes": {"NAME": {entry}}`, optional. Each is one cell,
 /// `keycodes.NAME`, holding the whole entry, so they merge, sync and take a new factory file one keycode at a time.
@@ -90,9 +94,9 @@ pub fn is_named_cell(cell: &str) -> bool {
     is_keycode_cell(cell) || is_animation_cell(cell)
 }
 
-/// Whether a cell (`layer.part.row.column`) is a led animation's.
+/// Whether a cell (`layer.part.row.column`, or a layer's own `layer.animation`) is a led animation's.
 pub fn is_anim_cell(cell: &str) -> bool {
-    cell.split('.').nth(1).is_some_and(|part| ANIM_PARTS.contains(&part))
+    cell.split('.').nth(1).is_some_and(|part| ANIM_PARTS.contains(&part) || (part == LAYER_ANIMATION && cell.split('.').count() == 2))
 }
 
 /// Whether a cell is one of a layer's own fields (`layer.label`, `layer.colour`) rather than a part's.
@@ -725,8 +729,8 @@ mod tests {
         };
         // the board's own animations out first, so the test sets every one there is
         for layer in d["layers"].as_array_mut().unwrap() {
-            for part in ANIM_PARTS {
-                layer.as_object_mut().unwrap().remove(part);
+            for part in ANIM_PARTS.iter().chain([&LAYER_ANIMATION]) {
+                layer.as_object_mut().unwrap().remove(*part);
             }
         }
         d[ANIMATIONS] = json!({"slow": {"stagger": true, "effect": "breathe", "period": 5000}, "blink": {"effect": "blink"}});
@@ -734,6 +738,8 @@ mod tests {
             ("_QWERTY.ledAnims.0.3".to_string(), json!("blink")),
             ("_QWERTY.ledAnims.4.0".to_string(), json!({"preset": "slow", "depth": 40})),
             ("_NAV.dpadAnims.1.2".to_string(), json!("slow")),
+            ("_NAV.animation".to_string(), json!({"preset": "blink", "targets": ["fin", "wled"], "period": 800})),
+            ("_SYMBOLS.animation".to_string(), json!("slow")),
             ("animations.gone".to_string(), Value::Null),
         ]);
         let (d, missed) = with_cells(&d, &cells_set);
@@ -742,6 +748,7 @@ mod tests {
         assert!(d["layers"][0]["dpadAnims"].is_null(), "only the parts set");
         let text = String::from_utf8(format(&d)).unwrap();
         assert!(text.contains("[{\"depth\": 40, \"preset\": \"slow\"}, \"___t___\""), "a tuned cell's fields sorted");
+        assert!(text.contains("\"animation\": {\"period\": 800, \"preset\": \"blink\", \"targets\": [\"fin\", \"wled\"]}"), "a layer's own");
         let tmp = std::env::temp_dir().join(format!("qmk-anim-format-{}.json", std::process::id()));
         std::fs::write(&tmp, &text).unwrap();
         let gen = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO).join(REPO_LAYERS).with_file_name("gen-layers.py");

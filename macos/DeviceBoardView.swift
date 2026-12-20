@@ -402,7 +402,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             case .off?: return StackLed()
             case .hsv(let colour)?:
                 let inherited = appMode || depth > 0
-                return StackLed(colour: animated(colour, part, in: layer), inherited: inherited,
+                return StackLed(colour: animated(colour, part, in: layer, fellThrough: depth > 0), inherited: inherited,
                                 from: inherited ? "\(colours.title(cell)) from \(layer.title)" : nil)
             case .base? where panel != nil: return StackLed(inherited: depth > 0 || appMode, from: "the base effect")
             case .base?, nil: return fallback()
@@ -609,25 +609,47 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     private var animating = false // the last draw had an animated led
     private var animationTimer: Timer?
 
-    /// A key's or dpad's led as its animation shows it now, as the firmware's `led_anim_draw`: the animation set on the
-    /// layer the colour comes from (a base layer's; app profiles don't animate yet, R3). Stagger sweeps once across the
-    /// board per cycle, by where the led is drawn.
-    private func animated(_ colour: NSColor, _ part: Part, in layer: BaseLayer) -> NSColor {
+    /// A key's or dpad's led as its animation shows it now, as the firmware's `rgb_ledmaps.c` picks it: the animation set
+    /// on the layer the colour comes from (a base layer's; app profiles don't animate yet, R3), else, for a led whose
+    /// colour falls through the shown layer (`fellThrough`), the shown layer's own when it runs on its leds (R2).
+    private func animated(_ colour: NSColor, _ part: Part, in layer: BaseLayer, fellThrough: Bool) -> NSColor {
         guard !appMode else { return colour }
-        let cell: String
+        var cell = LedAnims.none
         switch part.kind {
         case .key(_, let led?) where led < layer.ledAnims.count: cell = layer.ledAnims[led]
         case .dpad(_, let led?, _) where led < layer.dpadAnims.count: cell = layer.dpadAnims[led]
         default: return colour
         }
+        var wave = false
+        if cell == LedAnims.none, fellThrough, let shown, LedAnims.targets(shown.animation).contains("leds") {
+            cell = shown.animation
+            wave = true
+        }
+        let rect = path(part).bounds
+        return animate(colour, cell: cell, at: NSPoint(x: rect.midX, y: rect.midY), wave: wave)
+    }
+
+    /// The layer fin's colour as the shown layer's own animation has it, when it runs on the fin (R2).
+    func animatedFin(_ colour: NSColor) -> NSColor {
+        guard !appMode, let shown, LedAnims.targets(shown.animation).contains("fin") else { return colour }
+        return animate(colour, cell: shown.animation, at: nil, wave: false)
+    }
+
+    /// A colour as an animation cell has it now, as the firmware's `led_anim_rgb`. `at`: where the led is drawn, for a
+    /// stagger (one sweep across the board per cycle) and a wave (construction as diagonal stripes moving across).
+    private func animate(_ colour: NSColor, cell: String, at point: NSPoint?, wave: Bool) -> NSColor {
         guard let anim = LedAnims.resolve(cell, presets: animationPresets), let effect = anim.effect, anim.period > 0 else { return colour }
         animating = true
+        let width = Double(max(Self.size(of: device).width * scale, 1))
+        // where the led is in keyboard.json's units: the board's width is about 224 of them
+        let across = point.map { (Double($0.x - origin.x) / width, Double($0.y - origin.y) / width) }
         var t = animationClock()
-        if anim.stagger {
-            let width = Self.size(of: device).width * scale
-            t += Double(max(0, min(1, (path(part).bounds.midX - origin.x) / max(width, 1)))) * Double(anim.period)
+        if anim.stagger, let across { t += max(0, min(1, across.0)) * Double(anim.period) }
+        var phase = t.truncatingRemainder(dividingBy: Double(anim.period)) / Double(anim.period) // 0..<1
+        if wave, effect.name == "construction", let across {
+            let units = (across.0 + across.1) * 224
+            phase = (phase - units.truncatingRemainder(dividingBy: 24) / 24 + 1).truncatingRemainder(dividingBy: 1)
         }
-        let phase = t.truncatingRemainder(dividingBy: Double(anim.period)) / Double(anim.period) // 0..<1
         guard let rgb = colour.usingColorSpace(.deviceRGB) else { return colour }
         var (h, s, v) = (rgb.hueComponent, rgb.saturationComponent, rgb.brightnessComponent)
         if let own = anim.colour.flatMap(animColour)?.usingColorSpace(.deviceRGB) { (h, s) = (own.hueComponent, own.saturationComponent) }

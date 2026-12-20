@@ -68,6 +68,7 @@ const KIND_LAYER_LABEL: u8 = 7;
 const KIND_PANEL_LED: u8 = 8;
 const PANEL_LEDS_FROM_IDENT: u8 = 8;
 const ANIMS_FROM_IDENT: u8 = 9;
+const LAYER_ANIMS_FROM_IDENT: u8 = 10;
 const LABEL_PAIRS: u8 = 4;
 // layers.json's shape (the firmware's gen-layers.py): LAYOUT's rows, LEDMAP's rows, 4 dpad leds per half, 6 encoders
 pub(crate) const KEY_ROWS: [usize; 7] = [12, 12, 12, 12, 10, 6, 10];
@@ -99,6 +100,8 @@ pub struct KeyboardLayers {
     pub panel_leds: bool,
     /// the led animations, entry kinds 9 and 10 (layers byte 9, firmware 5.30.0; led_anims.rs)
     pub anims: bool,
+    /// a layer's own animation, entry kind 11 (layers byte 10, firmware 5.31.0)
+    pub layer_anims: bool,
 }
 
 impl KeyboardLayers {
@@ -340,10 +343,14 @@ pub fn compile_layers(
     let (anims, mut why) = crate::led_anims::entries(doc, factory_doc, &layer_numbers, &kb.host, &named);
     let anims = if kb.anims {
         errors.append(&mut why);
-        anims
+        let layers = anims.iter().filter(|e| e[1] == crate::led_anims::KIND_LAYER_ANIM).count();
+        if !kb.layer_anims && layers > 0 {
+            errors.push(format!("{layers} layer animations: need keyboard firmware 5.31.0 or later"));
+        }
+        anims.into_iter().filter(|e| kb.layer_anims || e[1] != crate::led_anims::KIND_LAYER_ANIM).collect()
     } else {
         // an older keyboard would take the whole file as damaged: one line for them all
-        let leds = anims.iter().filter(|e| e[1] == crate::led_anims::KIND_ANIM).count();
+        let leds = anims.iter().filter(|e| e[1] == crate::led_anims::KIND_ANIM || e[1] == crate::led_anims::KIND_LAYER_ANIM).count();
         if leds > 0 {
             errors.push(format!("{leds} led animations: need keyboard firmware 5.30.0 or later"));
         }
@@ -606,7 +613,8 @@ impl LayersClient {
         let keycode_section = matches!(support, crate::ident::Support::Has(v) if v >= KEYCODES_FROM_IDENT);
         let panel_leds = matches!(support, crate::ident::Support::Has(v) if v >= PANEL_LEDS_FROM_IDENT);
         let anims = matches!(support, crate::ident::Support::Has(v) if v >= ANIMS_FROM_IDENT);
-        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds, layer_fields, keycode_section, panel_leds, anims })
+        let layer_anims = matches!(support, crate::ident::Support::Has(v) if v >= LAYER_ANIMS_FROM_IDENT);
+        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds, layer_fields, keycode_section, panel_leds, anims, layer_anims })
     }
 }
 
@@ -626,6 +634,7 @@ mod tests {
             keycode_section: false,
             panel_leds: true,
             anims: true,
+            layer_anims: true,
         }
     }
 
@@ -829,7 +838,7 @@ mod tests {
             .map(|(i, k)| (k["name"].as_str().unwrap().to_string(), 0x7E00 + i as u16)).collect();
         let layer_names: Vec<String> = names["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
         let host = names["layers"].as_array().unwrap().iter().map(|l| l["host"] == true).collect();
-        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false, panel_leds: true, anims: true };
+        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false, panel_leds: true, anims: true, layer_anims: true };
         let names = crate::layer_file::Names::parse(&names);
         let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, None);
         assert!(c.errors.is_empty(), "{:?}", c.errors);

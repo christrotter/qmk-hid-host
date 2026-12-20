@@ -84,6 +84,12 @@ final class AnimationControls: NSObject, NSTextFieldDelegate {
         restyle()
     }
 
+    /// What the Animate checkbox says it does.
+    var animateTip: String {
+        get { animate.toolTip ?? "" }
+        set { animate.toolTip = newValue }
+    }
+
     func restyle() {
         for f in [words, periodLabel, periodUnit, depthLabel, depthUnit] {
             f.font = Theme.label

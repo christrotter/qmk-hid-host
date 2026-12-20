@@ -136,6 +136,9 @@ struct BaseLayer: Equatable {
     /// "breathe"}`, BaseLayers.animCell). layers.json's optional ledAnims and dpadAnims; without them none.
     var ledAnims: [String] = Array(repeating: "___t___", count: BaseLayers.ledCount)
     var dpadAnims: [String] = Array(repeating: "___t___", count: BaseLayers.dpadCount)
+    /// The layer's own animation (R2, firmware 5.31.0): `___t___` (none), a preset's name, or a cell's JSON text with its
+    /// tuning and `targets` (`leds`, `fin`, `wled`; leds and fin without). layers.json's optional `animation`.
+    var animation = "___t___"
 
     var title: String { name.hasPrefix("_") ? String(name.dropFirst()) : name }
     /// What the keyboard's screens show for it.
@@ -328,6 +331,7 @@ final class BaseLayers {
     /// The cells of a layer that differ from another, by name.
     static func differences(_ a: BaseLayer, _ b: BaseLayer) -> [String] {
         let fields = (a.label != b.label ? ["\(a.name).label"] : []) + (a.colour != b.colour ? ["\(a.name).colour"] : [])
+            + (a.animation != b.animation ? ["\(a.name).animation"] : [])
         guard !a.host, !b.host else { return fields }
         let pedals = (0..<pedalCount).flatMap { i -> [String] in
             let at = "\(i / 4).\(i % 4)"
@@ -469,6 +473,7 @@ final class BaseLayers {
                 list[i]["label"] = layer.label
                 list[i]["colour"] = layer.colour?.json
                 guard !layer.host else { continue }
+                list[i]["animation"] = layer.animation == "___t___" ? nil : Self.animJSON(layer.animation)
                 list[i]["keys"] = LayerFile.rows(layer.keys, Self.keyRows)
                 let json = { (cells: [String]) in cells.map(Self.ledJSON) }
                 list[i]["leds"] = LayerFile.rows(layer.leds, Self.ledRows).map(json)
@@ -653,6 +658,7 @@ final class BaseLayers {
                 return cells
             }
             if let a = try anims("ledAnims", ledCount) { out.ledAnims = a }
+            if let a = layer["animation"].flatMap(animCell) { out.animation = a }
             if let a = try anims("dpadAnims", dpadCount) { out.dpadAnims = a }
             return out
         }

@@ -147,10 +147,29 @@ fn sleep_packet(colours: [[u8; 3]; 3]) -> [u8; 32] {
 }
 
 #[test]
+fn layer_animation_runs_on_the_layer_segment() {
+    let fake = FakeWled::start("layer-anim", wled_state());
+    // a breathe at 3000 ms, depth 60, no colour2: towards the colour at 40%
+    fake.send(packet(LAYER, &[6, 200, 100, 0, 1, 0x0B, 0xB8, 60, 0]));
+    let seg = |p: &serde_json::Value| p["seg"][0].clone();
+    let posts = fake.posts();
+    assert_eq!(seg(&posts[0]), json!({ "id": 1, "col": [[200, 100, 0], [80, 40, 0]], "fx": 2, "sx": 181, "ix": 128, "pal": 0 }));
+    // construction (yellow, colour2 set: flags 2 | 4) runs as moving bands
+    fake.send(packet(LAYER, &[6, 255, 255, 0, 4, 0x05, 0xDC, 100, 6, 0, 0, 0]));
+    assert_eq!(seg(&fake.posts()[1])["fx"], json!(15));
+    assert_eq!(seg(&fake.posts()[1])["col"], json!([[255, 255, 0], [0, 0, 0]]));
+    // a staggered rainbow across the segment; then none again, solid
+    fake.send(packet(LAYER, &[6, 255, 0, 0, 5, 0x0F, 0xA0, 100, 1]));
+    assert_eq!(seg(&fake.posts()[2])["fx"], json!(9));
+    fake.send(packet(LAYER, &[6, 255, 0, 0]));
+    assert_eq!(seg(&fake.posts()[3]), json!({ "id": 1, "col": [[255, 0, 0]], "fx": 0 }));
+}
+
+#[test]
 fn layer_packet_sets_only_the_layer_segment() {
     let fake = FakeWled::start("layer", wled_state());
     fake.send(packet(LAYER, &[6, 255, 0, 255]));
-    assert_eq!(fake.posts(), vec![json!({ "tt": 0, "seg": [{ "id": 1, "col": [[255, 0, 255]] }] })]);
+    assert_eq!(fake.posts(), vec![json!({ "tt": 0, "seg": [{ "id": 1, "col": [[255, 0, 255]], "fx": 0 }] })]);
     assert_eq!(fake.seg(1)["col"][0], json!([255, 0, 255]));
     let before = wled_state();
     assert_eq!(fake.seg(0), *seg_by_id(&before, 0));
@@ -337,7 +356,7 @@ fn wled_thread_keeps_packet_order() {
     let posts = fake.posts();
     // sleep, wake (mouse off at once, then the rest), then the last layer colour; the one sent while asleep is ignored
     assert_eq!(posts.len(), 4);
-    assert_eq!(posts[3], json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]] }] }));
+    assert_eq!(posts[3], json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]], "fx": 0 }] }));
     assert!(!fake.wled.sleep_path.exists());
 }
 
@@ -455,7 +474,7 @@ fn wled_reboot_leaves_off_segments_alone() {
     replay.check(&fake.wled, &client, &name);
     *fake.uptime.lock().unwrap() = 3;
     replay.check(&fake.wled, &client, &name);
-    assert_eq!(fake.posts(), vec![json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]] }] })]);
+    assert_eq!(fake.posts(), vec![json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]], "fx": 0 }] })]);
 }
 
 // a reboot while asleep runs the sparkle again and keeps the awake state saved before it, so the wake still puts it back
@@ -496,7 +515,7 @@ fn wled_reboot_check_rides_out_an_outage() {
     assert_eq!(replay.uptime.map(|(u, _)| u), Some(1000));
     *fake.uptime.lock().unwrap() = 5;
     replay.check(&fake.wled, &client, &name);
-    assert_eq!(fake.posts(), vec![json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]] }] })]);
+    assert_eq!(fake.posts(), vec![json!({ "tt": 0, "seg": [{ "id": 1, "col": [[1, 2, 3]], "fx": 0 }] })]);
 }
 
 // _PALETTE: the keyboard's sparkle palette, saved for the menu-bar app; written only when it changes
