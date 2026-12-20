@@ -20,7 +20,7 @@ let afterToggle = 0.15     // s after a toggle before reading the state again, s
 let holdPredicted = 2.0    // s a toggle's expected state is shown while the app still reads the old one (Zoom's menu
                            // and Slack's buttons can take over a second to change); then the app's own state wins
 let axTimeout: Float = 0.5 // s an unresponsive app may hold up one Accessibility call
-let chromeTimeout = 3.0    // s a Meet script may take before its osascript is killed, so a stuck Chrome costs one poll
+let chromeTimeout = 3.0    // s a Meet Apple Event may wait for Chrome's reply, so a stuck Chrome costs one poll
 let searchBudget = 6000    // Accessibility nodes one search may visit, so a huge window can't stall the poll
 
 enum AppID: Int { case none = 0, zoom, teams, slack, meet }
@@ -306,41 +306,55 @@ final class Meet: Platform {
         ).filter(s => s).join('\\n')
         """
 
-    // through osascript, not NSAppleScript: a long-running NSAppleScript here took a minute or two (the Apple Event
-    // timeout) to answer most requests while osascript, a fresh process each time, answered in under half a second.
-    // a request that hangs anyway is killed after chromeTimeout. osascript's Chrome permission is the menu-bar app's,
-    // as for the host's tab sensing (src/providers/app_sense/chrome_tab.rs)
-    private func run(_ source: String) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", source]
-        let out = Pipe(), err = Pipe()
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = out
-        process.standardError = err
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        do { try process.run() } catch { warn("couldn't start osascript: \(error)"); return nil }
-        // read while it runs, so a big result (dump) can't fill the pipe and stall it
-        var output = Data()
-        let reading = DispatchGroup()
-        reading.enter()
-        DispatchQueue.global().async { output = out.fileHandleForReading.readDataToEndOfFile(); reading.leave() }
-        if exited.wait(timeout: .now() + chromeTimeout) == .timedOut {
-            kill(process.processIdentifier, SIGKILL)
-            exited.wait()
-            reading.wait()
-            warn("Chrome didn't answer within \(chromeTimeout) s")
+    // Chrome's Apple Events, built and sent here (issue 53). Until 2026-12-20 each read ran a fresh osascript, once a
+    // second while Chrome runs, and every process macOS launches takes an application serial number from a 32 bit
+    // counter in launchservicesd: after about a million (8-12 days) it wrapped, and from then on apps launched through
+    // Launch Services stayed stopped until a restart. Before osascript (2026-12-10), an NSAppleScript here took a minute
+    // or two to answer: it waits for the reply on the main run loop, which dispatchMain doesn't run. An event sent with
+    // waitForReply waits on this thread's own reply port instead, and gives up after chromeTimeout. Its Automation
+    // permission is the menu-bar app's, as the responsible process (as for the host's tab sensing, chrome_tab.rs).
+    private static func code(_ s: String) -> FourCharCode { s.utf8.reduce(0) { $0 << 8 | FourCharCode($1) } }
+    private static func text(_ c: FourCharCode) -> String {
+        String(decoding: [24, 16, 8, 0].map { UInt8((c >> $0) & 0xFF) }, as: UTF8.self)
+    }
+    private static let chrome = NSAppleEventDescriptor(bundleIdentifier: "com.google.Chrome")
+
+    // an object specifier: `want` of `from`, by `form` and `data` (the application when `from` is nil)
+    private static func specifier(_ want: String, form: String, data: NSAppleEventDescriptor, from: NSAppleEventDescriptor?) -> NSAppleEventDescriptor {
+        let record = NSAppleEventDescriptor.record()
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: code(want)), forKeyword: code("want"))
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: code(form)), forKeyword: code("form"))
+        record.setDescriptor(data, forKeyword: code("seld"))
+        record.setDescriptor(from ?? NSAppleEventDescriptor.null(), forKeyword: code("from"))
+        return record.coerce(toDescriptorType: code("obj ")) ?? record
+    }
+    // `every`: an ordinal, its four-char code in this Mac's byte order (as typeCode's are)
+    private static let all: NSAppleEventDescriptor = {
+        var ordinal = code("all ")
+        return NSAppleEventDescriptor(descriptorType: code("abso"), bytes: &ordinal, length: MemoryLayout.size(ofValue: ordinal))!
+    }()
+    private static func window(_ index: Int) -> NSAppleEventDescriptor {
+        specifier("cwin", form: "indx", data: NSAppleEventDescriptor(int32: Int32(index)), from: nil)
+    }
+
+    // sends one event to Chrome and waits for its reply; nil (logged once) when Chrome doesn't answer in time or refuses
+    private func send(_ eventClass: String, _ eventID: String, direct: NSAppleEventDescriptor,
+                      _ params: [(String, NSAppleEventDescriptor)] = []) -> NSAppleEventDescriptor? {
+        let event = NSAppleEventDescriptor.appleEvent(withEventClass: Meet.code(eventClass), eventID: Meet.code(eventID),
+                                                      targetDescriptor: Meet.chrome, returnID: AEReturnID(kAutoGenerateReturnID),
+                                                      transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(direct, forKeyword: keyDirectObject)
+        for (key, value) in params { event.setParam(value, forKeyword: Meet.code(key)) }
+        do {
+            let reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: chromeTimeout)
+            return reply.paramDescriptor(forKeyword: keyDirectObject) ?? NSAppleEventDescriptor.null()
+        } catch {
+            let code = (error as NSError).code
+            warn(code == -1712 ? "Chrome didn't answer within \(chromeTimeout) s"
+                 : code == -1743 ? "not allowed to send Chrome Apple Events (Privacy & Security > Automation)"
+                 : "Chrome refused the Apple Event: \(error.localizedDescription) (\(code))")
             return nil
         }
-        reading.wait()
-        if process.terminationStatus != 0 {
-            warn(String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
-            return nil
-        }
-        var text = String(decoding: output, as: UTF8.self)
-        if text.hasSuffix("\n") { text.removeLast() }
-        return text
     }
 
     // once until the next good read, so a Chrome that keeps failing doesn't fill the log
@@ -353,22 +367,28 @@ final class Meet: Platform {
 
     private func js(_ code: String) -> String? {
         guard running("com.google.Chrome") != nil else { return nil }
-        let escaped = code.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         // the first tab on a meeting code (xxx-xxxx-xxx), in any window. every tab's url comes in one Apple Event: asking
         // each tab for its own took ~0.3 s with 17 tabs, most of each read
-        return run("""
-            tell application "Google Chrome"
-              set urls to URL of every tab of every window
-              repeat with w from 1 to count urls
-                set tabURLs to item w of urls
-                repeat with t from 1 to count tabURLs
-                  set u to item t of tabURLs
-                  if u starts with "https://meet.google.com/" and length of u ≥ 36 then return execute tab t of window w javascript "\(escaped)"
-                end repeat
-              end repeat
-              return ""
-            end tell
-            """)
+        let everyTab = Meet.specifier("CrTb", form: "indx", data: Meet.all, from: Meet.specifier("cwin", form: "indx", data: Meet.all, from: nil))
+        let urls = Meet.specifier("prop", form: "prop", data: NSAppleEventDescriptor(typeCode: Meet.code("URL ")), from: everyTab)
+        guard let windows = send("core", "getd", direct: urls) else { return nil }
+        // a list of windows, each a list of urls; anything else is said once, as it would read as "no meeting" forever
+        guard windows.descriptorType == Meet.code("list") else {
+            warn("Chrome's tab list came back as '\(Meet.text(windows.descriptorType))', not a list")
+            return nil
+        }
+        guard windows.numberOfItems > 0 else { return "" }
+        for w in 1...windows.numberOfItems {
+            guard let tabs = windows.atIndex(w), tabs.numberOfItems > 0 else { continue }
+            for t in 1...tabs.numberOfItems {
+                let url = tabs.atIndex(t)?.stringValue ?? ""
+                guard url.hasPrefix("https://meet.google.com/"), url.count >= 36 else { continue }
+                let tab = Meet.specifier("CrTb", form: "indx", data: NSAppleEventDescriptor(int32: Int32(t)), from: Meet.window(w))
+                guard let result = send("CrSu", "ExJa", direct: tab, [("JvSc", NSAppleEventDescriptor(string: code))]) else { return nil }
+                return result.stringValue ?? ""
+            }
+        }
+        return ""
     }
 
     func read() -> Meeting? {
