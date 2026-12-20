@@ -1602,6 +1602,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         form.onStatus = { [weak self] in self?.updateMessageBar() }
         form.ledColours = layers.colours
         form.bottomLayer = layers.layers.first { !$0.host }
+        form.animationPresets = { [weak self] in self?.layers.animationPresets ?? [:] }
         return form
     }
 

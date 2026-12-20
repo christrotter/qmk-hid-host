@@ -396,6 +396,7 @@ pub(crate) fn repo_template(keymap_dir: &std::path::Path) -> std::io::Result<Vec
 pub fn publish(doc: &Value, names: &crate::layer_file::Names, kb: &crate::layers::KeyboardLayers, custom: &crate::profiles::CustomKeycodes) {
     let layers: HashMap<&str, usize> = kb.names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let n = numbers(doc, &names.defines, &layers, custom, kb.behaviour_base(custom));
+    crate::led_anims::publish(doc); // and its animation presets
     let mut p = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
     if p.1.as_ref() != Some(&n) {
         tracing::info!("keycodes: {} custom keycodes for profiles", n.len());

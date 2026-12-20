@@ -419,10 +419,11 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         if appMode {
             let under = stackLed(part)
             if let slot = part.slot, let state = slotState?(slot) {
-                if let led = state.led { return Look(label: state.label, led: led, set: state.set) }
-                return Look(label: state.label, led: under.colour, set: state.set, faint: !state.set && !state.named, inherited: true)
+                if let led = state.led { return Look(label: state.label, led: appAnimated(led, part, own: true), set: state.set) }
+                return Look(label: state.label, led: appAnimated(under.colour, part, own: false), set: state.set,
+                            faint: !state.set && !state.named, inherited: true)
             }
-            return Look(label: belowLabel(part) ?? "", led: under.colour, faint: true, inherited: true)
+            return Look(label: belowLabel(part) ?? "", led: appAnimated(under.colour, part, own: false), faint: true, inherited: true)
         }
         if case .pedal(let cell, _) = part.kind {
             guard let layer = shown, cell < layer.pedalKeys.count else { return fixtureLook(part, cell: cell) }
@@ -604,6 +605,9 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     /// The board's animation presets (layers.json's `animations`), for its layers' `ledAnims` and `dpadAnims`.
     var animationPresets: [String: [String: Any]] = [:] { didSet { needsDisplay = true } }
+    /// App mode: the profile's own animation cell (R3), and a slot's.
+    var profileAnimation: (() -> String)?
+    var slotAnimation: ((String) -> String?)?
     /// The clock the animations run on, in ms (not the keyboard's: the board runs beside it, not in step).
     var animationClock: () -> Double = { CACurrentMediaTime() * 1000 }
     private var animating = false // the last draw had an animated led
@@ -613,7 +617,6 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     /// on the layer the colour comes from (a base layer's; app profiles don't animate yet, R3), else, for a led whose
     /// colour falls through the shown layer (`fellThrough`), the shown layer's own when it runs on its leds (R2).
     private func animated(_ colour: NSColor, _ part: Part, in layer: BaseLayer, fellThrough: Bool) -> NSColor {
-        guard !appMode else { return colour }
         var cell = LedAnims.none
         switch part.kind {
         case .key(_, let led?) where led < layer.ledAnims.count: cell = layer.ledAnims[led]
@@ -631,8 +634,36 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     /// The layer fin's colour as the shown layer's own animation has it, when it runs on the fin (R2).
     func animatedFin(_ colour: NSColor) -> NSColor {
-        guard !appMode, let shown, LedAnims.targets(shown.animation).contains("fin") else { return colour }
-        return animate(colour, cell: shown.animation, at: nil, wave: false)
+        guard let cell = appMode ? profileAnimation?() : shown?.animation, LedAnims.targets(cell).contains("fin") else { return colour }
+        return animate(colour, cell: cell, at: nil, wave: false)
+    }
+
+    /// App mode: a key's or dpad's led as the profile animates it (R3), as the firmware does: the slot's own animation
+    /// whatever colour the key shows, unless it has none and the colour (and its animation) comes from the layer below;
+    /// then the profile's own on the leds that fall through it. `own`: the profile sets the led's colour.
+    private func appAnimated(_ colour: NSColor?, _ part: Part, own: Bool) -> NSColor? {
+        guard let colour else { return nil }
+        switch part.kind {
+        case .key, .dpad: break
+        default: return colour
+        }
+        let rect = path(part).bounds, at = NSPoint(x: rect.midX, y: rect.midY)
+        if let cell = part.slot.flatMap({ slotAnimation?($0) }), cell != LedAnims.none {
+            return animate(colour, cell: cell, at: at, wave: false)
+        }
+        if own { return colour }
+        if let below, belowAnim(part, in: below) != LedAnims.none { return colour } // already its own (stackLed)
+        guard let cell = profileAnimation?(), LedAnims.targets(cell).contains("leds") else { return colour }
+        return animate(colour, cell: cell, at: at, wave: true)
+    }
+
+    // a key's or dpad's animation cell on a layer
+    private func belowAnim(_ part: Part, in layer: BaseLayer) -> String {
+        switch part.kind {
+        case .key(_, let led?) where led < layer.ledAnims.count: return layer.ledAnims[led]
+        case .dpad(_, let led?, _) where led < layer.dpadAnims.count: return layer.dpadAnims[led]
+        default: return LedAnims.none
+        }
     }
 
     /// A colour as an animation cell has it now, as the firmware's `led_anim_rgb`. `at`: where the led is drawn, for a

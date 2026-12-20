@@ -229,6 +229,78 @@ pub fn entries(
     (out, errors)
 }
 
+// MARK: app profiles (R3, firmware 5.32.0)
+
+pub const PROFILE_TABLE_MAX: usize = 8; // the firmware's APP_ANIMS_MAX
+const ENTRY_ANIM: u8 = 2;
+const ENTRY_ANIM_COLOURS: u8 = 3;
+const ENTRY_ANIM_USE: u8 = 4;
+const SLOT_ANIM_TABLE: u8 = 0xFA;
+pub const SLOT_PROFILE_ANIM: u8 = 0xFB;
+
+// the board's presets (layers.json's `animations`) for the profiles, as the sync worker last read them, and a version
+// counting changes, so the pusher reloads the profiles on one
+static PRESETS: std::sync::Mutex<(u64, Option<Map<String, Value>>)> = std::sync::Mutex::new((0, None));
+
+/// Hands the pusher a layers.json's presets (the sync worker, each time it builds from one); only a change counts.
+pub fn publish(doc: &Value) {
+    let presets = doc.get(crate::layer_file::ANIMATIONS).and_then(|a| a.as_object()).cloned().unwrap_or_default();
+    let mut p = PRESETS.lock().unwrap_or_else(|e| e.into_inner());
+    if p.1.as_ref() != Some(&presets) {
+        tracing::info!("animations: {} presets for profiles", presets.len());
+        p.0 += 1;
+        p.1 = Some(presets);
+    }
+}
+
+/// The published presets and their version (0 before any).
+pub fn published() -> (u64, Map<String, Value>) {
+    let p = PRESETS.lock().unwrap_or_else(|e| e.into_inner());
+    (p.0, p.1.clone().unwrap_or_default())
+}
+
+/// An app profile's animations as its push's entries (app-profiles.md): a table of up to PROFILE_TABLE_MAX, each
+/// entry's effect, depth, flags and period (type 2) and colours (type 3) on slot 0xFA; then each slot's (type 4 on the
+/// slot) and the profile's own with its targets (type 4 on 0xFB).
+#[derive(Default)]
+pub struct ProfileAnims {
+    table: Vec<Anim>,
+    uses: Vec<[u8; 8]>,
+}
+
+impl ProfileAnims {
+    /// A slot's animation cell (a key or dpad slot's number), or the profile's own (`targets` Some, slot
+    /// SLOT_PROFILE_ANIM). `___t___` adds nothing.
+    pub fn add(&mut self, slot: u8, cell: &Value, targets: Option<u8>, presets: &Map<String, Value>) -> Result<(), String> {
+        let Some(anim) = resolve(cell, presets, &|v| crate::profiles::colour_value(v))? else { return Ok(()) };
+        let index = match self.table.iter().position(|a| *a == anim) {
+            Some(i) => i,
+            None if self.table.len() < PROFILE_TABLE_MAX => {
+                self.table.push(anim);
+                self.table.len() - 1
+            }
+            None => return Err(format!("more than {PROFILE_TABLE_MAX} different animations in one profile")),
+        };
+        self.uses.push([slot, ENTRY_ANIM_USE, index as u8, targets.unwrap_or(0), 0, 0, 0, 0]);
+        Ok(())
+    }
+
+    pub fn entries(&self) -> Vec<[u8; 8]> {
+        let mut out = Vec::new();
+        for (i, a) in self.table.iter().enumerate() {
+            let flags = if a.stagger { FLAG_STAGGER } else { 0 }
+                | if a.colour.is_some() { FLAG_COLOUR } else { 0 }
+                | if a.colour2.is_some() { FLAG_COLOUR2 } else { 0 };
+            let (h, s) = a.colour.unwrap_or((0, 0));
+            let (h2, s2) = a.colour2.unwrap_or((0, 0));
+            out.push([SLOT_ANIM_TABLE, ENTRY_ANIM, i as u8, a.effect, a.depth, flags as u8, (a.period >> 8) as u8, a.period as u8]);
+            out.push([SLOT_ANIM_TABLE, ENTRY_ANIM_COLOURS, i as u8, h, s, h2, s2, 0]);
+        }
+        out.extend(&self.uses);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

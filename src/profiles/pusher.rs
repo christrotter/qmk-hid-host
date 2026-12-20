@@ -114,6 +114,7 @@ impl Worker {
     fn reload_if_changed(&mut self) {
         // the Keycodes tab's single keycodes, by name, as the keyboard numbers them; the keyboard's own win a clash
         let (version, mut all) = crate::custom_keycodes::published();
+        let version = version + crate::led_anims::published().0; // and the board's animation presets
         if version != self.keycodes_version {
             self.keycodes_version = version;
             self.loaded = None;

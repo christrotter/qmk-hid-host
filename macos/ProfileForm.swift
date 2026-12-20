@@ -62,6 +62,24 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     // each encoder's own colour, its leds while it isn't turning (the turn colours are on its two rows), by slot name;
     // a QMK name or [hue, sat], absent for none
     private var stillLeds: [String: Any] = [:]
+    // the led animations (the firmware's led-animations.md, R3, 5.32.0): each key or dpad slot's cell by slot name
+    // (`___t___` none, a preset's name or a tuned cell's JSON text), and the profile's own with its targets
+    private var slotAnims: [String: String] = [:]
+    private var profileAnim = LedAnims.none
+    private let animation = AnimationControls()
+    private let animTargets = [("leds", "Keys", "The keys whose colour falls through the profile to the layer below"),
+                               ("fin", "Fin", "The layer fin, in front"),
+                               ("wled", "WLED", "WLED's layer segment, as WLED's nearest effect")].map { name, title, tip -> NSButton in
+        let box = NSButton(checkboxWithTitle: title, target: nil, action: nil)
+        box.identifier = NSUserInterfaceItemIdentifier(name)
+        box.toolTip = tip
+        return box
+    }
+    private let animRow = NSStackView()
+    /// The board's animation presets (layers.json's `animations`).
+    var animationPresets: () -> [String: [String: Any]] = { [:] } {
+        didSet { showAnimation() }
+    }
     private let encoders = Set(editorSlots.filter(\.encoder).map(\.name))
     /// The wing panel's parts: only a colour each, kept with the encoders' still colours (`stillLeds`)
     private let panels = Set(editorSlots.filter(\.panel).map(\.name))
@@ -283,7 +301,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         // the base layer page's margins and gaps (ProfilesWindow's buildLayerPage), so the two pages line up
         view.spacing = 8
         view.edgeInsets = NSEdgeInsets(top: 8, left: Theme.windowInset, bottom: 8, right: Theme.windowInset)
-        for v in [form, note, boards] as [NSView] { view.addView(v, in: .top) }
+        buildAnimRow()
+        for v in [form, animRow, note, boards] as [NSView] { view.addView(v, in: .top) }
         view.setCustomSpacing(12, after: boards)
         note.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.windowInset).isActive = true
         boards.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.windowInset).isActive = true
@@ -393,6 +412,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
 
     /// Fonts and colours that don't follow the look by themselves.
     private func applyTheme() {
+        animation.restyle()
+        animTargets.forEach { $0.font = Theme.label }
         labels.forEach { $0.font = Theme.label }
         for field in [nameField, labelField, urlField] { field.font = Theme.field }
         matchTitle.font = Theme.label
@@ -545,6 +566,71 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         stillLeds = [:]
         for name in encoders.union(panels) { stillLeds[name] = Self.storedColour(slots[name]?["led"]) }
         for (name, field) in ringNames { field.stringValue = slots[name]?["label"] as? String ?? "" }
+        slotAnims = [:]
+        for (name, spec) in slots { if let cell = spec["anim"].flatMap(BaseLayers.animCell) { slotAnims[name] = cell } }
+        profileAnim = original["animation"].flatMap(BaseLayers.animCell) ?? LedAnims.none
+        showAnimation()
+    }
+
+    // MARK: animations
+
+    private func buildAnimRow() {
+        animation.animateTip = "Animate the profile itself while it's on: the keys that fall through it, the fin, WLED, as ticked"
+        animation.onChange = { [weak self] preset, tuning in self?.setProfileAnimation(preset: preset, tuning: tuning) }
+        let targets = NSStackView()
+        targets.spacing = 10
+        targets.addArrangedSubview(label("On:"))
+        for box in animTargets {
+            box.target = self
+            box.action = #selector(animTargetToggled(_:))
+            box.font = Theme.label
+            targets.addArrangedSubview(box)
+        }
+        animRow.addArrangedSubview(animation.view)
+        animRow.addArrangedSubview(targets)
+        animRow.alignment = .top
+        animRow.spacing = 20
+        keyboardBoard.profileAnimation = { [weak self] in self?.profileAnim ?? LedAnims.none }
+        keyboardBoard.slotAnimation = { [weak self] slot in self?.slotAnims[slot] }
+    }
+
+    private func showAnimation() {
+        let presets = animationPresets()
+        keyboardBoard.animationPresets = presets
+        let r = LedAnims.resolve(profileAnim, presets: presets)
+        animation.show(Self.editorAnim(r, presets: presets))
+        let targets = LedAnims.targets(profileAnim)
+        for box in animTargets {
+            box.state = targets.contains(box.identifier?.rawValue ?? "") ? .on : .off
+            box.isEnabled = r != nil
+        }
+    }
+
+    private static func editorAnim(_ r: LedAnims.Resolved?, presets: [String: [String: Any]]) -> KeyEditorAnim {
+        let effect = r?.effect ?? LedAnims.effects.first
+        return KeyEditorAnim(preset: r?.preset, presets: presets.keys.sorted(),
+                             effectWords: r.map { $0.effect?.words ?? "not one of the board's presets" } ?? "",
+                             period: r?.period ?? effect?.period ?? 1000, depth: r?.depth ?? effect?.depth ?? 60,
+                             stagger: r?.stagger ?? false, tuned: Set(r?.tuning.keys.filter { $0 != "targets" } ?? []))
+    }
+
+    private func setProfileAnimation(preset: String?, tuning: [String: Any], targets: [String]? = nil) {
+        var tuning = tuning
+        let targets = targets ?? LedAnims.targets(profileAnim)
+        if targets != LedAnims.defaultTargets { tuning["targets"] = targets }
+        profileAnim = preset.map { LedAnims.cell(preset: $0, tuning: tuning, presets: animationPresets()) } ?? LedAnims.none
+        showAnimation()
+        notifyChange()
+    }
+
+    @objc private func animTargetToggled(_ sender: NSButton) {
+        guard let r = LedAnims.resolve(profileAnim, presets: animationPresets()) else { return }
+        let ticked = animTargets.filter { $0.state == .on }.compactMap { $0.identifier?.rawValue }
+        guard !ticked.isEmpty else {
+            sender.state = .on // at least one
+            return
+        }
+        setProfileAnimation(preset: r.preset, tuning: r.tuning.filter { $0.key != "targets" }, targets: ticked)
     }
 
     /// The profile as the form has it, starting from the original so fields this editor doesn't know are kept.
@@ -571,6 +657,12 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
             spec["led"] = led
             slots[name] = spec
         }
+        for (name, cell) in slotAnims where cell != LedAnims.none {
+            var spec = slots[name] ?? [:]
+            spec["anim"] = BaseLayers.animJSON(cell)
+            slots[name] = spec
+        }
+        profile["animation"] = profileAnim == LedAnims.none ? nil : BaseLayers.animJSON(profileAnim)
         for (name, field) in ringNames {
             let text = field.stringValue.trimmingCharacters(in: .whitespaces)
             guard !text.isEmpty else { continue }
@@ -897,4 +989,24 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
 
     /// A profile has no factory to go back to: Revert, at the bottom of the tab, goes back to its saved version.
     func editorUseFactory() {}
+
+    // a key or dpad direction animates (R3); an encoder, the wing panel and the pedals not yet
+    private var openAnimSlot: String? {
+        guard let name = openSlotName, let slot = editorSlots.first(where: { $0.name == name }),
+              !slot.encoder, !slot.panel, !slot.pedal, slot.led else { return nil }
+        return name
+    }
+
+    func editorAnim(led: Int) -> KeyEditorAnim? {
+        guard let name = openAnimSlot else { return nil }
+        let presets = animationPresets()
+        return Self.editorAnim(LedAnims.resolve(slotAnims[name] ?? LedAnims.none, presets: presets), presets: presets)
+    }
+
+    func editorSetAnim(preset: String?, tuning: [String: Any], led: Int) {
+        guard let name = openAnimSlot else { return }
+        slotAnims[name] = preset.map { LedAnims.cell(preset: $0, tuning: tuning, presets: animationPresets()) }
+        notifyChange()
+        slotEditor.reload()
+    }
 }

@@ -127,6 +127,9 @@ struct ProfileSpec {
     colour: Option<ColourSpec>,
     #[serde(default)]
     slots: HashMap<String, SlotSpec>,
+    // the profile's own led animation, as a layer's (the firmware's led-animations.md, R3, 5.32.0): a preset's name or
+    // {"preset", ...tuning, "targets"}; the presets are the board's (layers.json's, led_anims::published)
+    animation: Option<serde_json::Value>,
     // reserved for later iterations; accepted and ignored
     #[allow(dead_code)]
     actions: Option<serde_json::Value>,
@@ -158,6 +161,8 @@ struct SlotSpec {
     cw_led: Option<ColourSpec>,
     // an encoder's name on the menu-bar app's board ("volume"), kept for the editor; the keyboard isn't sent it
     label: Option<String>,
+    // a key or dpad slot's led animation, a cell as a layer's (R3, 5.32.0)
+    anim: Option<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -309,7 +314,8 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
             return Err("a key takes keycode and led, not ccw/cw or their leds".into());
         }
         if spec.keycode.is_none() && spec.led.is_none() {
-            return Err("needs a keycode or a led".into());
+            // only an animation: its entry is the profile's (Profiles::load), this slot keeps its base function
+            return if spec.anim.is_some() { Ok(vec![]) } else { Err("needs a keycode or a led".into()) };
         }
         let kc = spec.keycode.as_deref().map(|k| keycode(k, custom)).transpose()?.unwrap_or(KC_TRNS);
         return Ok(vec![entry(slot, kc, led)]);
@@ -365,6 +371,11 @@ impl Profiles {
     // Loads the file. A profile or slot with a mistake is skipped with a warning, so one typo doesn't drop the rest;
     // a file that isn't valid JSON, or of another version, is an error.
     pub fn load(path: &Path, custom: &CustomKeycodes) -> Result<Self, String> {
+        Self::load_with(path, custom, &crate::led_anims::published().1)
+    }
+
+    /// Loads the file with the board's animation presets.
+    pub fn load_with(path: &Path, custom: &CustomKeycodes, presets: &serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
         let file: File = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         if file.version != 1 {
@@ -398,6 +409,27 @@ impl Profiles {
                     Err(e) => tracing::warn!("profiles: {name}: {slot}: {e}; skipped"),
                 }
             }
+            // the led animations: each key or dpad slot's, then the profile's own
+            let mut anims = crate::led_anims::ProfileAnims::default();
+            let mut slots: Vec<&String> = spec.slots.keys().collect();
+            slots.sort();
+            for slot in slots {
+                let Some(cell) = &spec.slots[slot].anim else { continue };
+                let result = match key_slot(slot) {
+                    Some(number) => anims.add(number, cell, None, presets),
+                    None => Err("only a key or a dpad direction animates".to_string()),
+                };
+                if let Err(e) = result {
+                    tracing::warn!("profiles: {name}: {slot}: animation: {e}; left out");
+                }
+            }
+            if let Some(cell) = &spec.animation {
+                let result = crate::led_anims::targets(cell).and_then(|t| anims.add(crate::led_anims::SLOT_PROFILE_ANIM, cell, Some(t), presets));
+                if let Err(e) = result {
+                    tracing::warn!("profiles: {name}: animation: {e}; left out");
+                }
+            }
+            entries.extend(anims.entries());
             entries.sort_by_key(|e| e[0]); // HashMap order is random; keep pushes repeatable
             if entries.len() > 255 {
                 tracing::warn!("profiles: {name}: more than 255 entries; skipped");
@@ -477,6 +509,30 @@ mod tests {
     }
 
     #[test]
+    fn animations_are_a_table_then_each_slots_and_the_profiles_own() {
+        let dir = std::env::temp_dir().join(format!("qmk-hid-host-anim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.json");
+        std::fs::write(&path, r#"{"version": 1, "profiles": {"Code": {"match": [{"bundleId": "x"}],
+            "animation": {"preset": "breathe", "targets": ["fin", "wled"]},
+            "slots": {"L_DPAD_UP": {"anim": "breathe"}, "R_R1_C1": {"keycode": "KC_A", "anim": {"preset": "breathe", "period": 900}},
+                      "L_RING": {"led": "RED", "anim": "breathe"}}}}}"#).unwrap();
+        let presets = serde_json::json!({"breathe": {"effect": "breathe"}}).as_object().unwrap().clone();
+        let p = Profiles::load_with(&path, &CustomKeycodes::new(), &presets).unwrap();
+        let e = &p.profiles[0].entries;
+        let table: Vec<_> = e.iter().filter(|e| e[0] == 0xFA).collect();
+        assert_eq!(table.len(), 4, "two animations, two entries each: {e:?}");
+        assert!(table.contains(&&[0xFA, 2, 0, 1, 60, 0, 0x0B, 0xB8]), "breathe: effect 1, depth 60, 3000 ms");
+        assert!(table.contains(&&[0xFA, 2, 1, 1, 60, 0, 0x03, 0x84]), "the tuned one, 900 ms");
+        assert!(e.contains(&[61, 4, 0, 0, 0, 0, 0, 0]), "L_DPAD_UP, only an animation");
+        assert!(!e.iter().any(|e| e[0] == 61 && e[1] == 1), "and no keycode entry for it");
+        assert!(e.contains(&[0xFB, 4, 0, 2 | 4, 0, 0, 0, 0]), "the profile's own, fin and wled");
+        assert!(e.iter().any(|e| e[1] == 4 && e[2] == 1), "R_R1_C1's tuned one");
+        assert!(!e.iter().any(|e| e[0] == 0x94 && e[1] == 4), "an encoder doesn't animate yet");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn keycodes() {
         let none = CustomKeycodes::new();
         assert_eq!(keycode("KC_A", &none), Ok(0x0004));
@@ -543,6 +599,7 @@ mod tests {
             ccw_led: None,
             cw_led: None,
             label: None,
+            anim: None,
         };
         assert_eq!(slot_entries("PEDAL_L_TOE", &spec("KC_LGUI"), &custom), Ok(vec![[0xE1, 1, 0x00, 0xE3, 0, 0, 0, 0]]));
         assert_eq!(slot_entries("PEDAL_R_RIGHT", &spec("MS_BTN3"), &custom), Ok(vec![[0xE7, 1, 0x00, 0xD3, 0, 0, 0, 0]]));
@@ -556,19 +613,19 @@ mod tests {
     fn encoder_colours() {
         let none = CustomKeycodes::new();
         let name = |n: &str| Some(ColourSpec::Name(n.into()));
-        let spec = SlotSpec { keycode: None, ccw: None, cw: Some("KC_VOLU".into()), led: name("GREEN"), ccw_led: name("RED"), cw_led: name("CYAN"), label: None };
+        let spec = SlotSpec { keycode: None, ccw: None, cw: Some("KC_VOLU".into()), led: name("GREEN"), ccw_led: name("RED"), cw_led: name("CYAN"), label: None, anim: None };
         assert_eq!(
             slot_entries("L_RING", &spec, &none),
             Ok(vec![[0x94, 1, 0x00, 0x01, 0, 0, 0, 255], [0x95, 1, 0x00, 0xA9, 0, 0, 128, 255], [0xF2, 1, 0x00, 0x01, 0, 0, 85, 255]])
         );
-        let still_only = SlotSpec { keycode: None, ccw: None, cw: None, led: name("WHITE"), ccw_led: None, cw_led: None, label: None };
+        let still_only = SlotSpec { keycode: None, ccw: None, cw: None, led: name("WHITE"), ccw_led: None, cw_led: None, label: None, anim: None };
         assert_eq!(slot_entries("R_RING", &still_only, &none), Ok(vec![[0xF5, 1, 0x00, 0x01, 0, 0, 0, 0]]));
-        let nothing = SlotSpec { keycode: None, ccw: None, cw: None, led: None, ccw_led: None, cw_led: None, label: None };
+        let nothing = SlotSpec { keycode: None, ccw: None, cw: None, led: None, ccw_led: None, cw_led: None, label: None, anim: None };
         assert!(slot_entries("R_RING", &nothing, &none).is_err());
         // a label only names the encoder on the editor's board: nothing to send, and not an error
         let named = SlotSpec { label: Some("volume".into()), ..nothing };
         assert_eq!(slot_entries("R_RING", &named, &none), Ok(vec![]));
-        let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None, label: None };
+        let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None, label: None, anim: None };
         assert!(slot_entries("L_DPAD_UP", &key_turn, &none).is_err());
     }
 
@@ -577,7 +634,7 @@ mod tests {
     fn panel_colours() {
         let none = CustomKeycodes::new();
         let name = |n: &str| Some(ColourSpec::Name(n.into()));
-        let spec = |keycode: Option<&str>, led| SlotSpec { keycode: keycode.map(|k| k.into()), ccw: None, cw: None, led, ccw_led: None, cw_led: None, label: None };
+        let spec = |keycode: Option<&str>, led| SlotSpec { keycode: keycode.map(|k| k.into()), ccw: None, cw: None, led, ccw_led: None, cw_led: None, label: None, anim: None };
         assert_eq!(slot_entries("L_PANEL_LOGO", &spec(None, name("CYAN")), &none), Ok(vec![[0xF6, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert_eq!(slot_entries("R_PANEL_SURROUND", &spec(None, name("CYAN")), &none), Ok(vec![[0xF9, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert!(slot_entries("L_PANEL_LOGO", &spec(Some("KC_A"), name("CYAN")), &none).is_err());
@@ -588,7 +645,7 @@ mod tests {
     #[test]
     fn key_colours() {
         let none = CustomKeycodes::new();
-        let colour_only = SlotSpec { keycode: None, ccw: None, cw: None, led: Some(ColourSpec::Name("CYAN".into())), ccw_led: None, cw_led: None, label: None };
+        let colour_only = SlotSpec { keycode: None, ccw: None, cw: None, led: Some(ColourSpec::Name("CYAN".into())), ccw_led: None, cw_led: None, label: None, anim: None };
         // R_R2_C1 is matrix (14, 5), L_THUMB_3 (0, 2)
         assert_eq!(slot_entries("R_R2_C1", &colour_only, &none), Ok(vec![[89, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert_eq!(slot_entries("L_THUMB_3", &colour_only, &none), Ok(vec![[2, 1, 0x00, 0x01, 0, 0, 128, 255]]));
