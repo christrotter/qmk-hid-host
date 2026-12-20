@@ -499,6 +499,13 @@ func layersKeyboardState(dir: URL) -> String? {
         .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["keyboard"] as? String
 }
 
+/// layers-status.json's files_ready: while the host's sync is paused for a flash run, whether the keyboard's files have
+/// answered since it connected (issue 51); nil when not paused, or from an older host.
+func layersFilesReady(dir: URL) -> Bool? {
+    (try? Data(contentsOf: dir.appendingPathComponent("layers-status.json")))
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["files_ready"] as? Bool
+}
+
 /// The newest settings backup for a half (firmware.rs's settings-backups/<side>-<time>.json): its fields and bytes.
 func latestSettingsBackup(dir: URL, side: String) -> (name: String, fields: [SettingsField], bytes: Data)? {
     let folder = dir.appendingPathComponent("settings-backups")
@@ -926,7 +933,12 @@ final class FlashRun {
         case .overlay:
             let layers = layersKeyboardState(dir: dir)
             if layers == "paused" {
-                // the host leaves the keyboard's files alone during a run (issue 48) and checks the layers after it
+                // the host leaves the keyboard's files alone during a run (issue 48) and checks the layers after it. The
+                // half mounts its storage 3-8 s after it enumerates, and flash-other.swift's staging fails with
+                // "no storage" before that (issue 51), so wait until the host has seen the files answer
+                let ready = layersFilesReady(dir: dir)
+                guard ready == true || elapsed > 20 else { return }
+                if ready != true { log("The keyboard's files haven't answered in 20 s; going on anyway") }
                 log("The host checks the layers on the keyboard once the flash is over")
                 finishStep()
                 afterHalf()

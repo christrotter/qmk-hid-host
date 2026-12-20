@@ -288,6 +288,9 @@ struct Worker {
     recheck: bool, // compare every file again after this pass (this Mac stopped being the home base mid-pass)
     last_pull: Option<PullInfo>,
     paused: bool, // a flash run is on: no file sync, layers or pedal block until it's over (issue 48)
+    // while paused: the keyboard's files have answered since it connected (issue 51). The app's run waits for it before
+    // flash-other.swift stages the other half's image, since the usb half mounts its storage 3-8 s after it enumerates
+    files_ready: bool,
     pass: Option<Progress>,                 // while a pass moves files: bytes moved by its finished transfers, and in all
     last_status: RefCell<(String, String)>, // written again without the progress when the pass ends
 }
@@ -360,6 +363,7 @@ impl Worker {
             recheck: false,
             last_pull: None,
             paused: false,
+            files_ready: false,
             pass: None,
             last_status: RefCell::new((String::new(), String::new())),
         }
@@ -433,6 +437,7 @@ impl Worker {
             match event {
                 Ok(Event::Connected) => {
                     self.connected = true;
+                    self.files_ready = false;
                     self.check_all = true;
                     self.held = None; // asked again: the keyboard may have changed while it was away
                     self.retry_at = None;
@@ -440,6 +445,7 @@ impl Worker {
                 }
                 Ok(Event::Disconnected) => {
                     self.connected = false;
+                    self.files_ready = false;
                     self.layers.reset();
                     self.firmware.reset();
                     self.write_layers_status(None);
@@ -526,6 +532,18 @@ impl Worker {
                 self.status("paused", "a firmware flash is under way".to_string());
                 let info = self.layers.info.clone();
                 self.write_layers_status(info.as_ref());
+            }
+            // only INFO, which opens no write, and only until the storage answers: the app starts flash-other.swift
+            // once it has, so none of ours is in flight during its staging (issue 51)
+            if self.connected && !self.files_ready {
+                if let Ok(i) = self.client.info() {
+                    if i.state == client::STATE_READY || i.state == client::STATE_STRESSING {
+                        self.files_ready = true;
+                        tracing::info!("sync: the keyboard's files are ready (paused for the flash run)");
+                        let info = self.layers.info.clone();
+                        self.write_layers_status(info.as_ref());
+                    }
+                }
             }
             return;
         }
@@ -1457,6 +1475,8 @@ impl Worker {
         };
         let status = serde_json::json!({
             "keyboard": keyboard,
+            // while paused for a flash run: whether the keyboard's files have answered since it connected (issue 51)
+            "files_ready": self.paused.then_some(self.files_ready),
             "applied": info.map_or(0, |i| i.entries),
             "built": self.layers.built_entries,
             "errors": self.layers.errors,
