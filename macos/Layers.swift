@@ -128,6 +128,9 @@ struct BaseLayer: Equatable {
     /// ball, right, left foot first. layers.json's optional pedalKeys and pedalLeds; without them transparent.
     var pedalKeys: [String] = Array(repeating: "_______", count: BaseLayers.pedalCount)
     var pedalLeds: [String] = Array(repeating: "___t___", count: BaseLayers.pedalCount)
+    /// The wing's led panel: each half's logo, then its surround, the left half first. layers.json's optional
+    /// panelLeds; without them transparent. The keyboard reads them from firmware 5.28.0.
+    var panelLeds: [String] = Array(repeating: "___t___", count: BaseLayers.panelCount)
 
     var title: String { name.hasPrefix("_") ? String(name.dropFirst()) : name }
     /// What the keyboard's screens show for it.
@@ -165,7 +168,7 @@ final class BaseLayers {
     private var loaded: [String] = []
     private var savedFile: (path: String, modified: Date?)?
 
-    static let keyCount = 74, ledCount = 58, dpadCount = 8, encoderCount = 6, encoderLedCount = 3, pedalCount = 8
+    static let keyCount = 74, ledCount = 58, dpadCount = 8, encoderCount = 6, encoderLedCount = 3, pedalCount = 8, panelCount = 4
     static let overlayName = "layers-overlay.json"
     static let factoryName = "layers-factory.json", namesName = "layer-names.json"
 
@@ -326,7 +329,8 @@ final class BaseLayers {
             return (a.pedalKeys[i] != b.pedalKeys[i] ? ["\(a.name).pedalKeys.\(at)"] : [])
                 + (a.pedalLeds[i] != b.pedalLeds[i] ? ["\(a.name).pedalLeds.\(at)"] : [])
         }
-        return fields + cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals
+        let panel = (0..<panelCount).filter { a.panelLeds[$0] != b.panelLeds[$0] }.map { "\(a.name).panelLeds.\($0 / 2).\($0 % 2)" }
+        return fields + cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals + panel
     }
 
     private var overlayCells: [String: Any] { overlay["cells"] as? [String: Any] ?? [:] }
@@ -399,6 +403,7 @@ final class BaseLayers {
             case .dpad(let index, let led): names = [cell("keys", index)] + (led.map { [cell("dpad", $0)] } ?? [])
             case .encoder(let e): names = (0..<2).map { "\(layer).encoders.\(e).\($0)" } + (0..<3).map { "\(layer).encoderLeds.\(e).\($0)" }
             case .pedal(let i): names = [cell("pedalKeys", i), cell("pedalLeds", i)]
+            case .panel(let i): names = [cell("panelLeds", i)]
             }
             return names.contains { marks.cells.contains($0) }
         }
@@ -413,6 +418,7 @@ final class BaseLayers {
             case .dpad(let index, let led): return layer.keys[index] != factory.keys[index] || led.map { layer.dpad[$0] != factory.dpad[$0] } == true
             case .encoder(let e): return layer.encoders[e] != factory.encoders[e] || layer.encoderLeds[e] != factory.encoderLeds[e]
             case .pedal(let i): return layer.pedalKeys[i] != factory.pedalKeys[i] || layer.pedalLeds[i] != factory.pedalLeds[i]
+            case .panel(let i): return layer.panelLeds[i] != factory.panelLeds[i]
             }
         }
     }
@@ -467,6 +473,10 @@ final class BaseLayers {
                 }
                 if list[i]["pedalLeds"] != nil || layer.pedalLeds.contains(where: { $0 != "___t___" }) {
                     list[i]["pedalLeds"] = LayerFile.rows(layer.pedalLeds, [4, 4]).map(json)
+                }
+                // and the wing panel's
+                if list[i]["panelLeds"] != nil || layer.panelLeds.contains(where: { $0 != "___t___" }) {
+                    list[i]["panelLeds"] = LayerFile.rows(layer.panelLeds, [2, 2]).map(json)
                 }
             }
             root["layers"] = list
@@ -578,7 +588,7 @@ final class BaseLayers {
                 return out.count == cells.count ? out : nil
             }
             func flat(_ field: String, _ count: Int) throws -> [String] {
-                let led = ["leds", "dpad", "pedalLeds"].contains(field)
+                let led = ["leds", "dpad", "pedalLeds", "panelLeds"].contains(field)
                 let cells = (layer[field] as? [Any])?.compactMap { row($0, led: led) }.flatMap { $0 } ?? []
                 guard cells.count == count else { throw BadFile(errorDescription: "\(name): \(field) should have \(count) cells") }
                 return cells
@@ -598,6 +608,7 @@ final class BaseLayers {
             // optional: a layer without them has its pedals transparent
             if layer["pedalKeys"] != nil { out.pedalKeys = try flat("pedalKeys", pedalCount) }
             if layer["pedalLeds"] != nil { out.pedalLeds = try flat("pedalLeds", pedalCount) }
+            if layer["panelLeds"] != nil { out.panelLeds = try flat("panelLeds", panelCount) }
             return out
         }
     }

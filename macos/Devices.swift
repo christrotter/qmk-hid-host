@@ -45,6 +45,16 @@ struct DeviceDefinition: Decodable {
         let rot: CGFloat
     }
 
+    /// The wing's led panel (the mk22's): each half's logo and the logo's surround, drawn as a bar each, in that order
+    /// in layers.json's panelLeds.
+    struct Panel: Decodable {
+        struct Bar: Decodable {
+            let at: [CGFloat]
+            let size: [CGFloat]
+        }
+        let logo, surround: Bar
+    }
+
     struct Indicators: Decodable {
         let leds: [Int]
         let posts: [[CGFloat]]
@@ -57,6 +67,7 @@ struct DeviceDefinition: Decodable {
         var housing, bowl, trackball, dpad: Circle?
         var fins: [Fin]?
         var display: [CGFloat]?
+        var panel: Panel?
         // the pedals
         var plate: [CGFloat]?
         var rails: [[CGFloat]]?
@@ -202,7 +213,16 @@ enum Devices {
                      led: p.led != nil || p.encoder != nil)
             }
         }
-        return slots(keyboard) + (hasPedals ? slots(pedals) : [])
+        // the wing panel's parts, from the case: only a colour each (the host's PANEL_SLOTS)
+        var panel: [Slot] = []
+        if keyboard.case.panel != nil {
+            for side in ["L", "R"] {
+                let half = side == "L" ? "Left" : "Right"
+                panel += [Slot(name: "\(side)_PANEL_LOGO", title: "\(half) wing panel's logo", base: "", encoder: false, panel: true),
+                          Slot(name: "\(side)_PANEL_SURROUND", title: "\(half) wing panel's logo surround", base: "", encoder: false, panel: true)]
+            }
+        }
+        return slots(keyboard) + panel + (hasPedals ? slots(pedals) : [])
     }
 
     /// The config folder's copy, else the bundled one; a definition that can't be read draws as missing.

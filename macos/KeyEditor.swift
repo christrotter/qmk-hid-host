@@ -126,7 +126,8 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         p.delegate = self
         popover = p
         p.show(relativeTo: rect, of: view, preferredEdge: .maxY)
-        controller.view.window?.makeFirstResponder(search.field)
+        // a part with only leds (the wing panel) has no search
+        if !search.view.isHidden { controller.view.window?.makeFirstResponder(search.field) }
     }
 
     func close() { popover?.close() }

@@ -64,6 +64,9 @@ const KIND_ENCODER_LED: u8 = 5; // firmware 5.17.0, _IDENT layers 2
 // 2n + 1, 0 past the end), a host layer's (_APP) too
 const KIND_LAYER_COLOUR: u8 = 6;
 const KIND_LAYER_LABEL: u8 = 7;
+// firmware 5.28.0, _IDENT layers 8: a wing panel part's colour (index half * 2 + part: 0 the logo, 1 its surround)
+const KIND_PANEL_LED: u8 = 8;
+const PANEL_LEDS_FROM_IDENT: u8 = 8;
 const LABEL_PAIRS: u8 = 4;
 // layers.json's shape (the firmware's gen-layers.py): LAYOUT's rows, LEDMAP's rows, 4 dpad leds per half, 6 encoders
 pub(crate) const KEY_ROWS: [usize; 7] = [12, 12, 12, 12, 10, 6, 10];
@@ -81,8 +84,9 @@ pub const STATUS_STALE: u8 = 7; // a format 2 file built from another layers.jso
 /// What the keyboard says about its layers: the id its numbering hashes to (a built file must carry it), its layer
 /// names in enum order, which of them the host fills (`_APP`), which the overlay can't set, whether it takes
 /// encoder leds (`_IDENT`'s layers byte 2, firmware 5.17.0; an older one would take the whole file as damaged), and
-/// whether it takes each layer's label and colour (layers byte 4, firmware 5.20.0; the same), and whether it runs
-/// behaviours from a keycode section (layers byte 7, firmware 5.27.0).
+/// whether it takes each layer's label and colour (layers byte 4, firmware 5.20.0; the same), whether it runs
+/// behaviours from a keycode section (layers byte 7, firmware 5.27.0), and whether it takes the wing panel's colours
+/// (layers byte 8, firmware 5.28.0; an older one would take the file as damaged).
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyboardLayers {
     pub layout_id: u32,
@@ -91,6 +95,7 @@ pub struct KeyboardLayers {
     pub encoder_leds: bool,
     pub layer_fields: bool,
     pub keycode_section: bool,
+    pub panel_leds: bool,
 }
 
 impl KeyboardLayers {
@@ -214,6 +219,26 @@ fn layer_field_entries(cell: &str, value: &Value, layers: &HashMap<&str, usize>)
         }
         _ => Err(format!("unknown field {field}")),
     }
+}
+
+// a wing panel cell (`_NAV.panelLeds.half.part`) as its entry
+fn panel_entry(cell: &str, value: &Value, layers: &HashMap<&str, usize>, host: &[bool], led: &dyn Fn(&Value) -> Result<(u8, u8), String>) -> Result<[u8; 6], String> {
+    let bits: Vec<&str> = cell.split('.').collect();
+    let [layer, _, row, col] = bits[..] else {
+        return Err("not layer.panelLeds.half.part".to_string());
+    };
+    let &layer = layers.get(layer).ok_or_else(|| format!("the keyboard has no layer {layer}"))?;
+    if host.get(layer) == Some(&true) {
+        return Err("the host fills this layer; app profiles set it".to_string());
+    }
+    let (Ok(row), Ok(col)) = (row.parse::<u8>(), col.parse::<u8>()) else {
+        return Err("half and part are numbers".to_string());
+    };
+    if row >= 2 || col >= 2 {
+        return Err(format!("panelLeds has no row {row} column {col}"));
+    }
+    let (h, s) = led(value)?;
+    Ok([layer as u8, KIND_PANEL_LED, row * 2 + col, 0, h, s])
 }
 
 // a cell's place: layer, then its part's entry kind, index and direction
@@ -341,7 +366,18 @@ fn build<'a>(
     let mut entries: Vec<[u8; 6]> = Vec::new();
     let mut errors = Vec::new();
     let mut fields_not_taken = 0;
+    let mut panel_not_taken = 0;
     for (cell, value) in cells {
+        if crate::layer_file::is_panel_cell(cell) {
+            match panel_entry(cell, value, &layers, &kb.host, led) {
+                // an older keyboard would take the whole file as damaged: one line for them all
+                Ok(_) if !kb.panel_leds => panel_not_taken += usize::from(!quiet(cell, value)),
+                Ok(e) => entries.push(e),
+                Err(_) if quiet(cell, value) => {}
+                Err(why) => errors.push(format!("{cell}: {why}")),
+            }
+            continue;
+        }
         if crate::layer_file::is_layer_field(cell) {
             match layer_field_entries(cell, value, &layers) {
                 // an older keyboard would take the whole file as damaged: one line for them all, not one per layer
@@ -370,6 +406,9 @@ fn build<'a>(
     }
     if fields_not_taken > 0 {
         errors.push(format!("{fields_not_taken} layer labels and colours: need keyboard firmware 5.20.0 or later"));
+    }
+    if panel_not_taken > 0 {
+        errors.push(format!("{panel_not_taken} wing panel colours: need keyboard firmware 5.28.0 or later"));
     }
     entries.sort();
     let body: Vec<u8> = entries.iter().flatten().copied().collect();
@@ -545,7 +584,8 @@ impl LayersClient {
         let encoder_leds = matches!(support, crate::ident::Support::Has(v) if v >= 2);
         let layer_fields = matches!(support, crate::ident::Support::Has(v) if v >= 4);
         let keycode_section = matches!(support, crate::ident::Support::Has(v) if v >= KEYCODES_FROM_IDENT);
-        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds, layer_fields, keycode_section })
+        let panel_leds = matches!(support, crate::ident::Support::Has(v) if v >= PANEL_LEDS_FROM_IDENT);
+        Some(KeyboardLayers { layout_id: info.layout_id, names, host, encoder_leds, layer_fields, keycode_section, panel_leds })
     }
 }
 
@@ -563,6 +603,7 @@ mod tests {
             encoder_leds: true,
             layer_fields: true,
             keycode_section: false,
+            panel_leds: true,
         }
     }
 
@@ -650,6 +691,28 @@ mod tests {
         assert!(c.errors.is_empty(), "the factory's: the keyboard has them compiled in: {:?}", c.errors);
     }
 
+    // the wing panel's colours (firmware 5.28.0): kind 8, index half * 2 + part; only to a keyboard that takes them
+    #[test]
+    fn panel_leds_are_kind_8() {
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "___t___", "values": [255, 255] }, { "name": "CYAN", "values": [128, 255] } ] }));
+        let layer = |name: &str| json!({ "name": name, "keys": [], "leds": [], "dpad": [], "encoders": [] });
+        let mut nav = layer("_NAV");
+        nav["panelLeds"] = json!([["CYAN", "___t___"], [[10, 200], "NOPE"]]);
+        let mut app = json!({ "name": "_APP", "host": true });
+        app["panelLeds"] = json!([["CYAN", "CYAN"], ["CYAN", "CYAN"]]); // a host layer's are never cells
+        let doc = json!({ "version": 1, "layers": [layer("_QWERTY"), app, nav] });
+        let c = compile_layers(&doc, None, &names, &keyboard(), &CustomKeycodes::new(), 0, None);
+        let body: Vec<&[u8]> = c.data[20..].chunks(6).filter(|e| e[1] == KIND_PANEL_LED).collect();
+        assert_eq!(body, vec![&[4, KIND_PANEL_LED, 0, 0, 128, 255][..], &[4, KIND_PANEL_LED, 1, 0, 255, 255], &[4, KIND_PANEL_LED, 2, 0, 10, 200]]);
+        assert_eq!(c.errors, vec!["_NAV.panelLeds.1.1: no colour NOPE in layer-names.json".to_string()]);
+        let old = KeyboardLayers { panel_leds: false, ..keyboard() };
+        let c = compile_layers(&doc, None, &names, &old, &CustomKeycodes::new(), 0, None);
+        assert!(c.data[20..].chunks(6).all(|e| e[1] != KIND_PANEL_LED));
+        assert!(c.errors.contains(&"3 wing panel colours: need keyboard firmware 5.28.0 or later".to_string()), "{:?}", c.errors);
+        let c = compile_layers(&doc, Some(&doc), &names, &old, &CustomKeycodes::new(), 0, None);
+        assert!(c.errors.is_empty(), "the factory's: the keyboard has them compiled in: {:?}", c.errors);
+    }
+
     #[test]
     fn encoder_leds_only_for_firmware_that_takes_them() {
         let o = overlay(json!({ "cells": { "_NAV.encoderLeds.0.1": [0, 255], "_NAV.encoderLeds.6.0": [0, 255], "_NAV.keys.0.0": "KC_A" } }));
@@ -722,7 +785,7 @@ mod tests {
             .map(|(i, k)| (k["name"].as_str().unwrap().to_string(), 0x7E00 + i as u16)).collect();
         let layer_names: Vec<String> = names["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
         let host = names["layers"].as_array().unwrap().iter().map(|l| l["host"] == true).collect();
-        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false };
+        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false, panel_leds: true };
         let names = crate::layer_file::Names::parse(&names);
         let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, None);
         assert!(c.errors.is_empty(), "{:?}", c.errors);

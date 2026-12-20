@@ -48,16 +48,18 @@ final class LayerEditController: NSObject, KeyEditorSource {
 
     // MARK: the part's cells
 
-    /// The keycode cells a part has: a key's or dpad button's one, an encoder's two turns.
+    /// The keycode cells a part has: a key's or dpad button's one, an encoder's two turns; none for the wing panel.
     private func values(_ layer: BaseLayer, _ target: BoardTarget) -> [String] {
         switch target {
         case .key(let index, _), .dpad(let index, _): return [layer.keys[index]]
         case .encoder(let e): return layer.encoders[e]
         case .pedal(let i): return [layer.pedalKeys[i]]
+        case .panel: return []
         }
     }
 
     private var isPedal: Bool { if case .pedal? = current?.target { true } else { false } }
+    private var isPanel: Bool { if case .panel? = current?.target { true } else { false } }
 
     /// The led cells a part has: a key's or dpad button's one, an encoder's three (its own, then each turn's).
     private func leds(_ layer: BaseLayer, _ target: BoardTarget) -> [String] {
@@ -66,6 +68,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
         case .dpad(_, let led?): return [layer.dpad[led]]
         case .encoder(let e): return layer.encoderLeds[e]
         case .pedal(let i): return [layer.pedalLeds[i]]
+        case .panel(let i): return [layer.panelLeds[i]]
         default: return []
         }
     }
@@ -81,6 +84,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
         case .dpad(_, let led?): l.dpad[led] = value
         case .encoder(let e): l.encoderLeds[e][row] = value
         case .pedal(let i): l.pedalLeds[i] = value
+        case .panel(let i): l.panelLeds[i] = value
         default: break
         }
     }
@@ -104,6 +108,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
         case .key(let index, _), .dpad(let index, _): l.keys[index] = value
         case .encoder(let e): l.encoders[e][row] = value
         case .pedal(let i): l.pedalKeys[i] = value
+        case .panel: break
         }
     }
 
@@ -155,6 +160,9 @@ final class LayerEditController: NSObject, KeyEditorSource {
             return ["___t___": "the layer below's colour, or the encoder's usual one", "___o___": "off",
                     "___b___": "the encoder's usual colour (the firmware's config.h)"]
         }
+        if isPanel {
+            return ["___t___": "the layer below's colour, or the firmware's usual one", "___o___": "off", "___b___": "the keyboard's base effect"]
+        }
         return ["___t___": "the layer below's colour", "___o___": "off", "___b___": "the keyboard's base effect"]
     }
 
@@ -165,7 +173,9 @@ final class LayerEditController: NSObject, KeyEditorSource {
         let cells = values(layer, target)
         let ledCells = leds(layer, target)
         var header = KeyEditorHeader(title: name)
-        header.lines = [isPedal
+        header.lines = [isPanel
+            ? "On \(layer.title). Save Layers puts it on the keyboard (firmware 5.28.0 or later), no flashing needed."
+            : isPedal
             ? "On \(layer.title), on the foot pedals. Save Layers puts it in the keyboard's layers, and the host sends the pedals theirs, no flashing needed."
             : "On \(layer.title). Save Layers puts it on the keyboard, no flashing needed."]
         header.warnings = Set(cells.compactMap(Self.warning)).sorted()

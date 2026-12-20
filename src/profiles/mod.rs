@@ -69,6 +69,10 @@ const ENCODERS: &[&str] = &["L_TOP_LOWER", "L_TOP_UPPER", "L_RING", "R_TOP_LOWER
 // an encoder's own colour (its leds while still, firmware 5.9.0) is slot 0xF0 + index; its turn colours ride on the
 // direction slots' leds
 const ENCODER_LED_FIRST: u8 = 0xF0;
+// the wing panel's parts (firmware 5.29.0), 0xF6 + half * 2 + part: only a colour (`led`), the keycode means nothing
+// (KC_TRNS). The keyboard draws them as two bars on each wing (the device definition's case.panel)
+pub(crate) const PANEL_SLOTS: &[(&str, u8)] =
+    &[("L_PANEL_LOGO", 0xF6), ("L_PANEL_SURROUND", 0xF7), ("R_PANEL_LOGO", 0xF8), ("R_PANEL_SURROUND", 0xF9)];
 // the foot pedals' (arcpedals_mk2) slots, 0xE0 + row * 4 + column: row 0 the left foot, 1 the right; columns left,
 // toe, ball, right. They ride in the same push as the keyboard's, which ignores them. Their keycodes are plain QMK ones:
 // the custom keycodes the keyboard lists are its own, with numbers that mean something else on the pedals
@@ -309,6 +313,15 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
         }
         let kc = spec.keycode.as_deref().map(|k| keycode(k, custom)).transpose()?.unwrap_or(KC_TRNS);
         return Ok(vec![entry(slot, kc, led)]);
+    }
+    if let Some(&(_, slot)) = PANEL_SLOTS.iter().find(|(n, _)| *n == name) {
+        if spec.keycode.is_some() || spec.ccw.is_some() || spec.cw.is_some() || spec.ccw_led.is_some() || spec.cw_led.is_some() {
+            return Err("a wing panel part takes only a led".into());
+        }
+        if spec.led.is_none() {
+            return Err("needs a led".into());
+        }
+        return Ok(vec![entry(slot, KC_TRNS, led)]);
     }
     if let Some(index) = ENCODERS.iter().position(|n| *n == name) {
         if spec.keycode.is_some() {
@@ -557,6 +570,18 @@ mod tests {
         assert_eq!(slot_entries("R_RING", &named, &none), Ok(vec![]));
         let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None, label: None };
         assert!(slot_entries("L_DPAD_UP", &key_turn, &none).is_err());
+    }
+
+    // a wing panel part's colour (firmware 5.29.0): 0xF6 + half * 2 + part, KC_TRNS, only a led
+    #[test]
+    fn panel_colours() {
+        let none = CustomKeycodes::new();
+        let name = |n: &str| Some(ColourSpec::Name(n.into()));
+        let spec = |keycode: Option<&str>, led| SlotSpec { keycode: keycode.map(|k| k.into()), ccw: None, cw: None, led, ccw_led: None, cw_led: None, label: None };
+        assert_eq!(slot_entries("L_PANEL_LOGO", &spec(None, name("CYAN")), &none), Ok(vec![[0xF6, 1, 0x00, 0x01, 0, 0, 128, 255]]));
+        assert_eq!(slot_entries("R_PANEL_SURROUND", &spec(None, name("CYAN")), &none), Ok(vec![[0xF9, 1, 0x00, 0x01, 0, 0, 128, 255]]));
+        assert!(slot_entries("L_PANEL_LOGO", &spec(Some("KC_A"), name("CYAN")), &none).is_err());
+        assert!(slot_entries("R_PANEL_LOGO", &spec(None, None), &none).is_err());
     }
 
     // a key or thumb's colour (firmware 5.10.0) rides on its slot's entry like a dpad's, KC_TRNS when it has no keycode

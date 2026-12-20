@@ -289,6 +289,18 @@ extension DeviceBoardView {
         outline.stroke()
     }
 
+    /// A bar of the wing's led panel, lit in its colour (dimmed and hatched when it isn't the layer's own), or dark when
+    /// it shows the base effect.
+    func drawPanel(_ part: Part, look: Look, outline: NSBezierPath, hovered: Bool) {
+        let lit = look.led.map { look.inherited ? dimmed($0) : $0 }
+        (lit ?? cap.body).setFill()
+        outline.fill()
+        if lit != nil, look.inherited { hatch(outline, spacing: 10 * scale, width: 3 * scale) }
+        (hovered ? cap.hover : (lit?.blended(withFraction: 0.5, of: .black) ?? cap.edge)).setStroke()
+        outline.lineWidth = hovered ? 2.5 : 1
+        outline.stroke()
+    }
+
     /// A diamond in a keyboard part's other top corner: an upgrade of the template brought it in (BoardMarks).
     func drawMark(_ part: Part) {
         NSGraphicsContext.saveGraphicsState()
@@ -329,7 +341,7 @@ extension DeviceBoardView {
     func drawChangedDot(_ part: Part) {
         let onCap: Bool // a key or the dpad: a dark cap
         switch part.kind {
-        case .wheel, .ring: onCap = false
+        case .wheel, .ring, .panel: onCap = false
         default: onCap = true
         }
         NSGraphicsContext.saveGraphicsState()

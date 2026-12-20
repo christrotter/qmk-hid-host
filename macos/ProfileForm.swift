@@ -63,6 +63,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     // a QMK name or [hue, sat], absent for none
     private var stillLeds: [String: Any] = [:]
     private let encoders = Set(editorSlots.filter(\.encoder).map(\.name))
+    /// The wing panel's parts: only a colour each, kept with the encoders' still colours (`stillLeds`)
+    private let panels = Set(editorSlots.filter(\.panel).map(\.name))
     private var shortcuts: [MenuShortcut] = []
     private let custom: [String: Int]
     private var colourPopover: NSPopover?
@@ -208,7 +210,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         urlField.widthAnchor.constraint(equalToConstant: 240).isActive = true
 
         // a row per action: a key's one, an encoder's two turns, in editorSlots' order
-        for slot in editorSlots {
+        for slot in editorSlots where !slot.panel {
             for direction in slot.encoder ? ["ccw", "cw"] : [nil] as [String?] { rows.append(Row(slot: slot, direction: direction)) }
         }
 
@@ -428,6 +430,11 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     /// What the board shows for a control: set if any of its actions is (an encoder has two), its LED colour, and what
     /// each action does, for the tooltip.
     private func boardState(_ slot: String) -> BoardSlotState {
+        if panels.contains(slot) {
+            let choice = colourChoice(stillLeds[slot])
+            return BoardSlotState(set: false, led: colourOf(stillLeds[slot]),
+                                  summary: choice.map { "◯ \($0.title)" } ?? "Without a profile: the layers' colour")
+        }
         let slotRows = rows.filter { $0.slot.name == slot }
         // a key shows its led; an encoder its own colour, the one it has while still
         let ledValue: Any? = encoders.contains(slot) ? stillLeds[slot] : slotRows.first { !$0.slot.encoder }.flatMap { $0.led }
@@ -500,7 +507,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     /// The control's editor, in a popover by the control.
     private func openSlot(_ slot: String, at rect: NSRect, of anchor: NSView) {
         closeSlotEditor()
-        guard rows.contains(where: { $0.slot.name == slot }) else { return }
+        guard rows.contains(where: { $0.slot.name == slot }) || panels.contains(slot) else { return }
         openSlotName = slot
         board.openSlot = slot
         keyboardBoard.openSlot = slot
@@ -536,7 +543,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
             rows[i].led = Self.storedColour(spec[rows[i].direction.map { $0 + "Led" } ?? "led"])
         }
         stillLeds = [:]
-        for name in encoders { stillLeds[name] = Self.storedColour(slots[name]?["led"]) }
+        for name in encoders.union(panels) { stillLeds[name] = Self.storedColour(slots[name]?["led"]) }
         for (name, field) in ringNames { field.stringValue = slots[name]?["label"] as? String ?? "" }
     }
 
@@ -551,7 +558,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         profile["shortcutsUrl"] = url.isEmpty ? nil : url
         var slots = original["slots"] as? [String: [String: Any]] ?? [:]
         // only the slots this form shows are replaced: the rest (a device not shown, slots this editor doesn't know) are kept
-        let own = Set(rows.map(\.slot.name)).union(encoders).union(ringNames.keys)
+        let own = Set(rows.map(\.slot.name)).union(encoders).union(panels).union(ringNames.keys)
         for name in own { slots.removeValue(forKey: name) }
         for row in rows {
             var spec = slots[row.slot.name] ?? [:]
@@ -692,7 +699,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     private var openLeds: [LedTarget] {
         guard let slot = openSlotName else { return [] }
         let indices = openRows
-        if encoders.contains(slot) { return [.still(slot)] + indices.map { .row($0) } }
+        if encoders.contains(slot) || panels.contains(slot) { return [.still(slot)] + indices.map { .row($0) } }
         return indices.filter { rows[$0].slot.led }.map { .row($0) }
     }
 
@@ -730,6 +737,11 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     }
 
     func editorHeader() -> KeyEditorHeader {
+        if let slot = openSlotName, panels.contains(slot) {
+            var header = KeyEditorHeader(title: editorSlots.first { $0.name == slot }?.title ?? slot)
+            header.lines = ["Without a profile: the layers' colour. Shown from keyboard firmware 5.29.0."]
+            return header
+        }
         guard let first = openRows.first else { return KeyEditorHeader(title: "") }
         let row = rows[first]
         var header = KeyEditorHeader(title: row.slot.title)

@@ -12,6 +12,7 @@ struct Slot {
     var pedal = false     // a foot pedal (arcpedals_mk2): plain QMK keycodes only, since the keyboard's own are its own
     var layoutIndex: Int? = nil // a key's place in the keymap's LAYOUT, for the board and layers.json
     var led = true        // the firmware shows a profile's colour on it (5.10.0 for the keys and thumbs): all but the paddles and dpad presses
+    var panel = false     // a wing panel part (firmware 5.29.0): only a colour, no keycode
 }
 
 /// Every control a profile can set (app-profiles.md, "Formats") on the devices shown, from their definitions

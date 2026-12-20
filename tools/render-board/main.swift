@@ -85,10 +85,15 @@ func render(fixtures: URL, out: URL) {
             let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
             NSApp.appearance = appearance
             let suffix = "\(look.rawValue)-\(dark ? "dark" : "light").png"
-            for (name, layer) in [("base-qwerty", bottom), ("base-nav", nav)] {
+            // the wing panel: QWERTY's left logo set, its right the firmware's; NAV's right logo and surround its own, its
+            // left logo QWERTY's
+            var panelQwerty = bottom, panelNav = nav
+            panelQwerty.panelLeds = ["PURPLE", "___t___", "___t___", "___t___"]
+            panelNav.panelLeds = ["___t___", "___t___", "ORANGE", "{5, 5, 255}"]
+            for (name, layer) in [("base-qwerty", panelQwerty), ("base-nav", panelNav)] {
                 let board = DeviceBoardView(device: Devices.keyboard)
                 board.colours = colours
-                board.below = bottom
+                board.below = panelQwerty
                 board.shown = layer
                 if name == "base-nav" {
                     // a few parts changed from the factory layer, for their dots: keys, a dpad button, an encoder
@@ -98,6 +103,7 @@ func render(fixtures: URL, out: URL) {
                         case .dpad(let index, _): return index == 66
                         case .encoder(let e): return e == 4
                         case .pedal: return false
+                        case .panel(let i): return i == 2
                         }
                     }
                     // and a few an upgrade brought in, for their diamonds: one also changed, a key, the dpad, an encoder
@@ -106,7 +112,7 @@ func render(fixtures: URL, out: URL) {
                         case .key(let index, _): return index == 14 || index == 3
                         case .dpad(let index, _): return index == 67
                         case .encoder(let e): return e == 1
-                        case .pedal: return false
+                        case .pedal, .panel: return false
                         }
                     }
                     board.markedWhy = "the upgrade to arcboard mk22 1.1.0"

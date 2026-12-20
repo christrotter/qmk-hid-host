@@ -23,6 +23,7 @@ enum BoardTarget: Equatable {
     case dpad(index: Int, led: Int?)
     case encoder(Int)
     case pedal(Int) // the pedals' panel: each foot's left, toe, ball, right, left foot first
+    case panel(Int) // the wing's led panel: each half's logo, then its surround, the left half first (layers.json's panelLeds)
 }
 
 /// A device, both halves true to life, drawn from its definition (`devices/*.json`, Devices.swift): the keyboard (the
@@ -83,6 +84,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             case wheel(encoder: Int)
             case ring(encoder: Int)
             case pedal(cell: Int, side: Bool) // its place in layers.json's pedal parts; a side button, on a rail
+            case panel(cell: Int) // the wing's led panel: its place in layers.json's panelLeds (half * 2: the logo, + 1 its surround)
         }
 
         let kind: Kind
@@ -93,6 +95,9 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         let name: String
         let slot: String? // the profile slot it is, if a profile can set it
     }
+
+    /// Whether a part opens when clicked (or from the keyboard): a profile's slot (the wing panel's parts are slots too).
+    func clickable(_ part: Part) -> Bool { part.slot != nil }
 
     var parts: [Part] = []
     /// The mk22's case and the mk2's, as the definition has them.
@@ -122,7 +127,22 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     /// surround are drawn over them and found first, and thumb 1 after thumb 2, as it stands in front of it.
     private static func parts(of device: DeviceDefinition, ring: KeyboardCase.Ring?) -> [Part] {
         let directions = ["up", "right", "down", "left", "press"]
-        return device.parts.compactMap { p in
+        // the wing panel's two bars a half, from the case, first: nothing overlaps them
+        var panel: [Part] = []
+        if let bars = device.case.panel {
+            for (half, left) in [true, false].enumerated() {
+                let side = left ? "Left" : "Right"
+                for (i, (bar, name)) in [(bars.logo, "logo"), (bars.surround, "logo surround")].enumerated() {
+                    let element = BoardElement(centre: NSPoint(x: bar.at[0], y: bar.at[1]), size: NSSize(width: bar.size[0], height: bar.size[1]),
+                                               rotation: 0)
+                    // its profile slot, as the host's PANEL_SLOTS name it
+                    let slot = "\(left ? "L" : "R")_PANEL_\(i == 0 ? "LOGO" : "SURROUND")"
+                    panel.append(Part(kind: .panel(cell: half * 2 + i), left: left, element: element, button: .zero, hit: .zero,
+                                      name: "\(side) wing panel's \(name)", slot: slot))
+                }
+            }
+        }
+        return panel + device.parts.compactMap { p in
             let kind: Part.Kind
             switch p.kind {
             case "key", "thumb", "paddle":
@@ -163,6 +183,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         case .dpad(let index, let led, _): return .dpad(index: index, led: led)
         case .wheel(let encoder), .ring(let encoder): return .encoder(encoder)
         case .pedal(let cell, _): return .pedal(cell)
+        case .panel(let cell): return .panel(cell)
         }
     }
 
@@ -255,7 +276,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         let rect = NSRect(x: -e.size.width / 2, y: -e.size.height / 2, width: e.size.width, height: e.size.height)
         let radius: CGFloat
         switch part.kind {
-        case .wheel: radius = e.size.width / 2
+        case .wheel, .panel: radius = e.size.width / 2
         default: radius = 10
         }
         let p = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
@@ -304,6 +325,8 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             drawEncoder(part, encoder: encoder, look: look, outline: path(part), hovered: hovered)
         case .dpad(_, _, let direction):
             drawDpad(part, direction: direction, look: look, outline: path(part), hovered: hovered)
+        case .panel:
+            drawPanel(part, look: look, outline: path(part), hovered: hovered)
         case .pedal:
             drawPedal(part, look: look, hovered: hovered)
             if dotted { drawPedalChangedDot(part) }
@@ -354,12 +377,19 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     /// A part's led as the firmware finds it (`rgb_ledmaps.c`'s `layer_stack_color`, `encoder_leds.c`'s
     /// `enc_leds_colour`): the first layer down the stack that sets it, `___t___` going on down; an encoder with nothing
-    /// set, or `___b___`, gets the board template's colour (`LedColours.encoderDefault`). Anything not the shown layer's own is `inherited`.
+    /// set, or `___b___`, gets the board template's colour (`LedColours.encoderDefault`). The wing panel with nothing
+    /// set shows the firmware's fixed colours (`Self.panelDefault`). Anything not the shown layer's own is `inherited`.
     func stackLed(_ part: Part) -> StackLed {
         var encoder: Int?
         if case .wheel(let e) = part.kind { encoder = e }
         if case .ring(let e) = part.kind { encoder = e }
+        var panel: Int?
+        if case .panel(let cell) = part.kind { panel = cell }
         func fallback() -> StackLed {
+            if let panel {
+                let (name, why) = Self.panelDefault[panel % 2]
+                return StackLed(colour: name.flatMap(led), inherited: true, from: why)
+            }
             guard let encoder, case .hsv(let colour)? = colours.encoderDefault(encoder) else { return StackLed() }
             return StackLed(colour: colour, inherited: true, from: "the template's default")
         }
@@ -371,11 +401,16 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             case .hsv(let colour)?:
                 let inherited = appMode || depth > 0
                 return StackLed(colour: colour, inherited: inherited, from: inherited ? "\(colours.title(cell)) from \(layer.title)" : nil)
+            case .base? where panel != nil: return StackLed(inherited: depth > 0 || appMode, from: "the base effect")
             case .base?, nil: return fallback()
             }
         }
         return fallback()
     }
+
+    /// The wing panel's colours with nothing set down the stack: the firmware's (rgb_ledmaps.c's panel_colour: the logo
+    /// cyan, the surround white, which shows the base effect), the logo's then the surround's.
+    static let panelDefault: [(String?, String)] = [("CYAN", "the firmware's logo colour"), (nil, "the base effect, as the firmware leaves it")]
 
     private func appearance(of part: Part) -> Look {
         if appMode {
@@ -403,7 +438,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
                 return Look(label: under, led: led.colour, faint: true, inherited: led.inherited)
             }
             return Look(label: own, led: led.colour, inherited: led.inherited)
-        case .ring:
+        case .ring, .panel:
             return Look(label: "", led: led.colour, inherited: led.inherited) // unlabelled: its turns are in the tooltip
         case .wheel(let encoder):
             let turns = layer.encoders[encoder].map(keyLabel)
@@ -425,6 +460,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         case .wheel(let encoder), .ring(let encoder):
             return "⟲ \(keyLabel(below.encoders[encoder][0]))  ⟳ \(keyLabel(below.encoders[encoder][1]))"
         case .pedal(let cell, _): return cell < below.pedalKeys.count ? keyLabel(below.pedalKeys[cell]) : nil
+        case .panel: return nil
         }
     }
 
@@ -437,6 +473,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         case .dpad(_, let led?, _): return led < layer.dpad.count ? layer.dpad[led] : nil
         case .wheel(let encoder), .ring(let encoder): return encoder < layer.encoderLeds.count ? layer.encoderLeds[encoder][0] : nil // its own
         case .pedal(let cell, _): return cell < layer.pedalLeds.count ? layer.pedalLeds[cell] : nil
+        case .panel(let cell): return cell < layer.panelLeds.count ? layer.panelLeds[cell] : nil
         default: return nil
         }
     }
@@ -474,9 +511,11 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             let own = layer.pedalKeys[cell]
             lines.append(own == "_______" && below != nil && below?.name != layer.name && cell < below!.pedalKeys.count
                 ? "\(own) (transparent: \(below!.pedalKeys[cell]) from \(below!.title))" : own)
+        case .panel:
+            lines.append("The keyboard shows it from firmware 5.28.0")
         }
         switch part.kind {
-        case .key, .dpad, .pedal:
+        case .key, .dpad, .pedal, .panel:
             if let led = ledName(part) {
                 let from = stackLed(part).from.map { " (\($0))" } ?? ""
                 lines.append("led: \(colours.title(led))\(from)")
@@ -511,7 +550,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard interactive, let i = part(at: convert(event.locationInWindow, from: nil)), parts[i].slot != nil else { return }
+        guard interactive, let i = part(at: convert(event.locationInWindow, from: nil)), clickable(parts[i]) else { return }
         focused = i
         window?.makeFirstResponder(self)
         open(i)
@@ -519,11 +558,12 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     // MARK: keyboard
 
-    /// The parts a profile can set, in Tab's order: editorSlots' (the left half's keys row by row, then the right's,
-    /// the thumbs, the paddles, the dpads, the encoders; the pedals by foot), not the order they're drawn in.
+    /// The parts that open, in Tab's order: editorSlots' (the left half's keys row by row, then the right's, the
+    /// thumbs, the paddles, the dpads, the encoders; the pedals by foot), then the wing panel, not the order they're drawn in.
     private var slotParts: [Int] {
         let order = Dictionary(editorSlots.enumerated().map { ($1.name, $0) }, uniquingKeysWith: { a, _ in a })
-        return parts.indices.filter { parts[$0].slot != nil }.sorted { (order[parts[$0].slot!] ?? .max, $0) < (order[parts[$1].slot!] ?? .max, $1) }
+        let rank = { (i: Int) in self.parts[i].slot.flatMap { order[$0] } ?? .max }
+        return parts.indices.filter { clickable(parts[$0]) }.sorted { (rank($0), $0) < (rank($1), $1) }
     }
     var hasFocus: Bool { window?.firstResponder === self && window?.isKeyWindow == true }
 
@@ -532,7 +572,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     override func becomeFirstResponder() -> Bool {
         // from the window's Tab, the first control; ⇧Tab, the last
-        if focused == nil || parts[focused!].slot == nil {
+        if focused == nil || !clickable(parts[focused!]) {
             let back = NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.modifierFlags.contains(.shift) == true
             focused = back ? slotParts.last : slotParts.first
         }
@@ -568,7 +608,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             guard let at, at > 0 else { return window?.selectPreviousKeyView(self) ?? () }
             focused = slots[at - 1]
         case .open:
-            guard let f = focused, parts[f].slot != nil else { return }
+            guard let f = focused, clickable(parts[f]) else { return }
             open(f)
         case .none:
             super.keyDown(with: event)
@@ -588,8 +628,8 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     override func mouseMoved(with event: NSEvent) {
         hover = part(at: convert(event.locationInWindow, from: nil))
-        let clickable = interactive && hover.map { parts[$0].slot != nil } == true
-        (clickable ? NSCursor.pointingHand : NSCursor.arrow).set()
+        let opens = interactive && hover.map { clickable(parts[$0]) } == true
+        (opens ? NSCursor.pointingHand : NSCursor.arrow).set()
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -616,7 +656,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
 
     override func accessibilityChildren() -> [Any]? {
         guard interactive else { return nil }
-        return parts.filter { $0.slot != nil }.map { part in
+        return parts.filter { clickable($0) }.map { part in
             let element = PressElement()
             element.setAccessibilityRole(.button)
             element.setAccessibilityLabel(help(part))

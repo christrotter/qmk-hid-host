@@ -41,6 +41,18 @@ pub const PEDAL_PARTS: [&str; 2] = ["pedalKeys", "pedalLeds"];
 pub const PEDAL_FEET: usize = 2;
 pub const PEDALS_PER_FOOT: usize = 4;
 
+/// The wing's led panel (the firmware's RGB_PANEL_*): a row per half, left then right, each the logo, then the logo's
+/// surround (the rest of the panel). Optional and not filled in when absent, as the pedals' parts. layers.bin has them as
+/// entry kind 8 for firmware 5.28.0 (`_IDENT` layers 8; layers.rs).
+pub const PANEL_PARTS: [&str; 1] = ["panelLeds"];
+pub const PANEL_HALVES: usize = 2;
+pub const PANEL_LEDS: usize = 2; // the logo, the surround
+
+// the parts a layer may leave out, with no cells then
+fn optional_part(part: &str) -> bool {
+    PEDAL_PARTS.contains(&part) || PANEL_PARTS.contains(&part)
+}
+
 /// A layer's own fields, as an app profile has them (firmware 5.20.0): `label`, its name on the keyboard's screens, and
 /// `colour`, a QMK colour name or `[hue, sat]` (the layer fin, WLED's layer segment). Optional, and not filled in when
 /// absent; a host layer (`_APP`) has them too. Their cells are `layer.label` and `layer.colour`.
@@ -63,7 +75,7 @@ pub fn is_layer_field(cell: &str) -> bool {
 }
 
 // a layer's parts in layers.json's order (gen-layers.py's canonical_json), each with its rows' lengths
-fn parts() -> [(&'static str, Vec<usize>); 7] {
+fn parts() -> [(&'static str, Vec<usize>); 8] {
     [
         ("keys", KEY_ROWS.to_vec()),
         ("leds", LED_ROWS.to_vec()),
@@ -72,12 +84,18 @@ fn parts() -> [(&'static str, Vec<usize>); 7] {
         ("encoderLeds", vec![ENCODER_LEDS; ENCODERS]),
         ("pedalKeys", vec![PEDALS_PER_FOOT; PEDAL_FEET]),
         ("pedalLeds", vec![PEDALS_PER_FOOT; PEDAL_FEET]),
+        ("panelLeds", vec![PANEL_LEDS; PANEL_HALVES]),
     ]
 }
 
 /// Whether a cell (`layer.part.row.column`) is one of the pedals'.
 pub fn is_pedal_cell(cell: &str) -> bool {
     cell.split('.').nth(1).is_some_and(|part| PEDAL_PARTS.contains(&part))
+}
+
+/// Whether a cell (`layer.part.row.column`) is the wing panel's.
+pub fn is_panel_cell(cell: &str) -> bool {
+    cell.split('.').nth(1).is_some_and(|part| PANEL_PARTS.contains(&part))
 }
 
 fn is_host(layer: &Value) -> bool {
@@ -95,7 +113,7 @@ fn layer_name(layer: &Value) -> &str {
 /// Every cell of every layer the keyboard fills itself (not a host layer like `_APP`), as `layer.part.row.column`,
 /// the overlay's names for them, and every layer's own fields it has (`layer.label`, `layer.colour`, a host layer's
 /// too). A layer without `encoderLeds` has them all `___t___`, as gen-layers.py fills them; a layer without a pedal
-/// part or a field has no cells for it. Then each custom keycode, `keycodes.NAME`.
+/// or panel part or a field has no cells for it. Then each custom keycode, `keycodes.NAME`.
 pub fn cells(doc: &Value) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for (name, entry) in doc.get(KEYCODES).and_then(|k| k.as_object()).into_iter().flatten() {
@@ -113,7 +131,7 @@ pub fn cells(doc: &Value) -> BTreeMap<String, Value> {
         }
         for (part, rows) in parts() {
             let have = layer.get(part).and_then(|p| p.as_array());
-            if have.is_none() && PEDAL_PARTS.contains(&part) {
+            if have.is_none() && optional_part(part) {
                 continue;
             }
             for (r, n) in rows.iter().enumerate() {
@@ -578,6 +596,26 @@ mod tests {
         let text = String::from_utf8(format(&changed)).unwrap();
         let (e, k) = (text.find("\"encoders\"").unwrap(), text.find("\"pedalKeys\"").unwrap());
         assert!(e < k && k < text.find("\"pedalLeds\"").unwrap(), "after the keyboard's parts");
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(cells(&back), c, "format keeps them");
+    }
+
+    // the wing panel's leds: none without them, made by a set, kept by format, after the pedals' parts
+    #[test]
+    fn panel_parts() {
+        let d = doc();
+        assert!(!cells(&d).keys().any(|k| is_panel_cell(k)), "no panel part, no panel cells");
+        let changed = set(&d, &[("_QWERTY.panelLeds.1.0", "PURPLE"), ("_QWERTY.pedalLeds.0.0", "ORANGE")]);
+        let q = &changed["layers"][0];
+        assert_eq!(q["panelLeds"], json!([["___t___", "___t___"], ["PURPLE", "___t___"]]));
+        assert!(changed["layers"][2].get("panelLeds").is_none(), "only the layer set gets one");
+        let c = cells(&changed);
+        assert_eq!(c.keys().filter(|k| is_panel_cell(k)).count(), 4);
+        assert!(is_panel_cell("_QWERTY.panelLeds.0.1") && !is_panel_cell("_QWERTY.pedalLeds.0.1"));
+        let (_, missed) = with_cells(&d, &BTreeMap::from([("_QWERTY.panelLeds.2.0".to_string(), json!("RED")), ("_QWERTY.panelLeds.0.2".to_string(), json!("RED"))]));
+        assert_eq!(missed.len(), 2, "a third half, a third led");
+        let text = String::from_utf8(format(&changed)).unwrap();
+        assert!(text.find("\"pedalLeds\"").unwrap() < text.find("\"panelLeds\"").unwrap(), "after the pedals' parts");
         let back: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(cells(&back), c, "format keeps them");
     }

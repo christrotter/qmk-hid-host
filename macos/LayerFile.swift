@@ -5,8 +5,9 @@ import Foundation
 // its own against the repo's file.
 
 enum LayerFile {
-    /// A layer's parts in the file's order; the last two the foot pedals' (the pedals' layers-on-pedals.md), optional.
-    static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds"]
+    /// A layer's parts in the file's order; then the foot pedals' two (the pedals' layers-on-pedals.md) and the wing
+    /// panel's leds, optional.
+    static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds"]
     /// A layer's own fields, after its name (and host), before its parts; optional, a host layer's too (firmware 5.20.0).
     static let fields = ["label", "colour"]
 
