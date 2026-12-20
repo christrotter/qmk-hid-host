@@ -13,17 +13,25 @@ struct KeyEditorAnim {
     var depth: Int
     var stagger: Bool
     var tuned: Set<String> // the fields the cell sets itself
+    /// An encoder's turn style (R4, firmware 5.33.0): `___t___`, `sides` or `meter`; nil for anything else, which hides
+    /// the Turn row.
+    var turn: String? = nil
 }
 
 extension KeyEditorSource {
     func editorAnim(led: Int) -> KeyEditorAnim? { nil }
     func editorSetAnim(preset: String?, tuning: [String: Any], led: Int) {}
+    func editorSetTurn(_ turn: String) {}
 }
 
 final class AnimationControls: NSObject, NSTextFieldDelegate {
     let view = NSStackView()
     /// The change: a preset (nil: none) and the tuning for it.
     var onChange: (String?, [String: Any]) -> Void = { _, _ in }
+    /// An encoder's turn style chosen.
+    var onTurn: (String) -> Void = { _ in }
+    /// The Turn row's choices, as layers.json has them.
+    static let turns = ["sides", "meter", "___t___"]
 
     private let animate = NSButton(checkboxWithTitle: "Animate", target: nil, action: nil)
     private let presetPopup = ThemedPopUpButton()
@@ -40,6 +48,9 @@ final class AnimationControls: NSObject, NSTextFieldDelegate {
     private lazy var presetButton = ThemedButton(title: "Preset's", target: self, action: #selector(usePreset))
     private lazy var tuningRow = NSStackView(views: [periodLabel, periodField, periodStepper, periodUnit, depthLabel, depthField, depthStepper,
                                                      depthUnit, stagger, presetButton])
+    private let turnLabel = NSTextField(labelWithString: "Turn")
+    private let turnControl = ThemedSegmentedControl()
+    private lazy var turnRow = NSStackView(views: [turnLabel, turnControl])
     private var shown: KeyEditorAnim?
 
     override init() {
@@ -67,6 +78,15 @@ final class AnimationControls: NSObject, NSTextFieldDelegate {
         stagger.action = #selector(staggerToggled)
         stagger.toolTip = "Off: every led with this animation is in step. On: each starts a little later, left to right across the board"
         presetButton.toolTip = "Drop this key's own speed, depth and stagger: the preset's again"
+        turnControl.segmentCount = 3
+        for (i, label) in ["Sides", "Meter", "Transparent"].enumerated() { turnControl.setLabel(label, forSegment: i) }
+        turnControl.trackingMode = .selectOne
+        turnControl.target = self
+        turnControl.action = #selector(turnChosen)
+        turnControl.toolTip = "Sides: the side the turn heads to fades to its colour. Meter: a bar that fills as fast as it turns, "
+            + "and empties when it stops. Transparent: the layer below's"
+        turnRow.spacing = 8
+        turnRow.alignment = .centerY
         words.lineBreakMode = .byTruncatingTail
         let top = NSStackView(views: [animate, presetPopup, words])
         top.spacing = 8
@@ -81,6 +101,7 @@ final class AnimationControls: NSObject, NSTextFieldDelegate {
         view.spacing = 6
         view.addArrangedSubview(top)
         view.addArrangedSubview(tuningRow)
+        view.addArrangedSubview(turnRow)
         restyle()
     }
 
@@ -91,7 +112,7 @@ final class AnimationControls: NSObject, NSTextFieldDelegate {
     }
 
     func restyle() {
-        for f in [words, periodLabel, periodUnit, depthLabel, depthUnit] {
+        for f in [words, periodLabel, periodUnit, depthLabel, depthUnit, turnLabel] {
             f.font = Theme.label
             f.textColor = f === words ? Theme.secondaryText : Theme.text
         }
@@ -126,6 +147,13 @@ final class AnimationControls: NSObject, NSTextFieldDelegate {
         depthField.font = anim.tuned.contains("depth") ? bold : Theme.field
         stagger.font = anim.tuned.contains("stagger") ? NSFontManager.shared.convert(Theme.label, toHaveTrait: .boldFontMask) : Theme.label
         presetButton.isEnabled = !anim.tuned.isEmpty
+        turnRow.isHidden = anim.turn == nil
+        turnControl.selectedSegment = Self.turns.firstIndex(of: anim.turn ?? "") ?? 2
+    }
+
+    @objc private func turnChosen() {
+        guard turnControl.selectedSegment >= 0 else { return }
+        onTurn(Self.turns[turnControl.selectedSegment])
     }
 
     // the tuning as shown, with one field changed

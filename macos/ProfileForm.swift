@@ -65,6 +65,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     // the led animations (the firmware's led-animations.md, R3, 5.32.0): each key or dpad slot's cell by slot name
     // (`___t___` none, a preset's name or a tuned cell's JSON text), and the profile's own with its targets
     private var slotAnims: [String: String] = [:]
+    // each encoder's turn style (R4, 5.33.0), `sides` or `meter`, by slot name; absent for the layer below's
+    private var slotTurns: [String: String] = [:]
     private var profileAnim = LedAnims.none
     private let animation = AnimationControls()
     private let animTargets = [("leds", "Keys", "The keys whose colour falls through the profile to the layer below"),
@@ -568,6 +570,8 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         for (name, field) in ringNames { field.stringValue = slots[name]?["label"] as? String ?? "" }
         slotAnims = [:]
         for (name, spec) in slots { if let cell = spec["anim"].flatMap(BaseLayers.animCell) { slotAnims[name] = cell } }
+        slotTurns = [:]
+        for (name, spec) in slots { if let turn = spec["turn"] as? String { slotTurns[name] = turn } }
         profileAnim = original["animation"].flatMap(BaseLayers.animCell) ?? LedAnims.none
         showAnimation()
     }
@@ -660,6 +664,11 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         for (name, cell) in slotAnims where cell != LedAnims.none {
             var spec = slots[name] ?? [:]
             spec["anim"] = BaseLayers.animJSON(cell)
+            slots[name] = spec
+        }
+        for (name, turn) in slotTurns where turn != LedAnims.none {
+            var spec = slots[name] ?? [:]
+            spec["turn"] = turn
             slots[name] = spec
         }
         profile["animation"] = profileAnim == LedAnims.none ? nil : BaseLayers.animJSON(profileAnim)
@@ -990,17 +999,28 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     /// A profile has no factory to go back to: Revert, at the bottom of the tab, goes back to its saved version.
     func editorUseFactory() {}
 
-    // a key or dpad direction animates (R3); an encoder, the wing panel and the pedals not yet
+    // a key or dpad direction animates (R3), and an encoder's still colour (R4); the wing panel and the pedals not yet
     private var openAnimSlot: String? {
         guard let name = openSlotName, let slot = editorSlots.first(where: { $0.name == name }),
-              !slot.encoder, !slot.panel, !slot.pedal, slot.led else { return nil }
+              !slot.panel, !slot.pedal, slot.led || slot.encoder else { return nil }
         return name
     }
+
+    private var openIsEncoder: Bool { openSlotName.flatMap { n in editorSlots.first { $0.name == n } }?.encoder == true }
 
     func editorAnim(led: Int) -> KeyEditorAnim? {
         guard let name = openAnimSlot else { return nil }
         let presets = animationPresets()
-        return Self.editorAnim(LedAnims.resolve(slotAnims[name] ?? LedAnims.none, presets: presets), presets: presets)
+        var anim = Self.editorAnim(LedAnims.resolve(slotAnims[name] ?? LedAnims.none, presets: presets), presets: presets)
+        if openIsEncoder { anim.turn = slotTurns[name] ?? LedAnims.none }
+        return anim
+    }
+
+    func editorSetTurn(_ turn: String) {
+        guard let name = openAnimSlot, openIsEncoder else { return }
+        slotTurns[name] = turn == LedAnims.none ? nil : turn
+        notifyChange()
+        slotEditor.reload()
     }
 
     func editorSetAnim(preset: String?, tuning: [String: Any], led: Int) {

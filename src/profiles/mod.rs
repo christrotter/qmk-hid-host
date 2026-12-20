@@ -161,8 +161,10 @@ struct SlotSpec {
     cw_led: Option<ColourSpec>,
     // an encoder's name on the menu-bar app's board ("volume"), kept for the editor; the keyboard isn't sent it
     label: Option<String>,
-    // a key or dpad slot's led animation, a cell as a layer's (R3, 5.32.0)
+    // a key or dpad slot's led animation, a cell as a layer's (R3, 5.32.0); an encoder's on its still colour (R4, 5.33.0)
     anim: Option<serde_json::Value>,
+    // an encoder's turn style, `sides` or `meter` (R4, 5.33.0)
+    turn: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -310,8 +312,8 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
     let no_custom = CustomKeycodes::new();
     let pedal = PEDAL_SLOTS.iter().find(|(n, _)| *n == name).map(|(_, s)| (*s, &no_custom));
     if let Some((slot, custom)) = key.or(pedal) {
-        if spec.ccw.is_some() || spec.cw.is_some() || spec.ccw_led.is_some() || spec.cw_led.is_some() {
-            return Err("a key takes keycode and led, not ccw/cw or their leds".into());
+        if spec.ccw.is_some() || spec.cw.is_some() || spec.ccw_led.is_some() || spec.cw_led.is_some() || spec.turn.is_some() {
+            return Err("a key takes keycode and led, not ccw/cw, their leds or a turn".into());
         }
         if spec.keycode.is_none() && spec.led.is_none() {
             // only an animation: its entry is the profile's (Profiles::load), this slot keeps its base function
@@ -346,8 +348,8 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
         if spec.led.is_some() {
             entries.push(entry(ENCODER_LED_FIRST + index as u8, KC_TRNS, led));
         }
-        if entries.is_empty() && spec.label.is_none() {
-            return Err("needs ccw, cw, a led or a label".into());
+        if entries.is_empty() && spec.label.is_none() && spec.anim.is_none() && spec.turn.is_none() {
+            return Err("needs ccw, cw, a led, a label, an animation or a turn".into());
         }
         return Ok(entries);
     }
@@ -415,9 +417,10 @@ impl Profiles {
             slots.sort();
             for slot in slots {
                 let Some(cell) = &spec.slots[slot].anim else { continue };
-                let result = match key_slot(slot) {
+                let encoder = ENCODERS.iter().position(|n| n == slot).map(|i| ENCODER_LED_FIRST + i as u8);
+                let result = match key_slot(slot).or(encoder) {
                     Some(number) => anims.add(number, cell, None, presets),
-                    None => Err("only a key or a dpad direction animates".to_string()),
+                    None => Err("only a key, a dpad direction or an encoder animates".to_string()),
                 };
                 if let Err(e) = result {
                     tracing::warn!("profiles: {name}: {slot}: animation: {e}; left out");
@@ -430,6 +433,15 @@ impl Profiles {
                 }
             }
             entries.extend(anims.entries());
+            // each encoder's turn style
+            for (slot, slot_spec) in &spec.slots {
+                let Some(turn) = &slot_spec.turn else { continue };
+                let Some(index) = ENCODERS.iter().position(|n| n == slot) else { continue }; // slot_entries said so
+                match crate::led_anims::turn_style(turn) {
+                    Some(style) => entries.push([ENCODER_LED_FIRST + index as u8, crate::led_anims::ENTRY_ENCODER_TURN, style, 0, 0, 0, 0, 0]),
+                    None => tracing::warn!("profiles: {name}: {slot}: turn: {turn} is sides or meter; left out"),
+                }
+            }
             entries.sort_by_key(|e| e[0]); // HashMap order is random; keep pushes repeatable
             if entries.len() > 255 {
                 tracing::warn!("profiles: {name}: more than 255 entries; skipped");
@@ -516,7 +528,7 @@ mod tests {
         std::fs::write(&path, r#"{"version": 1, "profiles": {"Code": {"match": [{"bundleId": "x"}],
             "animation": {"preset": "breathe", "targets": ["fin", "wled"]},
             "slots": {"L_DPAD_UP": {"anim": "breathe"}, "R_R1_C1": {"keycode": "KC_A", "anim": {"preset": "breathe", "period": 900}},
-                      "L_RING": {"led": "RED", "anim": "breathe"}}}}}"#).unwrap();
+                      "L_RING": {"led": "RED", "anim": "breathe", "turn": "meter"}, "R_TOP_UPPER": {"anim": "breathe"}}}}}"#).unwrap();
         let presets = serde_json::json!({"breathe": {"effect": "breathe"}}).as_object().unwrap().clone();
         let p = Profiles::load_with(&path, &CustomKeycodes::new(), &presets).unwrap();
         let e = &p.profiles[0].entries;
@@ -528,7 +540,9 @@ mod tests {
         assert!(!e.iter().any(|e| e[0] == 61 && e[1] == 1), "and no keycode entry for it");
         assert!(e.contains(&[0xFB, 4, 0, 2 | 4, 0, 0, 0, 0]), "the profile's own, fin and wled");
         assert!(e.iter().any(|e| e[1] == 4 && e[2] == 1), "R_R1_C1's tuned one");
-        assert!(!e.iter().any(|e| e[0] == 0x94 && e[1] == 4), "an encoder doesn't animate yet");
+        assert!(e.contains(&[0xF2, 4, 0, 0, 0, 0, 0, 0]), "L_RING's still colour breathes");
+        assert!(e.contains(&[0xF2, 5, 2, 0, 0, 0, 0, 0]), "L_RING's turn is the meter");
+        assert!(e.contains(&[0xF4, 4, 0, 0, 0, 0, 0, 0]), "R_TOP_UPPER, only an animation");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -600,6 +614,7 @@ mod tests {
             cw_led: None,
             label: None,
             anim: None,
+            turn: None,
         };
         assert_eq!(slot_entries("PEDAL_L_TOE", &spec("KC_LGUI"), &custom), Ok(vec![[0xE1, 1, 0x00, 0xE3, 0, 0, 0, 0]]));
         assert_eq!(slot_entries("PEDAL_R_RIGHT", &spec("MS_BTN3"), &custom), Ok(vec![[0xE7, 1, 0x00, 0xD3, 0, 0, 0, 0]]));
@@ -613,19 +628,19 @@ mod tests {
     fn encoder_colours() {
         let none = CustomKeycodes::new();
         let name = |n: &str| Some(ColourSpec::Name(n.into()));
-        let spec = SlotSpec { keycode: None, ccw: None, cw: Some("KC_VOLU".into()), led: name("GREEN"), ccw_led: name("RED"), cw_led: name("CYAN"), label: None, anim: None };
+        let spec = SlotSpec { keycode: None, ccw: None, cw: Some("KC_VOLU".into()), led: name("GREEN"), ccw_led: name("RED"), cw_led: name("CYAN"), label: None, anim: None, turn: None };
         assert_eq!(
             slot_entries("L_RING", &spec, &none),
             Ok(vec![[0x94, 1, 0x00, 0x01, 0, 0, 0, 255], [0x95, 1, 0x00, 0xA9, 0, 0, 128, 255], [0xF2, 1, 0x00, 0x01, 0, 0, 85, 255]])
         );
-        let still_only = SlotSpec { keycode: None, ccw: None, cw: None, led: name("WHITE"), ccw_led: None, cw_led: None, label: None, anim: None };
+        let still_only = SlotSpec { keycode: None, ccw: None, cw: None, led: name("WHITE"), ccw_led: None, cw_led: None, label: None, anim: None, turn: None };
         assert_eq!(slot_entries("R_RING", &still_only, &none), Ok(vec![[0xF5, 1, 0x00, 0x01, 0, 0, 0, 0]]));
-        let nothing = SlotSpec { keycode: None, ccw: None, cw: None, led: None, ccw_led: None, cw_led: None, label: None, anim: None };
+        let nothing = SlotSpec { keycode: None, ccw: None, cw: None, led: None, ccw_led: None, cw_led: None, label: None, anim: None, turn: None };
         assert!(slot_entries("R_RING", &nothing, &none).is_err());
         // a label only names the encoder on the editor's board: nothing to send, and not an error
         let named = SlotSpec { label: Some("volume".into()), ..nothing };
         assert_eq!(slot_entries("R_RING", &named, &none), Ok(vec![]));
-        let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None, label: None, anim: None };
+        let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None, label: None, anim: None, turn: None };
         assert!(slot_entries("L_DPAD_UP", &key_turn, &none).is_err());
     }
 
@@ -634,7 +649,7 @@ mod tests {
     fn panel_colours() {
         let none = CustomKeycodes::new();
         let name = |n: &str| Some(ColourSpec::Name(n.into()));
-        let spec = |keycode: Option<&str>, led| SlotSpec { keycode: keycode.map(|k| k.into()), ccw: None, cw: None, led, ccw_led: None, cw_led: None, label: None, anim: None };
+        let spec = |keycode: Option<&str>, led| SlotSpec { keycode: keycode.map(|k| k.into()), ccw: None, cw: None, led, ccw_led: None, cw_led: None, label: None, anim: None, turn: None };
         assert_eq!(slot_entries("L_PANEL_LOGO", &spec(None, name("CYAN")), &none), Ok(vec![[0xF6, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert_eq!(slot_entries("R_PANEL_SURROUND", &spec(None, name("CYAN")), &none), Ok(vec![[0xF9, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert!(slot_entries("L_PANEL_LOGO", &spec(Some("KC_A"), name("CYAN")), &none).is_err());
@@ -645,7 +660,7 @@ mod tests {
     #[test]
     fn key_colours() {
         let none = CustomKeycodes::new();
-        let colour_only = SlotSpec { keycode: None, ccw: None, cw: None, led: Some(ColourSpec::Name("CYAN".into())), ccw_led: None, cw_led: None, label: None, anim: None };
+        let colour_only = SlotSpec { keycode: None, ccw: None, cw: None, led: Some(ColourSpec::Name("CYAN".into())), ccw_led: None, cw_led: None, label: None, anim: None, turn: None };
         // R_R2_C1 is matrix (14, 5), L_THUMB_3 (0, 2)
         assert_eq!(slot_entries("R_R2_C1", &colour_only, &none), Ok(vec![[89, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert_eq!(slot_entries("L_THUMB_3", &colour_only, &none), Ok(vec![[2, 1, 0x00, 0x01, 0, 0, 128, 255]]));

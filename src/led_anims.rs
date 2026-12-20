@@ -6,17 +6,26 @@
 // table and every compiled cell, so when this Mac's animations differ from the factory file's at all, every animated
 // led goes in; when they're the same, none do and the compiled ones show. gen-layers.py resolves them the same way
 // (anim_tables); keep them in step. A layer's own animation (R2, firmware 5.31.0), `layer.animation`, is entry kind
-// 11: its table entry and its targets.
+// 11: its table entry and its targets. The encoders' (R4, 5.33.0): `encoderAnims`, kind 9 sub 2, and each one's turn
+// style, `encoderTurns`, kind 12.
 
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
 
-use crate::layers::{DPAD_HALF, LED_ROWS};
+use crate::layers::{DPAD_HALF, ENCODERS, LED_ROWS};
 
 pub const KIND_ANIM: u8 = 9;
 pub const KIND_ANIM_FIELD: u8 = 10;
 pub const KIND_LAYER_ANIM: u8 = 11;
+pub const KIND_ENCODER_TURN: u8 = 12;
+/// The turn styles of `encoderTurns` cells (R4), as the firmware's LED_ANIM_TURN_*.
+const TURN_STYLES: [(&str, u8); 2] = [("sides", 1), ("meter", 2)];
+
+/// A turn style's number (`sides` 1, `meter` 2), as a layer's `encoderTurns` cell or a profile encoder slot's `turn`.
+pub fn turn_style(name: &str) -> Option<u8> {
+    TURN_STYLES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+}
 // a layer's own animation's targets (R2; the firmware's LED_ANIM_TARGET_*), and those it has without "targets"
 const TARGETS: [(&str, u8); 3] = [("leds", 1), ("fin", 2), ("wled", 4)];
 const DEFAULT_TARGETS: u8 = 1 | 2;
@@ -198,9 +207,18 @@ pub fn entries(
             errors.push(format!("{cell}: the host fills this layer"));
             continue;
         }
+        if crate::layer_file::TURN_PARTS.contains(&part) {
+            match value.as_str().and_then(turn_style) {
+                Some(style) if row == 0 && col < ENCODERS => leds.push([l as u8, KIND_ENCODER_TURN, col as u8, 0, 0, style]),
+                Some(_) => errors.push(format!("{cell}: no such encoder")),
+                None => errors.push(format!("{cell}: a turn is ___t___, sides or meter")),
+            }
+            continue;
+        }
         let place = match part {
             "ledAnims" if row < LED_ROWS.len() && col < LED_ROWS[row] => ((LED_ROWS[..row].iter().sum::<usize>() + col) as u8, 0),
             "dpadAnims" if row < 2 && col < DPAD_HALF => ((row * DPAD_HALF + col) as u8, 1),
+            "encoderAnims" if row == 0 && col < ENCODERS => (col as u8, 2),
             _ => {
                 errors.push(format!("{cell}: no such led"));
                 continue;
@@ -237,6 +255,8 @@ const ENTRY_ANIM_COLOURS: u8 = 3;
 const ENTRY_ANIM_USE: u8 = 4;
 const SLOT_ANIM_TABLE: u8 = 0xFA;
 pub const SLOT_PROFILE_ANIM: u8 = 0xFB;
+/// An encoder's turn style on its led slot (0xF0 + encoder): `[slot, 5, style, 0...]` (R4, 5.33.0).
+pub const ENTRY_ENCODER_TURN: u8 = 5;
 
 // the board's presets (layers.json's `animations`) for the profiles, as the sync worker last read them, and a version
 // counting changes, so the pusher reloads the profiles on one
@@ -405,6 +425,22 @@ mod tests {
         d["layers"][1]["animation"] = json!("rainbow");
         let (e, errors) = entries(&d, None, &layers(), &[false, true], &colour);
         assert!(errors.iter().any(|e| e.starts_with("_APP.animation")) && !e.iter().any(|e| e[1] == KIND_LAYER_ANIM));
+    }
+
+    #[test]
+    fn an_encoders_animation_is_kind_9_sub_2_and_its_turn_kind_12() {
+        let mut d = doc();
+        d["layers"][0]["encoderAnims"] = json!([["___t___", "rainbow", "___t___", "___t___", "___t___", "___t___"]]);
+        d["layers"][0]["encoderTurns"] = json!([["___t___", "___t___", "meter", "___t___", "___t___", "sides"]]);
+        let (e, errors) = entries(&d, None, &layers(), &[false, true], &colour);
+        assert!(errors.is_empty(), "{errors:?}");
+        let rainbow = e.iter().find(|e| e[1] == KIND_ANIM && e[3] == 2).unwrap();
+        assert_eq!(&rainbow[..4], &[0, KIND_ANIM, 1, 2], "encoder 1");
+        let turns: Vec<_> = e.iter().filter(|e| e[1] == KIND_ENCODER_TURN).collect();
+        assert_eq!(turns, vec![&[0, KIND_ENCODER_TURN, 2, 0, 0, 2], &[0, KIND_ENCODER_TURN, 5, 0, 0, 1]]);
+        d["layers"][0]["encoderTurns"][0][0] = json!("spin");
+        let (_, errors) = entries(&d, None, &layers(), &[false, true], &colour);
+        assert!(errors.iter().any(|e| e.starts_with("_QWERTY.encoderTurns.0.0")), "{errors:?}");
     }
 
     #[test]

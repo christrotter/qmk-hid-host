@@ -100,7 +100,8 @@ struct TemplateMerge {
     }
 
     /// The parts whose values are rows of cells, as layers.json has them; a layer's other fields are cells themselves.
-    static let rowParts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds", "ledAnims", "dpadAnims"]
+    static let rowParts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds",
+        "ledAnims", "dpadAnims", "encoderAnims", "encoderTurns"]
 
     /// Every cell of a board or template, by the host's names (`layer.part.row.column`, `layer.label`, `keycodes.NAME`,
     /// `animations.NAME`).

@@ -307,6 +307,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
         switch target {
         case .key(_, let led?): return layer.ledAnims[led]
         case .dpad(_, let led?): return layer.dpadAnims[led]
+        case .encoder(let e): return layer.encoderAnims[e] // its still colour's, whichever led is chosen
         default: return nil
         }
     }
@@ -316,9 +317,16 @@ final class LayerEditController: NSObject, KeyEditorSource {
         let presets = animationPresets()
         let r = LedAnims.resolve(cell, presets: presets)
         let effect = r?.effect ?? LedAnims.effects.first
+        var turn: String?
+        if case .encoder(let e) = target { turn = layer.encoderTurns[e] }
         return KeyEditorAnim(preset: r?.preset, presets: presets.keys.sorted(), effectWords: r.map { $0.effect?.words ?? "not one of the board's presets" } ?? "",
                              period: r?.period ?? effect?.period ?? 1000, depth: r?.depth ?? effect?.depth ?? 60, stagger: r?.stagger ?? false,
-                             tuned: Set(r?.tuning.keys.map { $0 } ?? []))
+                             tuned: Set(r?.tuning.keys.map { $0 } ?? []), turn: turn)
+    }
+
+    func editorSetTurn(_ turn: String) {
+        guard let (layerName, target, name) = current, case .encoder(let e) = target else { return }
+        change(layerName, "Set \(name)'s Turn") { l in l.encoderTurns[e] = turn }
     }
 
     func editorSetAnim(preset: String?, tuning: [String: Any], led: Int) {
@@ -328,6 +336,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
             switch target {
             case .key(_, let i?): l.ledAnims[i] = cell
             case .dpad(_, let i?): l.dpadAnims[i] = cell
+            case .encoder(let e): l.encoderAnims[e] = cell
             default: break
             }
         }
@@ -344,6 +353,9 @@ final class LayerEditController: NSObject, KeyEditorSource {
             switch (target, anim) {
             case (.key(_, let i?), let a?): l.ledAnims[i] = a
             case (.dpad(_, let i?), let a?): l.dpadAnims[i] = a
+            case (.encoder(let e), let a?):
+                l.encoderAnims[e] = a
+                l.encoderTurns[e] = base.encoderTurns[e]
             default: break
             }
         }

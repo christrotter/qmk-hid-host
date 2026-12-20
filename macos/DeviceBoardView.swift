@@ -382,6 +382,25 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     /// set, or `___b___`, gets the board template's colour (`LedColours.encoderDefault`). The wing panel with nothing
     /// set shows the firmware's fixed colours (`Self.panelDefault`). Anything not the shown layer's own is `inherited`.
     func stackLed(_ part: Part) -> StackLed {
+        var led = plainStackLed(part)
+        // an encoder's still colour animates by the highest layer that sets an animation on it, whichever layer the
+        // colour comes from (encoder_leds.c's enc_leds_anim, R4)
+        var encoder: Int?
+        if case .wheel(let e) = part.kind { encoder = e }
+        if case .ring(let e) = part.kind { encoder = e }
+        // (app mode: the profile's slot first, as _APP is the top layer)
+        let slotCell = appMode ? part.slot.flatMap { slotAnimation?($0) }.flatMap { $0 == LedAnims.none ? nil : $0 } : nil
+        let layerCell = { [ledStack] (e: Int) in
+            ledStack.lazy.map { e < $0.encoderAnims.count ? $0.encoderAnims[e] : LedAnims.none }.first { $0 != LedAnims.none }
+        }
+        if let encoder, let colour = led.colour, let cell = slotCell ?? layerCell(encoder) {
+            let rect = path(part).bounds
+            led.colour = animate(colour, cell: cell, at: NSPoint(x: rect.midX, y: rect.midY), wave: false)
+        }
+        return led
+    }
+
+    private func plainStackLed(_ part: Part) -> StackLed {
         var encoder: Int?
         if case .wheel(let e) = part.kind { encoder = e }
         if case .ring(let e) = part.kind { encoder = e }
@@ -643,11 +662,15 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     /// then the profile's own on the leds that fall through it. `own`: the profile sets the led's colour.
     private func appAnimated(_ colour: NSColor?, _ part: Part, own: Bool) -> NSColor? {
         guard let colour else { return nil }
+        let rect = path(part).bounds, at = NSPoint(x: rect.midX, y: rect.midY)
         switch part.kind {
         case .key, .dpad: break
+        case .wheel, .ring:
+            // the slot's own animation on the encoder's still colour (R4); without one, the layers' (stackLed)
+            guard own, let cell = part.slot.flatMap({ slotAnimation?($0) }), cell != LedAnims.none else { return colour }
+            return animate(colour, cell: cell, at: at, wave: false)
         default: return colour
         }
-        let rect = path(part).bounds, at = NSPoint(x: rect.midX, y: rect.midY)
         if let cell = part.slot.flatMap({ slotAnimation?($0) }), cell != LedAnims.none {
             return animate(colour, cell: cell, at: at, wave: false)
         }

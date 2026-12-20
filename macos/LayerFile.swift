@@ -7,7 +7,8 @@ import Foundation
 enum LayerFile {
     /// A layer's parts in the file's order; then the foot pedals' two (the pedals' layers-on-pedals.md), the wing
     /// panel's leds and the led animations (the firmware's led-animations.md), optional.
-    static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds", "ledAnims", "dpadAnims"]
+    static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds",
+        "ledAnims", "dpadAnims", "encoderAnims", "encoderTurns"]
     /// The top-level sections of named entries, after the layers in this order: the custom keycodes and the led
     /// animation presets.
     static let sections = ["keycodes", "animations"]

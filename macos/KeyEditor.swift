@@ -73,6 +73,8 @@ protocol KeyEditorSource: AnyObject {
     /// default, for an app profile's slot until R3.
     func editorAnim(led: Int) -> KeyEditorAnim?
     func editorSetAnim(preset: String?, tuning: [String: Any], led: Int)
+    /// An encoder's turn style (KeyEditorAnim.turn).
+    func editorSetTurn(_ turn: String)
 }
 
 final class KeyEditor: NSObject, NSPopoverDelegate {
@@ -193,6 +195,10 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
             guard let self else { return }
             self.source?.editorSetAnim(preset: preset, tuning: tuning, led: self.led)
             self.reload()
+        }
+        animation.onTurn = { [weak self] turn in
+            self?.source?.editorSetTurn(turn)
+            self?.reload()
         }
         swatches.onRemove = { [weak self] swatch in
             guard let self, let source = self.source, let hs = swatch.palette else { return }

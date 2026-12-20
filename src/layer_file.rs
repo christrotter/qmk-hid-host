@@ -50,12 +50,16 @@ pub const PANEL_LEDS: usize = 2; // the logo, the surround
 
 /// A layer's led animations (the firmware's led-animations.md, R1, firmware 5.30.0), shaped as `leds` and `dpad`: each
 /// cell `___t___` (none), a preset's name, or `{"preset": NAME, ...}` with the fields it tunes. Optional and not filled
-/// in when absent, as the panel's. layers.bin has them as entry kinds 9 and 10 (led_anims.rs).
-pub const ANIM_PARTS: [&str; 2] = ["ledAnims", "dpadAnims"];
+/// in when absent, as the panel's. layers.bin has them as entry kinds 9 and 10 (led_anims.rs). `encoderAnims` (R4,
+/// 5.33.0) is one row of six, an animation on each encoder's still colour.
+pub const ANIM_PARTS: [&str; 3] = ["ledAnims", "dpadAnims", "encoderAnims"];
+/// Each encoder's turn style (R4, 5.33.0): one row of six, `___t___`, `sides` or `meter`; layers.bin entry kind 12.
+/// Optional, as the animations.
+pub const TURN_PARTS: [&str; 1] = ["encoderTurns"];
 
 // the parts a layer may leave out, with no cells then
 fn optional_part(part: &str) -> bool {
-    PEDAL_PARTS.contains(&part) || PANEL_PARTS.contains(&part) || ANIM_PARTS.contains(&part)
+    PEDAL_PARTS.contains(&part) || PANEL_PARTS.contains(&part) || ANIM_PARTS.contains(&part) || TURN_PARTS.contains(&part)
 }
 
 /// A layer's own fields, as an app profile has them (firmware 5.20.0): `label`, its name on the keyboard's screens, and
@@ -94,9 +98,12 @@ pub fn is_named_cell(cell: &str) -> bool {
     is_keycode_cell(cell) || is_animation_cell(cell)
 }
 
-/// Whether a cell (`layer.part.row.column`, or a layer's own `layer.animation`) is a led animation's.
+/// Whether a cell (`layer.part.row.column`, or a layer's own `layer.animation`) is a led animation's, an encoder's turn
+/// style included.
 pub fn is_anim_cell(cell: &str) -> bool {
-    cell.split('.').nth(1).is_some_and(|part| ANIM_PARTS.contains(&part) || (part == LAYER_ANIMATION && cell.split('.').count() == 2))
+    cell.split('.').nth(1).is_some_and(|part| {
+        ANIM_PARTS.contains(&part) || TURN_PARTS.contains(&part) || (part == LAYER_ANIMATION && cell.split('.').count() == 2)
+    })
 }
 
 /// Whether a cell is one of a layer's own fields (`layer.label`, `layer.colour`) rather than a part's.
@@ -106,7 +113,7 @@ pub fn is_layer_field(cell: &str) -> bool {
 }
 
 // a layer's parts in layers.json's order (gen-layers.py's canonical_json), each with its rows' lengths
-fn parts() -> [(&'static str, Vec<usize>); 10] {
+fn parts() -> [(&'static str, Vec<usize>); 12] {
     [
         ("keys", KEY_ROWS.to_vec()),
         ("leds", LED_ROWS.to_vec()),
@@ -118,6 +125,8 @@ fn parts() -> [(&'static str, Vec<usize>); 10] {
         ("panelLeds", vec![PANEL_LEDS; PANEL_HALVES]),
         ("ledAnims", LED_ROWS.to_vec()),
         ("dpadAnims", vec![DPAD_HALF; 2]),
+        ("encoderAnims", vec![ENCODERS]),
+        ("encoderTurns", vec![ENCODERS]),
     ]
 }
 
@@ -729,7 +738,7 @@ mod tests {
         };
         // the board's own animations out first, so the test sets every one there is
         for layer in d["layers"].as_array_mut().unwrap() {
-            for part in ANIM_PARTS.iter().chain([&LAYER_ANIMATION]) {
+            for part in ANIM_PARTS.iter().chain(&TURN_PARTS).chain([&LAYER_ANIMATION]) {
                 layer.as_object_mut().unwrap().remove(*part);
             }
         }
@@ -740,6 +749,8 @@ mod tests {
             ("_NAV.dpadAnims.1.2".to_string(), json!("slow")),
             ("_NAV.animation".to_string(), json!({"preset": "blink", "targets": ["fin", "wled"], "period": 800})),
             ("_SYMBOLS.animation".to_string(), json!("slow")),
+            ("_NAV.encoderAnims.0.4".to_string(), json!({"preset": "slow", "depth": 60})),
+            ("_NAV.encoderTurns.0.0".to_string(), json!("meter")),
             ("animations.gone".to_string(), Value::Null),
         ]);
         let (d, missed) = with_cells(&d, &cells_set);
