@@ -203,9 +203,12 @@ func render(fixtures: URL, out: URL) {
             t.right.invertY = true
             t.left.cpi = 400
             t.automouse = false
-            trackball.show(t, factory: LayerTrackball(), layer: "NAV", editable: true)
-            png(trackball.view, size: NSSize(width: 460, height: 470), appearance: appearance, to: out.appendingPathComponent("trackball-\(suffix)"))
-            count += 1
+            for (left, name) in [(true, "left"), (false, "right")] {
+                trackball.show(t, factory: LayerTrackball(), layer: "NAV", left: left, editable: true)
+                png(trackball.view, size: NSSize(width: 340, height: 440), appearance: appearance,
+                    to: out.appendingPathComponent("trackball-\(name)-\(suffix)"))
+                count += 1
+            }
         }
     }
     print("rendered \(count) images to \(out.path)")

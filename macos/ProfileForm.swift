@@ -78,6 +78,12 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         return box
     }
     private let animRow = NSStackView()
+    // the profile's trackball (the firmware's trackball-and-haptics.md, T3, 5.37.0), shaped as a layer's: the same
+    // popover a base layer's opens, from a click on a trackball on the board
+    private var trackball = LayerTrackball()
+    private let trackballEditor = TrackballEditor()
+    private var trackballPopover: NSPopover?
+    private var trackballSide = false
     /// The board's animation presets (layers.json's `animations`).
     var animationPresets: () -> [String: [String: Any]] = { [:] } {
         didSet { showAnimation() }
@@ -304,6 +310,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         view.spacing = 8
         view.edgeInsets = NSEdgeInsets(top: 8, left: Theme.windowInset, bottom: 8, right: Theme.windowInset)
         buildAnimRow()
+        buildTrackball()
         for v in [form, animRow, note, boards] as [NSView] { view.addView(v, in: .top) }
         view.setCustomSpacing(12, after: boards)
         note.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -2 * Theme.windowInset).isActive = true
@@ -438,7 +445,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     private func updateNote() {
         let title = name.isEmpty ? "This profile" : name
         let below = bottomLayer.map { " Faint labels are keys it leaves alone, showing \($0.title)'s." } ?? ""
-        let text = "\(title): profiles.json, the keys it sets notched. Click a key, dpad, encoder or pedal to change it." + below
+        let text = "\(title): profiles.json, the keys it sets notched. Click a key, dpad, encoder, trackball or pedal to change it." + below
         if note.stringValue != text { note.stringValue = text }
     }
 
@@ -574,6 +581,42 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         for (name, spec) in slots { if let turn = spec["turn"] as? String { slotTurns[name] = turn } }
         profileAnim = original["animation"].flatMap(BaseLayers.animCell) ?? LedAnims.none
         showAnimation()
+        trackball = LayerTrackball(json: original["trackball"])
+        if trackballPopover?.isShown == true { showTrackball() }
+    }
+
+    // MARK: trackball
+
+    private func buildTrackball() {
+        trackballEditor.onChange = { [weak self] value, _ in
+            guard let self else { return }
+            self.trackball = value
+            self.showTrackball() // the popover is open: it changed it
+            self.notifyChange()
+        }
+        keyboardBoard.onTrackball = { [weak self] rect, left in
+            guard let self else { return }
+            self.openTrackball(at: rect, of: self.keyboardBoard, left: left)
+        }
+    }
+
+    private func openTrackball(at rect: NSRect, of view: NSView, left: Bool) {
+        trackballPopover?.close()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = trackballEditor
+        trackballPopover = popover
+        trackballSide = left
+        showTrackball()
+        popover.show(relativeTo: rect, of: view, preferredEdge: .maxY)
+    }
+
+    /// Puts the profile's trackball in the editor, for the ball clicked; before its popover shows, so the first change
+    /// goes to that ball.
+    private func showTrackball() {
+        let title = name.isEmpty ? "this profile" : name
+        // a profile's default is none: everything inherited from the layers under it
+        trackballEditor.show(trackball, factory: LayerTrackball(), layer: title, left: trackballSide, editable: true, firmware: "5.37.0")
     }
 
     // MARK: animations
@@ -675,6 +718,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
             slots[name] = spec
         }
         profile["animation"] = profileAnim == LedAnims.none ? nil : BaseLayers.animJSON(profileAnim)
+        profile["trackball"] = trackball.json
         for (name, field) in ringNames {
             let text = field.stringValue.trimmingCharacters(in: .whitespaces)
             guard !text.isEmpty else { continue }

@@ -175,8 +175,10 @@ extension DeviceBoardView {
             let shine = NSPoint(x: c.x + (left ? 1 : -1) * 0.3 * r, y: c.y + 0.45 * r), sr = 0.28 * r
             (silver.blended(withFraction: 0.4, of: .white) ?? silver).setFill()
             NSBezierPath(ovalIn: NSRect(x: shine.x - sr, y: shine.y - sr, width: 2 * sr, height: 2 * sr)).fill()
-            shellEdge.setStroke()
-            trackball.lineWidth = 1
+            // lit round its edge while pointed at, as a part is
+            let hovered = hoverBall == left
+            (hovered ? cap.hover : shellEdge).setStroke()
+            trackball.lineWidth = hovered ? 2.5 : 1
             trackball.stroke()
 
             // the dpad's cap on the ball; its directions and press are parts, drawn over it

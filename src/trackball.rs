@@ -63,6 +63,31 @@ pub fn fields(trackball: &Value) -> Result<Vec<u16>, String> {
     Ok(out)
 }
 
+/// An app profile's trackball entry (firmware 5.37.0, `_IDENT` profiles 7, T3): type 6 on slot `0xFC`.
+pub const PROFILE_ENTRY: u8 = 6;
+pub const PROFILE_SLOT: u8 = 0xFC;
+
+/// An app profile's trackball, shaped as a layer's, as its profile entries `[0xFC, 6, part, field, value (big-endian),
+/// 0, 0]`: only the fields it sets, since the keyboard clears the profile's to unset on each push.
+pub fn profile_entries(trackball: &Value) -> Result<Vec<[u8; 8]>, String> {
+    let values = fields(trackball)?;
+    Ok(values
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v != UNSET)
+        .map(|(i, v)| {
+            let (index, sub) = place(i);
+            [PROFILE_SLOT, PROFILE_ENTRY, index, sub, (v >> 8) as u8, *v as u8, 0, 0]
+        })
+        .collect())
+}
+
+/// A field's number as its part (0 right, 1 left, 2 the automouse) and its field within it.
+fn place(i: usize) -> (u8, u8) {
+    let (index, sub) = if i < 2 * BALL_STRIDE { (i / BALL_STRIDE, i % BALL_STRIDE) } else { (2, i - 2 * BALL_STRIDE) };
+    (index as u8, sub as u8)
+}
+
 /// A layer's trackball as its entries, `[layer, 13, part, field, value (big-endian)]`.
 pub fn entries(layer: u8, trackball: &Value) -> Result<Vec<[u8; 6]>, String> {
     let values = fields(trackball)?;
@@ -70,8 +95,8 @@ pub fn entries(layer: u8, trackball: &Value) -> Result<Vec<[u8; 6]>, String> {
         .iter()
         .enumerate()
         .map(|(i, v)| {
-            let (index, sub) = if i < 2 * BALL_STRIDE { (i / BALL_STRIDE, i % BALL_STRIDE) } else { (2, i - 2 * BALL_STRIDE) };
-            [layer, KIND_TRACKBALL, index as u8, sub as u8, (v >> 8) as u8, *v as u8]
+            let (index, sub) = place(i);
+            [layer, KIND_TRACKBALL, index, sub, (v >> 8) as u8, *v as u8]
         })
         .collect())
 }
@@ -104,6 +129,17 @@ mod tests {
         let e = entries(0, &t).unwrap();
         assert_eq!(e[13], [0, 13, 2, 1, 0x04, 0xB0]); // 1200 ms, big-endian
         assert_eq!(e[7], [0, 13, 1, 1, 0, 4]); // the left ball's cpi, 4 steps of 100
+    }
+
+    #[test]
+    fn a_profile_sends_only_what_it_sets() {
+        let t = json!({"left": {"mode": "pointer", "cpi": 400}, "automouse": {"timeout": 1200}});
+        assert_eq!(
+            profile_entries(&t).unwrap(),
+            vec![[0xFC, 6, 1, 0, 0, 0, 0, 0], [0xFC, 6, 1, 1, 0, 4, 0, 0], [0xFC, 6, 2, 1, 0x04, 0xB0, 0, 0]]
+        );
+        assert!(profile_entries(&json!({})).unwrap().is_empty());
+        assert!(profile_entries(&json!({"left": {"cpi": 450}})).is_err());
     }
 
     #[test]

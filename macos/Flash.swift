@@ -996,7 +996,9 @@ final class FlashRun {
     private func afterHalf() {
         guard half == 0 else { begin(.finalCheck); return }
         let status = FirmwareStatus.read(dir: dir)
-        if !reflash, let want = build.imageCrc, status.other?.imageCrc == want {
+        // the other half isn't touched before this, so what it ran at the start still holds: the connected half, just
+        // restarted, may not have heard from it yet, and its status then has no crc for it (issue 54)
+        if !reflash, let want = build.imageCrc, status.other?.imageCrc == want || otherAtStart?.imageCrc == want {
             log("\(otherName.capitalized) already runs \(build.name)")
             begin(.finalCheck)
         } else if let problem = linkProblem(status) {

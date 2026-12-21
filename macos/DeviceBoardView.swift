@@ -66,9 +66,9 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     var openSlot: String? { didSet { needsDisplay = true } }
     /// A base layer being edited: a part was clicked, or opened from the keyboard; with its name and where it is.
     var onEdit: ((BoardTarget, String, NSRect) -> Void)? { didSet { needsDisplay = true } }
-    /// On a base layer, a click on a trackball (the silver the dpad's cap leaves showing) opens the layer's trackball
-    /// settings (Trackball.swift), given where the ball is in the view.
-    var onTrackball: ((NSRect) -> Void)?
+    /// On a base layer or an app profile, a click on a trackball (the silver the dpad's cap leaves showing) opens the layer's trackball
+    /// settings for that ball (Trackball.swift), given where the ball is in the view and whether it's the left one.
+    var onTrackball: ((NSRect, Bool) -> Void)?
     /// A base layer's parts that differ from the factory layer, marked with a dot.
     var changed: ((BoardTarget) -> Bool)? { didSet { needsDisplay = true } }
     /// Parts an upgrade of the board's template brought in (BoardMarks), marked with a diamond, and why ("the upgrade to ...").
@@ -109,6 +109,8 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     var isPedals: Bool { device.kind == "pedals" }
     // the tooltip follows the part pointed at: the parts overlap (the ring round the thumbs), so one rect each won't do
     private var hover: Int? { didSet { if hover != oldValue { rebuild() } } }
+    /// The trackball pointed at (true the left), lit round its edge as a part is.
+    private(set) var hoverBall: Bool? { didSet { if hoverBall != oldValue { rebuild() } } }
     var appMode: Bool { slotState != nil }
     /// Whether parts can be clicked: an app profile's slots, a base layer's parts while it's being edited, or the pedals'
     /// fixture, which says what a pedal does.
@@ -576,19 +578,20 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     }
 
     /// The trackball under a point on a base layer that can open it, as its square in the view; nil for none.
-    private func trackball(at point: NSPoint) -> NSRect? {
-        guard onTrackball != nil, !appMode, shown.map({ !$0.host }) == true, let g = keyboardCase, g.trackball.radius > 0 else { return nil }
+    private func trackballSide(at point: NSPoint) -> (left: Bool, rect: NSRect)? {
+        // a base layer's (not a host layer's), or an app profile's (T3)
+        guard onTrackball != nil, appMode || shown.map({ !$0.host }) == true, let g = keyboardCase, g.trackball.radius > 0 else { return nil }
         for left in [true, false] {
             let c = place(g.trackball.centre, left: left), r = g.trackball.radius * scale
-            if hypot(point.x - c.x, point.y - c.y) <= r { return NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r) }
+            if hypot(point.x - c.x, point.y - c.y) <= r { return (left, NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)) }
         }
         return nil
     }
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        if part(at: point) == nil, let ball = trackball(at: point) {
-            onTrackball?(ball)
+        if part(at: point) == nil, let ball = trackballSide(at: point) {
+            onTrackball?(ball.rect, ball.left)
             return
         }
         guard interactive, let i = part(at: point), clickable(parts[i]) else { return }
@@ -803,14 +806,16 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         hover = part(at: point)
-        let ball = hover == nil ? trackball(at: point) : nil
-        if ball != nil { toolTip = "Trackball: this layer's settings for both balls and the automouse" }
+        let ball = hover == nil ? trackballSide(at: point) : nil
+        hoverBall = ball?.left
+        if ball != nil { toolTip = "\(ball!.left ? "Left" : "Right") trackball: its settings on this \(appMode ? "profile" : "layer"), and the automouse" }
         let opens = ball != nil || (interactive && hover.map { clickable(parts[$0]) } == true)
         (opens ? NSCursor.pointingHand : NSCursor.arrow).set()
     }
 
     override func mouseExited(with event: NSEvent) {
         hover = nil
+        hoverBall = nil
         NSCursor.arrow.set()
     }
 

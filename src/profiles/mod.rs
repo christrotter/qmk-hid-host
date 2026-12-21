@@ -130,6 +130,8 @@ struct ProfileSpec {
     // the profile's own led animation, as a layer's (the firmware's led-animations.md, R3, 5.32.0): a preset's name or
     // {"preset", ...tuning, "targets"}; the presets are the board's (layers.json's, led_anims::published)
     animation: Option<serde_json::Value>,
+    // the profile's trackball, shaped as a layer's (the firmware's trackball-and-haptics.md, T3, 5.37.0)
+    trackball: Option<serde_json::Value>,
     // reserved for later iterations; accepted and ignored
     #[allow(dead_code)]
     actions: Option<serde_json::Value>,
@@ -443,6 +445,12 @@ impl Profiles {
                     None => tracing::warn!("profiles: {name}: {slot}: turn: {turn} is sides or meter; left out"),
                 }
             }
+            if let Some(t) = &spec.trackball {
+                match crate::trackball::profile_entries(t) {
+                    Ok(mut e) => entries.append(&mut e),
+                    Err(e) => tracing::warn!("profiles: {name}: trackball: {e}; left out"),
+                }
+            }
             entries.sort_by_key(|e| e[0]); // HashMap order is random; keep pushes repeatable
             if entries.len() > 255 {
                 tracing::warn!("profiles: {name}: more than 255 entries; skipped");
@@ -547,6 +555,20 @@ mod tests {
         assert!(e.contains(&[0xF4, 4, 0, 0, 0, 0, 0, 0]), "R_TOP_UPPER, only an animation");
         assert!(e.contains(&[0xE5, 4, 0, 0, 0, 0, 0, 0]), "PEDAL_R_TOE, the pedals' (1.6.0)");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_profiles_trackball_is_type_6_on_slot_0xfc() {
+        let p = load(r#"{"version": 1, "profiles": {"Figma": {"match": [{"bundleId": "f"}],
+            "trackball": {"right": {"mode": "scroll", "divisor": 4}, "automouse": {"on": false}}}}}"#);
+        assert_eq!(
+            p.profiles[0].entries,
+            vec![[0xFC, 6, 0, 0, 0, 1, 0, 0], [0xFC, 6, 0, 2, 0, 4, 0, 0], [0xFC, 6, 2, 0, 0, 0, 0, 0]]
+        );
+        // a bad one is left out, the rest of the profile kept
+        let p = load(r#"{"version": 1, "profiles": {"Figma": {"match": [{"bundleId": "f"}], "label": "FIG",
+            "trackball": {"right": {"cpi": 50}}}}}"#);
+        assert!(p.profiles[0].entries.is_empty());
     }
 
     #[test]
