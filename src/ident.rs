@@ -62,12 +62,14 @@ pub const PEDAL_LAYERS: usize = 14;
 pub const LAYER_STATE: usize = 15;
 /// demo mode, _DEMO (keyboard 5.34.0; providers/demo.rs)
 pub const DEMO: usize = 17;
+/// the app's haptic preview, _HAPTIC (keyboard 5.38.0; providers/haptic.rs)
+pub const HAPTIC: usize = 18;
 
 /// _LAYER_STATE (0x14): the keyboard's layer state, which the relay passes to the pedals
 pub const LAYER_STATE_TYPE: u8 = 0x14;
 
 // each feature's name in the log and firmware-status.json, and the keyboard firmware it first came in
-const FEATURES: [(&str, &str); 18] = [
+const FEATURES: [(&str, &str); 19] = [
     ("profiles", "3.0.0"),
     ("keycodes", "3.0.0"),
     ("files", "3.4.0"),
@@ -86,6 +88,7 @@ const FEATURES: [(&str, &str); 18] = [
     ("layer-state", "5.19.0"),
     ("telemetry", "5.23.0"),
     ("demo", "5.34.0"),
+    ("haptic", "5.38.0"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,6 +169,7 @@ pub fn feature_of(data: &[u8]) -> Option<usize> {
         (LAYER_STATE_TYPE, _) => Some(PEDAL_LAYERS),
         (crate::pedal_layers::PEDAL_LAYERS_TYPE, _) => Some(PEDAL_LAYERS),
         (crate::providers::demo::DEMO_TYPE, _) => Some(DEMO),
+        (crate::haptics::HAPTIC_TYPE, _) => Some(HAPTIC),
         _ => None,
     }
 }

@@ -59,6 +59,9 @@ pub const TURN_PARTS: [&str; 1] = ["encoderTurns"];
 /// The pedals' led animations (R6, pedals 1.6.0): shaped as `pedalLeds`, cells as `ledAnims`'. The last of a layer's
 /// parts; optional. The pedals' layer block carries them (pedal_layers.rs), never the keyboard's layers.bin.
 pub const PEDAL_ANIM_PARTS: [&str; 1] = ["pedalAnims"];
+/// Each key's and encoder turn's own haptic (the firmware's trackball-and-haptics.md, T2, 5.38.0; haptics.rs):
+/// `haptics` shaped as `keys`, `encoderHaptics` as `encoders`. After the pedals' animations; optional, not filled in.
+pub const HAPTIC_PARTS: [&str; 2] = crate::haptics::PARTS;
 
 // the parts a layer may leave out, with no cells then
 fn optional_part(part: &str) -> bool {
@@ -67,6 +70,7 @@ fn optional_part(part: &str) -> bool {
         || ANIM_PARTS.contains(&part)
         || TURN_PARTS.contains(&part)
         || PEDAL_ANIM_PARTS.contains(&part)
+        || HAPTIC_PARTS.contains(&part)
 }
 
 /// A layer's own fields, as an app profile has them (firmware 5.20.0): `label`, its name on the keyboard's screens, and
@@ -74,8 +78,9 @@ fn optional_part(part: &str) -> bool {
 /// absent; a host layer (`_APP`) has them too. Their cells are `layer.label` and `layer.colour`. And `animation`, the
 /// layer's own led animation (the firmware's led-animations.md, R2, 5.31.0: a preset's name or `{"preset", ...tuning,
 /// "targets"}`; led_anims.rs), not on a host layer yet: cell `layer.animation`. And `trackball`, the layer's trackball
-/// settings (the firmware's trackball-and-haptics.md, T1, 5.36.0; trackball.rs), one cell `layer.trackball`.
-pub const LAYER_FIELDS: [&str; 4] = ["label", "colour", "animation", "trackball"];
+/// settings (the firmware's trackball-and-haptics.md, T1, 5.36.0; trackball.rs), one cell `layer.trackball`. And
+/// `haptic`, the layer's haptics (T2, 5.38.0; haptics.rs), one cell `layer.haptic`.
+pub const LAYER_FIELDS: [&str; 5] = ["label", "colour", "animation", "trackball", "haptic"];
 /// A layer's own animation's field.
 pub const LAYER_ANIMATION: &str = "animation";
 
@@ -121,7 +126,7 @@ pub fn is_layer_field(cell: &str) -> bool {
 }
 
 // a layer's parts in layers.json's order (gen-layers.py's canonical_json), each with its rows' lengths
-fn parts() -> [(&'static str, Vec<usize>); 13] {
+fn parts() -> [(&'static str, Vec<usize>); 15] {
     [
         ("keys", KEY_ROWS.to_vec()),
         ("leds", LED_ROWS.to_vec()),
@@ -136,6 +141,8 @@ fn parts() -> [(&'static str, Vec<usize>); 13] {
         ("encoderAnims", vec![ENCODERS]),
         ("encoderTurns", vec![ENCODERS]),
         ("pedalAnims", vec![PEDALS_PER_FOOT; PEDAL_FEET]),
+        ("haptics", KEY_ROWS.to_vec()),
+        ("encoderHaptics", vec![2; ENCODERS]),
     ]
 }
 
@@ -799,6 +806,41 @@ mod tests {
             "one line, keys sorted"
         );
         let tmp = std::env::temp_dir().join(format!("qmk-trackball-format-{}.json", std::process::id()));
+        std::fs::write(&tmp, &text).unwrap();
+        let gen = path.with_file_name("gen-layers.py");
+        let ran = std::process::Command::new("python3").arg(&gen).arg("--format-board").arg(&tmp).output();
+        let after = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let Ok(ran) = ran else { return };
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert_eq!(after, text);
+    }
+
+    // a layer's haptics (the firmware's trackball-and-haptics.md, T2): the field one line after trackball, the parts
+    // after the pedals' animations, a cell's object on its row with its keys sorted, as gen-layers.py's --format-board
+    // writes them, and gen-layers.py's checks take them (skipped on a Mac without the repo)
+    #[test]
+    fn haptics_format_as_gen_layers() {
+        let path = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO).join(REPO_LAYERS);
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        let d: Value = serde_json::from_slice(&bytes).unwrap();
+        let set = BTreeMap::from([
+            ("_NAV.haptic".to_string(), json!({"when": "both", "keys": "SOFT_BUMP_60"})),
+            ("_NAV.haptics.1.2".to_string(), json!("OFF")),
+            ("_NAV.haptics.6.0".to_string(), json!({"when": "release", "effect": "STRONG_CLICK_100"})),
+            ("_NAV.encoderHaptics.2.0".to_string(), json!("SHARP_CLICK_30")),
+        ]);
+        let (d, missed) = with_cells(&d, &set);
+        assert!(missed.is_empty(), "{missed:?}");
+        let text = String::from_utf8(format(&d)).unwrap();
+        assert!(text.contains("\"haptic\": {\"keys\": \"SOFT_BUMP_60\", \"when\": \"both\"}"), "one line, keys sorted");
+        assert!(text.contains("[{\"effect\": \"STRONG_CLICK_100\", \"when\": \"release\"}, \"___t___\""), "a cell's object on its row");
+        // a part filled in is all ___t___ where nothing was set
+        let cells = cells(&d);
+        assert_eq!(cells.get("_NAV.haptics.0.0"), Some(&json!("___t___")));
+        assert_eq!(cells.get("_NAV.encoderHaptics.2.1"), Some(&json!("___t___")));
+        assert!(!cells.contains_key("_QWERTY.haptics.0.0"), "not filled in where a layer has none");
+        let tmp = std::env::temp_dir().join(format!("qmk-haptics-format-{}.json", std::process::id()));
         std::fs::write(&tmp, &text).unwrap();
         let gen = path.with_file_name("gen-layers.py");
         let ran = std::process::Command::new("python3").arg(&gen).arg("--format-board").arg(&tmp).output();

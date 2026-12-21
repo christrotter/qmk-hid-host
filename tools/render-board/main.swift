@@ -209,6 +209,45 @@ func render(fixtures: URL, out: URL) {
                     to: out.appendingPathComponent("trackball-\(name)-\(suffix)"))
                 count += 1
             }
+            // haptics (T2): NAV with its own haptic on a few keys, a dpad button and an encoder's turn, for the squiggles
+            var haptic = nav
+            haptic.haptics[0] = HapticCell(effect: "SOFT_BUMP_60")
+            haptic.haptics[15] = HapticCell(effect: "OFF")
+            haptic.haptics[30] = HapticCell(when: "release")
+            haptic.haptics[66] = HapticCell(effect: "DOUBLE_CLICK_100", when: "both")
+            haptic.encoderHaptics[2][1] = HapticCell(effect: "SHARP_TICK_1_100")
+            haptic.encoderHaptics[4][0] = HapticCell(effect: "OFF")
+            let hapticBoard = DeviceBoardView(device: Devices.keyboard)
+            hapticBoard.colours = colours
+            hapticBoard.below = bottom
+            hapticBoard.shown = haptic
+            png(hapticBoard, size: boardSize, appearance: appearance, to: out.appendingPathComponent("board-base-haptics-\(suffix)"))
+            // the layer's popover: keys a soft bump, the rings off, keys on release
+            let layerHaptic = LayerHapticEditor()
+            var lh = LayerHaptic()
+            lh.effects["keys"] = "SOFT_BUMP_100"
+            lh.effects["ring"] = "OFF"
+            lh.when = "release"
+            layerHaptic.show(lh, layer: "NAV", editable: true)
+            png(layerHaptic.view, size: NSSize(width: 460, height: 260), appearance: appearance, to: out.appendingPathComponent("haptic-layer-\(suffix)"))
+            // the key editor's section, a key's (with its when) and an encoder turn's
+            let controls = HapticControls()
+            controls.show(KeyEditorHaptic(cell: HapticCell(effect: "SHARP_CLICK_60", when: "both"), inherited: "", inheritedWhen: "this layer's, release",
+                                          hasWhen: true, half: 0))
+            png(controls.view, size: NSSize(width: 500, height: 80), appearance: appearance, to: out.appendingPathComponent("haptic-key-\(suffix)"))
+            controls.show(KeyEditorHaptic(cell: HapticCell(), inherited: "this layer's: soft bump, 100%", inheritedWhen: "", hasWhen: false, half: 1))
+            png(controls.view, size: NSSize(width: 500, height: 80), appearance: appearance, to: out.appendingPathComponent("haptic-encoder-\(suffix)"))
+            // the effect list as the picker shows it, nothing typed
+            let entry = KeycodeEntry()
+            entry.docs = ("QMK's haptic effects", "https://docs.qmk.fm/features/haptic_feedback")
+            entry.candidates = Haptics.candidates(transparentTip: "this layer's: soft bump, 100%")
+            entry.current = "SHARP_CLICK_60"
+            entry.placeholder = "Search the effects: click, bump, buzz…"
+            entry.clear()
+            entry.refresh()
+            entry.view.widthAnchor.constraint(equalToConstant: 380).isActive = true
+            png(entry.view, size: NSSize(width: 400, height: 260), appearance: appearance, to: out.appendingPathComponent("haptic-effects-\(suffix)"))
+            count += 5
         }
     }
     print("rendered \(count) images to \(out.path)")

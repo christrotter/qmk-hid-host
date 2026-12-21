@@ -14,7 +14,8 @@ import AppKit
 /// 2 QMK permissive; the two times 2 bytes little-endian, ms + 1, 0 the `config.h` default. A CPI is one byte of sensor
 /// steps (`arcboard_mk22.c`'s `cpi_load`: the PMW3360's 100 CPI, 1 to 120), anything else the `config.h` default. An
 /// effect is one byte per device in `enum haptic_device`'s order (ring, upper top, lower top, keys), the effect + 1
-/// (`haptics.c`), 0 or past the library the default.
+/// (`haptics.c`), 0 or past the library the default. `haptic_when` (firmware 5.38.0, T2; optional, so older firmware
+/// still has the rest): when keys buzz past the bottom layer, 0 press (config.h's default), 1 both, 2 release, + 1.
 final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
     static let termRange = 50...1_000, termDefault = 225
     static let oneShotRange = 250...10_000, oneShotDefault = 2_000
@@ -27,6 +28,7 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
     /// `haptic_effect`'s bytes, by `enum haptic_device`.
     enum Device: Int, CaseIterable { case ring, topUpper, topLower, keys }
     static let fieldNames = ["hold_mode", "tapping_term", "oneshot_timeout", "haptic_effect"] + cpiFields
+    static let whenField = "haptic_when"
 
     let holdMode = ThemedSegmentedControl(labels: ["Vial", "QMK permissive"], trackingMode: .selectOne, target: nil, action: nil)
     let term = NSTextField()
@@ -40,6 +42,8 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
     }
     /// By `Device`.
     let effects = Device.allCases.map { _ in ThemedPopUpButton() }
+    /// When keys buzz, by `Haptics.whens`.
+    let hapticWhen = ThemedSegmentedControl(labels: ["Press", "Press and release", "Release"], trackingMode: .selectOne, target: nil, action: nil)
     let explain = NSTextField(wrappingLabelWithString: "")
     let status = spacerLabel()
     let revert = ThemedButton(title: "Revert", target: nil, action: nil)
@@ -56,6 +60,8 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
         var cpi: [Int?]
         /// By `Device`, the effect's number.
         var effects: [Int?]
+        /// When keys buzz (0 press, 1 both, 2 release); nil from firmware older than 5.38.0.
+        var when: Int?
     }
 
     private enum Phase {
@@ -107,6 +113,10 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
                                                "each step of the lower top encoders", "each key press, and combos"][device.rawValue]
                 + ". The config screen's HAPTIC tab changes the same setting, with its short names"
         }
+        hapticWhen.target = self
+        hapticWhen.action = #selector(changed)
+        hapticWhen.toolTip = "When keys buzz: as they go down, as they come up, or both. A layer or key with its own (the Keyboard tab) "
+            + "beats this. Firmware 5.38.0 and later"
         explain.stringValue = "Kept on the keyboard, in the half on the cable (which uses them), and read when it starts: "
             + "writing them restarts the keyboard, a few seconds without typing. The other half takes the trackball speeds and "
             + "buzzes from it, but keeps its own tap settings until the cable moves to it."
@@ -176,7 +186,7 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
     /// The keyboard's settings from firmware-status.json, and the form from them unless it has edits.
     func refresh() {
         let s = FirmwareStatus.read(dir: dir)
-        fields = Dictionary(s.fields.filter { Self.fieldNames.contains($0.name) }.map { ($0.name, $0) },
+        fields = Dictionary(s.fields.filter { Self.fieldNames.contains($0.name) || $0.name == Self.whenField }.map { ($0.name, $0) },
                             uniquingKeysWith: { a, _ in a })
         side = s.this?.side
         let before = keyboard
@@ -191,7 +201,7 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
             unavailable = "The keyboard's firmware is older than 5.12.0, which can't have its settings read or written."
         } else if s.keyboard != "ok" || s.settings == nil {
             unavailable = s.settingsError.map { "The keyboard's settings couldn't be read: \($0)" } ?? "Reading the keyboard's settings…"
-        } else if fields.count < Self.fieldNames.count {
+        } else if !Self.fieldNames.allSatisfy({ fields[$0] != nil }) {
             unavailable = "The keyboard's firmware doesn't list all of these settings: they're in 5.27.0 and later."
         } else if let settings = s.settings, let v = decode(settings) {
             unavailable = nil
@@ -227,8 +237,10 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
             let stored = Int(b[0]) | Int(b[1]) << 8
             return stored == 0 ? nil : min(max(stored - 1, range.lowerBound), range.upperBound) // as the firmware clamps it
         }
+        // as haptics_post_init: 0 or past the three the default, press
+        let when = bytes(Self.whenField).flatMap(\.first).map { (1...3).contains($0) ? Int($0) - 1 : 0 }
         return Values(holdMode: mode.first == 2 ? 2 : 1, term: ms(t, Self.termRange), oneShot: ms(o, Self.oneShotRange), cpi: cpi,
-                      effects: effects)
+                      effects: effects, when: when)
     }
 
     private func show(_ v: Values) {
@@ -237,12 +249,14 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
         oneShot.stringValue = v.oneShot.map(String.init) ?? ""
         for (field, value) in zip(cpi, v.cpi) { field.stringValue = value.map(String.init) ?? "" }
         for (popup, value) in zip(effects, v.effects) { popup.selectItem(withTag: value ?? -1) }
+        hapticWhen.selectedSegment = v.when ?? 0
     }
 
     private func values() -> Values {
         let n = { (f: NSTextField) in Int(f.stringValue.trimmingCharacters(in: .whitespaces)) }
         return Values(holdMode: holdMode.selectedSegment == 1 ? 2 : 1, term: n(term), oneShot: n(oneShot), cpi: cpi.map(n),
-                      effects: effects.map { $0.selectedTag() < 0 ? nil : $0.selectedTag() })
+                      effects: effects.map { $0.selectedTag() < 0 ? nil : $0.selectedTag() },
+                      when: keyboard?.when == nil ? nil : max(0, hapticWhen.selectedSegment))
     }
 
     private func problem() -> String? {
@@ -284,6 +298,9 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
                 let stored = v.effects[device.rawValue].map { $0 + 1 } ?? 0
                 writes.append(["offset": f.offset + device.rawValue, "hex": String(format: "%02x", stored)])
             }
+        }
+        if v.when != keyboard.when, let when = v.when, let f = fields[Self.whenField] {
+            writes.append(["offset": f.offset, "hex": String(format: "%02x", when + 1)])
         }
         guard !writes.isEmpty else { return }
         let id = FirmwareRequest.send(dir: dir, action: "write-settings", side: side, extra: ["writes": writes, "then_reboot": true])
@@ -352,6 +369,8 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
         }
         let available = keyboard != nil && !busy
         for c in [holdMode, term, oneShot] + cpi + effects as [NSControl] { c.isEnabled = available }
+        hapticWhen.isEnabled = available && keyboard?.when != nil
+        if keyboard != nil, keyboard?.when == nil { hapticWhen.toolTip = "The keyboard's firmware is older than 5.38.0, which buzzes on press only" }
         let dirty = isDirty, problem = self.problem()
         write.isEnabled = available && dirty && problem == nil
         write.wantsAttention = write.isEnabled

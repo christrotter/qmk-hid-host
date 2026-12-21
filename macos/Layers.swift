@@ -150,6 +150,12 @@ struct BaseLayer: Equatable {
     /// The layer's trackball settings (the firmware's trackball-and-haptics.md, T1; firmware 5.36.0): layers.json's
     /// optional `trackball`, each field left out falling through (Trackball.swift).
     var trackball = LayerTrackball()
+    /// Haptics (the firmware's trackball-and-haptics.md, T2; firmware 5.38.0): the layer's own `haptic` (each device's
+    /// effect and when keys buzz), each key's (`haptics`, keys' order) and each encoder turn's (`encoderHaptics`,
+    /// [ccw, cw] in encoders' order); all optional in layers.json, each left out falling through (Haptics.swift).
+    var haptic = LayerHaptic()
+    var haptics: [HapticCell] = Array(repeating: HapticCell(), count: BaseLayers.keyCount)
+    var encoderHaptics: [[HapticCell]] = Array(repeating: [HapticCell(), HapticCell()], count: BaseLayers.encoderCount)
 
     var title: String { name.hasPrefix("_") ? String(name.dropFirst()) : name }
     /// What the keyboard's screens show for it.
@@ -344,6 +350,7 @@ final class BaseLayers {
         let fields = (a.label != b.label ? ["\(a.name).label"] : []) + (a.colour != b.colour ? ["\(a.name).colour"] : [])
             + (a.animation != b.animation ? ["\(a.name).animation"] : [])
             + (a.trackball != b.trackball ? ["\(a.name).trackball"] : [])
+            + (a.haptic != b.haptic ? ["\(a.name).haptic"] : [])
         guard !a.host, !b.host else { return fields }
         let pedals = (0..<pedalCount).flatMap { i -> [String] in
             let at = "\(i / 4).\(i % 4)"
@@ -356,7 +363,9 @@ final class BaseLayers {
             + (0..<dpadCount).filter { a.dpadAnims[$0] != b.dpadAnims[$0] }.map { cell(a.name, "dpadAnims", $0, rows: [4, 4]) }
             + (0..<encoderCount).filter { a.encoderAnims[$0] != b.encoderAnims[$0] }.map { "\(a.name).encoderAnims.0.\($0)" }
             + (0..<encoderCount).filter { a.encoderTurns[$0] != b.encoderTurns[$0] }.map { "\(a.name).encoderTurns.0.\($0)" }
-        return fields + cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals + panel + anims
+        let haptics = (0..<keyCount).filter { a.haptics[$0] != b.haptics[$0] }.map { cell(a.name, "haptics", $0, rows: keyRows) }
+            + (0..<encoderCount).flatMap { e in (0..<2).filter { a.encoderHaptics[e][$0] != b.encoderHaptics[e][$0] }.map { "\(a.name).encoderHaptics.\(e).\($0)" } }
+        return fields + cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals + panel + anims + haptics
     }
 
     private var overlayCells: [String: Any] { overlay["cells"] as? [String: Any] ?? [:] }
@@ -425,11 +434,12 @@ final class BaseLayers {
         return { target in
             let names: [String]
             switch target {
-            case .key(let index, let led): names = [cell("keys", index)] + (led.map { [cell("leds", $0), cell("ledAnims", $0)] } ?? [])
-            case .dpad(let index, let led): names = [cell("keys", index)] + (led.map { [cell("dpad", $0), cell("dpadAnims", $0)] } ?? [])
+            case .key(let index, let led): names = [cell("keys", index), cell("haptics", index)] + (led.map { [cell("leds", $0), cell("ledAnims", $0)] } ?? [])
+            case .dpad(let index, let led): names = [cell("keys", index), cell("haptics", index)] + (led.map { [cell("dpad", $0), cell("dpadAnims", $0)] } ?? [])
             case .encoder(let e):
                 names = (0..<2).map { "\(layer).encoders.\(e).\($0)" } + (0..<3).map { "\(layer).encoderLeds.\(e).\($0)" }
                     + ["\(layer).encoderAnims.0.\(e)", "\(layer).encoderTurns.0.\(e)"]
+                    + (0..<2).map { "\(layer).encoderHaptics.\(e).\($0)" }
             case .pedal(let i): names = [cell("pedalKeys", i), cell("pedalLeds", i), cell("pedalAnims", i)]
             case .panel(let i): names = [cell("panelLeds", i)]
             }
@@ -443,14 +453,15 @@ final class BaseLayers {
             guard let factory else { return false }
             switch target {
             case .key(let index, let led):
-                return layer.keys[index] != factory.keys[index]
+                return layer.keys[index] != factory.keys[index] || layer.haptics[index] != factory.haptics[index]
                     || led.map { layer.leds[$0] != factory.leds[$0] || layer.ledAnims[$0] != factory.ledAnims[$0] } == true
             case .dpad(let index, let led):
-                return layer.keys[index] != factory.keys[index]
+                return layer.keys[index] != factory.keys[index] || layer.haptics[index] != factory.haptics[index]
                     || led.map { layer.dpad[$0] != factory.dpad[$0] || layer.dpadAnims[$0] != factory.dpadAnims[$0] } == true
             case .encoder(let e):
                 return layer.encoders[e] != factory.encoders[e] || layer.encoderLeds[e] != factory.encoderLeds[e]
                     || layer.encoderAnims[e] != factory.encoderAnims[e] || layer.encoderTurns[e] != factory.encoderTurns[e]
+                    || layer.encoderHaptics[e] != factory.encoderHaptics[e]
             case .pedal(let i):
                 return layer.pedalKeys[i] != factory.pedalKeys[i] || layer.pedalLeds[i] != factory.pedalLeds[i]
                     || layer.pedalAnims[i] != factory.pedalAnims[i]
@@ -496,6 +507,7 @@ final class BaseLayers {
                 guard !layer.host else { continue }
                 list[i]["animation"] = layer.animation == "___t___" ? nil : Self.animJSON(layer.animation)
                 list[i]["trackball"] = layer.trackball.json
+                list[i]["haptic"] = layer.haptic.json
                 list[i]["keys"] = LayerFile.rows(layer.keys, Self.keyRows)
                 let json = { (cells: [String]) in cells.map(Self.ledJSON) }
                 list[i]["leds"] = LayerFile.rows(layer.leds, Self.ledRows).map(json)
@@ -532,6 +544,13 @@ final class BaseLayers {
                 }
                 if list[i]["pedalAnims"] != nil || layer.pedalAnims.contains(where: { $0 != "___t___" }) {
                     list[i]["pedalAnims"] = LayerFile.rows(layer.pedalAnims, [4, 4]).map(anim)
+                }
+                // and the haptics
+                if list[i]["haptics"] != nil || layer.haptics.contains(where: { !$0.isTransparent }) {
+                    list[i]["haptics"] = LayerFile.rows(layer.haptics, Self.keyRows).map { $0.map(\.json) }
+                }
+                if list[i]["encoderHaptics"] != nil || layer.encoderHaptics.joined().contains(where: { !$0.isTransparent }) {
+                    list[i]["encoderHaptics"] = layer.encoderHaptics.map { $0.map(\.json) }
                 }
             }
             root["layers"] = list
@@ -691,6 +710,18 @@ final class BaseLayers {
             if let a = try anims("ledAnims", ledCount) { out.ledAnims = a }
             if let a = layer["animation"].flatMap(animCell) { out.animation = a }
             out.trackball = LayerTrackball(json: layer["trackball"])
+            out.haptic = LayerHaptic(json: layer["haptic"])
+            if let rows = layer["haptics"] as? [[Any]] {
+                let cells = rows.joined().map(HapticCell.init(json:))
+                guard cells.count == keyCount else { throw BadFile(errorDescription: "\(name): haptics should have \(keyCount) cells") }
+                out.haptics = cells
+            }
+            if let rows = layer["encoderHaptics"] as? [[Any]] {
+                guard rows.count == encoderCount, rows.allSatisfy({ $0.count == 2 }) else {
+                    throw BadFile(errorDescription: "\(name): encoderHaptics should be \(encoderCount) [ccw, cw] pairs")
+                }
+                out.encoderHaptics = rows.map { $0.map(HapticCell.init(json:)) }
+            }
             if let a = try anims("dpadAnims", dpadCount) { out.dpadAnims = a }
             if let a = try anims("encoderAnims", encoderCount) { out.encoderAnims = a }
             if let a = try anims("pedalAnims", pedalCount) { out.pedalAnims = a }

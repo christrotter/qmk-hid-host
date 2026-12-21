@@ -231,6 +231,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     // on the board opens, that ball's
     private let trackballEditor = TrackballEditor()
     private var trackballPopover: NSPopover?
+    private let hapticEditor = LayerHapticEditor()
+    private var hapticPopover: NSPopover?
+    private lazy var layerHapticButton = ThemedButton(title: "Haptics…", target: self, action: #selector(openLayerHaptics(_:)))
     private var trackballLeft = false
     private var layerFieldLabels: [NSTextField] = []
     private let layerSave = ThemedButton(title: "Save Layers", target: nil, action: nil)
@@ -673,10 +676,11 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             let colour = LayerColour(json: self.layerColour.value)
             self.editLayer(layer.name, "Change Layer Colour") { $0.colour = colour }
         }
-        for v in [label("Display label:"), layerLabelField, label("Layer name:"), layerNameValue, label("Layer colour:"), layerColour.popup] {
+        for v in [label("Display label:"), layerLabelField, label("Layer name:"), layerNameValue, label("Layer colour:"), layerColour.popup, layerHapticButton] {
             layerFields.addArrangedSubview(v)
         }
         layerFields.setCustomSpacing(20, after: layerLabelField)
+        layerFields.setCustomSpacing(20, after: layerColour.popup)
         layerFields.setCustomSpacing(20, after: layerNameValue)
         layerFields.alignment = .firstBaseline
         layerFields.spacing = 8
@@ -708,6 +712,27 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             guard let self, let layer = self.shownBaseLayer else { return }
             self.editLayer(layer.name, action) { $0.trackball = value }
         }
+        hapticEditor.onChange = { [weak self] value, action in
+            guard let self, let layer = self.shownBaseLayer else { return }
+            self.editLayer(layer.name, action) { $0.haptic = value }
+        }
+    }
+
+    /// The layer's own haptics (T2): a popover from the Haptics button in the top fields.
+    @objc private func openLayerHaptics(_ sender: NSButton) {
+        guard let layer = shownBaseLayer else { return }
+        if let why = cantEditLayers { sayLayers(why, problem: true) }
+        hapticPopover?.close()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = hapticEditor
+        hapticPopover = popover
+        showHapticEditor(layer)
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    private func showHapticEditor(_ layer: BaseLayer) {
+        hapticEditor.show(layer.haptic, layer: layer.title, editable: cantEditLayers == nil && layers.source == .layerFile)
     }
 
     /// The trackball popover for the base layer showing, the ball clicked on the board.
@@ -768,7 +793,9 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerNameValue.stringValue = layer.name
         layerColour.value = layer.colour?.json
         let why = layers.source == .layerFile ? cantEditLayers : "The keyboard's firmware is older than 5.18.0, so its layers are an overlay, which has no label or colour"
-        for control in [layerLabelField, layerColour.popup] as [NSControl] {
+        layerHapticButton.toolTip = layer.haptic.summary.map { "This layer's haptics: \($0)" }
+            ?? "This layer's haptics: none of its own, so the layers below's, else the keyboard's own (Settings)"
+        for control in [layerLabelField, layerColour.popup, layerHapticButton] as [NSControl] {
             control.isEnabled = why == nil
         }
         let presets = layers.animationPresets
@@ -786,6 +813,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerAnimRow.isHidden = layers.source != .layerFile
         // an undo, a Use Default or another layer: the open popover follows
         if trackballPopover?.isShown == true { showTrackballEditor(layer) }
+        if hapticPopover?.isShown == true { showHapticEditor(layer) }
         layerFields.toolTip = why
     }
 

@@ -237,6 +237,7 @@ final class SettingsWindow: NSObject, TabPage {
             [label("Left trackball"), cpiRows[1]],
             [label("Drag-scroll"), cpiRows[2]],
             [label("Buzz: keys"), k.effects[KeyboardSettingsForm.Device.keys.rawValue]],
+            [label("Keys buzz on"), k.hapticWhen],
             [label("Buzz: ring encoders"), k.effects[KeyboardSettingsForm.Device.ring.rawValue]],
             [label("Buzz: upper encoders"), k.effects[KeyboardSettingsForm.Device.topUpper.rawValue]],
             [label("Buzz: lower encoders"), k.effects[KeyboardSettingsForm.Device.topLower.rawValue]],

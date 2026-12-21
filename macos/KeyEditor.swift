@@ -75,6 +75,10 @@ protocol KeyEditorSource: AnyObject {
     func editorSetAnim(preset: String?, tuning: [String: Any], led: Int)
     /// An encoder's turn style (KeyEditorAnim.turn).
     func editorSetTurn(_ turn: String)
+    /// A cell's haptic (Haptics.swift): nil where it has none, which hides the section; the default, for an app
+    /// profile's slot until T3.
+    func editorHaptic(cell: Int) -> KeyEditorHaptic?
+    func editorSetHaptic(_ haptic: HapticCell, cell: Int)
 }
 
 final class KeyEditor: NSObject, NSPopoverDelegate {
@@ -101,6 +105,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
     private let swatches = SwatchGrid()
     private let accessoryHolder = NSStackView()
     private let animation = AnimationControls()
+    private let haptic = HapticControls()
     private var built = false
     private var cell = 0, led = 0
     private var keyMonitor: Any?
@@ -196,6 +201,11 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
             self.source?.editorSetAnim(preset: preset, tuning: tuning, led: self.led)
             self.reload()
         }
+        haptic.onChange = { [weak self] value in
+            guard let self else { return }
+            self.source?.editorSetHaptic(value, cell: self.cell)
+            self.reload()
+        }
         animation.onTurn = { [weak self] turn in
             self?.source?.editorSetTurn(turn)
             self?.reload()
@@ -218,7 +228,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         stack.alignment = .leading
         stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
-        for v in [header, warningsField, cellControl, search.view, ledTitle, ledControl, swatches, animation.view, accessoryHolder] as [NSView] {
+        for v in [header, warningsField, cellControl, search.view, haptic.view, ledTitle, ledControl, swatches, animation.view, accessoryHolder] as [NSView] {
             stack.addArrangedSubview(v)
         }
         stack.setCustomSpacing(14, after: search.view)
@@ -249,6 +259,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         titleField.font = Theme.heading
         for f in [shownField, linesField, warningsField, factoryField, ledTitle] { f.font = Theme.label }
         animation.restyle()
+        haptic.restyle()
         shownField.textColor = Theme.text
         linesField.textColor = Theme.secondaryText
         factoryField.textColor = Theme.secondaryText
@@ -313,6 +324,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         recordButton.state = isRecording ? .on : .off
         search.view.isHidden = cells.isEmpty
         search.refresh()
+        haptic.show(cells.isEmpty ? nil : source.editorHaptic(cell: cell))
 
         let hasLeds = !leds.isEmpty
         ledTitle.isHidden = !hasLeds
@@ -730,6 +742,8 @@ final class KeycodeEntry: NSViewController, NSTextFieldDelegate, NSTableViewData
     var done: ((String) -> Void)?
     var accessories: [NSView] = [] // after the field: Record, Transparent
     var placeholder = "" { didSet { field.placeholderString = placeholder } }
+    var docs = ("QMK's keycode list", "https://docs.qmk.fm/keycodes") // the link under the list
+    var onHighlight: ((String) -> Void)? // ↑ or ↓ moved onto a candidate (the haptic list plays it)
     private let table = NSTableView()
     private enum Line {
         case heading(String)
@@ -765,7 +779,7 @@ final class KeycodeEntry: NSViewController, NSTextFieldDelegate, NSTableViewData
         let row = NSStackView(views: [field] + accessories)
         row.spacing = 6
         field.setContentHuggingPriority(.init(1), for: .horizontal)
-        let link = ThemedButton(title: "QMK's keycode list", target: self, action: #selector(openDocs))
+        let link = ThemedButton(title: docs.0, target: self, action: #selector(openDocs))
         link.bezelStyle = .inline
         let foot = NSStackView(views: [message, link])
         foot.alignment = .firstBaseline
@@ -863,6 +877,7 @@ final class KeycodeEntry: NSViewController, NSTextFieldDelegate, NSTableViewData
         guard isItem(row) else { return true }
         table.selectRowIndexes([row], byExtendingSelection: false)
         table.scrollRowToVisible(row)
+        if case .item(let c) = lines[row] { onHighlight?(c.keycode) }
         return true
     }
 
@@ -947,7 +962,7 @@ final class KeycodeEntry: NSViewController, NSTextFieldDelegate, NSTableViewData
     }
 
     @objc private func openDocs() {
-        if let url = URL(string: "https://docs.qmk.fm/keycodes") { NSWorkspace.shared.open(url) }
+        if let url = URL(string: docs.1) { NSWorkspace.shared.open(url) }
     }
 }
 

@@ -312,6 +312,37 @@ extension DeviceBoardView {
         NSGraphicsContext.restoreGraphicsState()
     }
 
+    /// A squiggle along a keyboard part's bottom, a tilde with more waves: the part has a haptic of its own (T2).
+    func drawHapticMark(_ part: Part) {
+        let onCap: Bool
+        switch part.kind {
+        case .wheel, .ring, .panel: onCap = false
+        default: onCap = true
+        }
+        NSGraphicsContext.saveGraphicsState()
+        (transform(part.element, left: part.left) as NSAffineTransform).concat()
+        let e = part.element, r = 4 / scale
+        // along the bottom edge, under a two-line legend; three waves, two where the part is narrow (a wheel side on)
+        let width = min(5.5 * r, e.size.width * 0.6), amplitude = 0.5 * r, waves: CGFloat = width < 4 * r ? 2 : 3
+        let y = e.size.height / 2 - 1.1 * r, x0 = -width / 2
+        let p = NSBezierPath()
+        let steps = 36
+        for i in 0...steps {
+            let t = CGFloat(i) / CGFloat(steps)
+            let point = NSPoint(x: x0 + t * width, y: y + amplitude * sin(t * waves * 2 * .pi))
+            if i == 0 { p.move(to: point) } else { p.line(to: point) }
+        }
+        p.lineCapStyle = .round
+        p.lineJoinStyle = .round
+        Theme.line.setStroke() // an outline under it, so it reads on a lit cap and on the case
+        p.lineWidth = 3.2 / scale
+        p.stroke()
+        (onCap ? cap.accent : Theme.accent).setStroke()
+        p.lineWidth = 1.6 / scale
+        p.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     /// The upgrade mark: an orange diamond, outlined (a hollow orange square in the 8-bit looks).
     func drawDiamond(centre c: NSPoint, radius r: CGFloat, line: CGFloat) {
         let p: NSBezierPath

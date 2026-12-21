@@ -342,6 +342,21 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         }
         if dotted { drawChangedDot(part) }
         if diamond { drawMark(part) }
+        if !appMode, hapticSummary(part) != nil { drawHapticMark(part) }
+    }
+
+    /// A base layer part's own haptic in words (T2): a key's cell, or an encoder's turns; nil when it has none.
+    func hapticSummary(_ part: Part) -> String? {
+        guard let layer = shown, !layer.host else { return nil }
+        switch part.kind {
+        case .key(let index, _), .dpad(let index, _, _):
+            return index < layer.haptics.count ? layer.haptics[index].summary : nil
+        case .wheel(let e), .ring(let e):
+            guard e < layer.encoderHaptics.count else { return nil }
+            let turns = zip(["⟲", "⟳"], layer.encoderHaptics[e]).compactMap { arrow, cell in cell.summary.map { "\(arrow) \($0.lowercased())" } }
+            return turns.isEmpty ? nil : turns.joined(separator: ", ")
+        default: return nil
+        }
     }
 
     // MARK: what a part shows
@@ -550,6 +565,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
             }
         default: break
         }
+        if let haptic = hapticSummary(part) { lines.append("haptic: \(haptic)") }
         if changed?(target(part)) == true { lines.append("changed from the template") }
         if !appMode, marked?(target(part)) == true { lines.append("came in with \(markedWhy)") }
         return lines.joined(separator: "\n")

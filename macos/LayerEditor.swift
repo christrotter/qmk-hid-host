@@ -25,6 +25,8 @@ final class LayerEditController: NSObject, KeyEditorSource {
 
     private let editor = KeyEditor()
     private var current: (layer: String, target: BoardTarget, name: String)?
+    /// The half the part is on, for the haptic preview: 0 left, 1 right (by where it was clicked on the board).
+    private var half = 2
 
     var isRecording: Bool { editor.isRecording }
 
@@ -41,6 +43,7 @@ final class LayerEditController: NSObject, KeyEditorSource {
     func open(layer: String, target: BoardTarget, name: String, at rect: NSRect, of view: NSView) {
         close()
         current = (layer, target, name)
+        half = rect.midX < view.bounds.midX ? 0 : 1
         editor.show(relativeTo: rect, of: view)
     }
 
@@ -194,6 +197,9 @@ final class LayerEditController: NSObject, KeyEditorSource {
             for (i, v) in wasLeds.enumerated() where i < ledCells.count && ledCells[i] != v {
                 parts.append((wasLeds.count > 1 ? ["LED still ", "LED ⟲ ", "LED ⟳ "][i] : "LED ") + ledTitle(v).lowercased())
             }
+            if let was = haptics(base, target), let now = haptics(layer, target), was != now {
+                parts.append(was.compactMap(\.summary).first.map { "haptic \($0.lowercased())" } ?? "no haptic of its own")
+            }
             if let was = anim(base, target), let now = anim(layer, target), was != now {
                 parts.append(was == LedAnims.none ? "no animation" : "animation \(LedAnims.resolve(was, presets: animationPresets())?.preset ?? was)")
             }
@@ -344,12 +350,60 @@ final class LayerEditController: NSObject, KeyEditorSource {
         }
     }
 
+    // MARK: the haptic (the firmware's trackball-and-haptics.md, T2: a key's, or each of an encoder's turns)
+
+    private func haptics(_ layer: BaseLayer, _ target: BoardTarget) -> [HapticCell]? {
+        switch target {
+        case .key(let index, _), .dpad(let index, _): return [layer.haptics[index]]
+        case .encoder(let e): return layer.encoderHaptics[e]
+        default: return nil
+        }
+    }
+
+    /// The layer's own field a part falls through to: keys, or the encoder's kind (the keyboard's config.h: on each
+    /// half the lower top encoder, the upper, then the ring).
+    private static func hapticField(_ target: BoardTarget) -> String {
+        guard case .encoder(let e) = target else { return "keys" }
+        return ["lower", "upper", "ring"][e % 3]
+    }
+
+    func editorHaptic(cell: Int) -> KeyEditorHaptic? {
+        guard let (layerName, target, _) = current, let layer = layer(layerName), let cells = haptics(layer, target), cells.indices.contains(cell)
+        else { return nil }
+        let field = Self.hapticField(target)
+        let below = "the layers below, else the keyboard's own (Settings)"
+        let inherited = layer.haptic.effects[field].map { "this layer's: \(Haptics.title($0).lowercased())" } ?? below
+        let inheritedWhen = layer.haptic.when.flatMap { Haptics.whens.firstIndex(of: $0) }
+            .map { "this layer's, \(Haptics.whenTitles[$0].lowercased())" } ?? below + "; press if none sets it"
+        var side = half
+        if case .encoder(let e) = target { side = e < 3 ? 0 : 1 }
+        let isKey: Bool
+        if case .encoder = target { isKey = false } else { isKey = true }
+        return KeyEditorHaptic(cell: cells[cell], inherited: inherited, inheritedWhen: inheritedWhen, hasWhen: isKey, half: side)
+    }
+
+    func editorSetHaptic(_ haptic: HapticCell, cell: Int) {
+        guard let (layerName, target, name) = current else { return }
+        change(layerName, "Set \(name)'s Haptic") { l in
+            switch target {
+            case .key(let index, _), .dpad(let index, _): l.haptics[index] = haptic
+            case .encoder(let e): l.encoderHaptics[e][cell] = haptic
+            default: break
+            }
+        }
+    }
+
     /// The part's key and leds as the firmware has them, in one change.
     func editorUseFactory() {
         guard let (layerName, target, name) = current, let base = factory(layerName) else { return }
         let keys = values(base, target), ledCells = leds(base, target)
-        let anim = self.anim(base, target)
+        let anim = self.anim(base, target), haptic = haptics(base, target)
         change(layerName, "Use Default for \(name)") { l in
+            switch (target, haptic) {
+            case (.key(let index, _), let h?), (.dpad(let index, _), let h?): l.haptics[index] = h[0]
+            case (.encoder(let e), let h?): l.encoderHaptics[e] = h
+            default: break
+            }
             for (i, v) in keys.enumerated() { Self.put(key: v, row: i, target: target, in: &l) }
             for (i, v) in ledCells.enumerated() { Self.put(led: v, row: i, target: target, in: &l) }
             switch (target, anim) {

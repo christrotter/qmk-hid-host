@@ -6,14 +6,15 @@ import Foundation
 
 enum LayerFile {
     /// A layer's parts in the file's order; then the foot pedals' two (the pedals' layers-on-pedals.md), the wing
-    /// panel's leds and the led animations (the firmware's led-animations.md), optional.
+    /// panel's leds, the led animations (the firmware's led-animations.md) and the haptics (trackball-and-haptics.md,
+    /// T2), optional.
     static let parts = ["keys", "leds", "dpad", "encoders", "encoderLeds", "pedalKeys", "pedalLeds", "panelLeds",
-        "ledAnims", "dpadAnims", "encoderAnims", "encoderTurns", "pedalAnims"]
+        "ledAnims", "dpadAnims", "encoderAnims", "encoderTurns", "pedalAnims", "haptics", "encoderHaptics"]
     /// The top-level sections of named entries, after the layers in this order: the custom keycodes and the led
     /// animation presets.
     static let sections = ["keycodes", "animations"]
     /// A layer's own fields, after its name (and host), before its parts; optional, a host layer's too (firmware 5.20.0).
-    static let fields = ["label", "colour", "animation", "trackball"]
+    static let fields = ["label", "colour", "animation", "trackball", "haptic"]
 
     /// A string as Python's json.dumps writes it (ensure_ascii).
     static func pyString(_ s: String) -> String {
@@ -136,8 +137,8 @@ enum LayerFile {
     }
 
     /// A flat list of cells as rows of the given lengths.
-    static func rows(_ cells: [String], _ lengths: [Int]) -> [[String]] {
-        var out: [[String]] = []
+    static func rows<T>(_ cells: [T], _ lengths: [Int]) -> [[T]] {
+        var out: [[T]] = []
         var at = 0
         for n in lengths {
             out.append(Array(cells[at..<min(at + n, cells.count)]))

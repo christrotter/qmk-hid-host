@@ -18,6 +18,8 @@ mod providers;
 mod sync;
 mod telemetry;
 mod trackball;
+mod haptics;
+mod haptic_effects;
 
 use config::load_config;
 use keyboard::Keyboard;
@@ -123,6 +125,8 @@ fn get_providers(
         providers::flash_run::FlashRunProvider::new(host_to_device_sender.clone()),
         // demo mode from the app's Start Demo, see providers/demo.rs
         providers::demo::DemoProvider::new(host_to_device_sender.clone()),
+        // the key editor's haptic preview, see providers/haptic.rs
+        providers::haptic::HapticProvider::new(host_to_device_sender.clone()),
     ];
 }
 

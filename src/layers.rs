@@ -72,6 +72,8 @@ const LAYER_ANIMS_FROM_IDENT: u8 = 10;
 const ENCODER_ANIMS_FROM_IDENT: u8 = 11;
 // a layer's trackball settings, entry kind 13 (the firmware's trackball-and-haptics.md, T1; 5.36.0)
 const TRACKBALL_FROM_IDENT: u8 = 12;
+// haptics per layer, key and encoder turn, entry kinds 14-16 (the firmware's trackball-and-haptics.md, T2; 5.38.0)
+const HAPTICS_FROM_IDENT: u8 = 13;
 const LABEL_PAIRS: u8 = 4;
 // layers.json's shape (the firmware's gen-layers.py): LAYOUT's rows, LEDMAP's rows, 4 dpad leds per half, 6 encoders
 pub(crate) const KEY_ROWS: [usize; 7] = [12, 12, 12, 12, 10, 6, 10];
@@ -109,6 +111,8 @@ pub struct KeyboardLayers {
     pub encoder_anims: bool,
     /// a layer's trackball settings, entry kind 13 (layers byte 12, firmware 5.36.0; trackball.rs)
     pub trackball: bool,
+    /// haptics per layer, key and encoder turn, entry kinds 14-16 (layers byte 13, firmware 5.38.0; haptics.rs)
+    pub haptics: bool,
 }
 
 impl KeyboardLayers {
@@ -330,7 +334,28 @@ pub fn compile_layers(
             }
         }
     };
+    // a layer's haptics the same way (haptics.rs): with a keyboard that takes them, a layer without its field or parts
+    // has them all none, so taking one away is a live edit and the sparse format drops what both sides leave out
+    let no_haptics = |cells: &mut BTreeMap<String, Value>| {
+        if !kb.haptics {
+            return;
+        }
+        for (i, name) in kb.names.iter().enumerate() {
+            if kb.host.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            cells.entry(format!("{name}.{}", crate::haptics::FIELD)).or_insert_with(|| crate::haptics::none_value(true));
+            for (part, rows) in [(crate::haptics::KEYS_PART, KEY_ROWS.to_vec()), (crate::haptics::ENCODERS_PART, vec![2; ENCODERS])] {
+                for (r, n) in rows.iter().enumerate() {
+                    for c in 0..*n {
+                        cells.entry(format!("{name}.{part}.{r}.{c}")).or_insert_with(|| crate::haptics::none_value(false));
+                    }
+                }
+            }
+        }
+    };
     no_trackball(&mut cells);
+    no_haptics(&mut cells);
     let base = kb.behaviour_base(custom);
     let defines = crate::custom_keycodes::with_defines(&names.defines, doc, base);
     let mut errors: Vec<String> = crate::custom_keycodes::defines(doc).1;
@@ -342,6 +367,7 @@ pub fn compile_layers(
         .map(|f| {
             let mut cells = crate::layer_file::cells(f);
             no_trackball(&mut cells);
+            no_haptics(&mut cells);
             cells
         })
         .unwrap_or_default();
@@ -428,7 +454,25 @@ fn build<'a>(
     let mut fields_not_taken = 0;
     let mut panel_not_taken = 0;
     let mut trackball_not_taken = 0;
+    let mut haptics_not_taken = 0;
     for (cell, value) in cells {
+        if crate::haptics::is_cell(cell) {
+            let layer = cell.split('.').next().and_then(|l| layers.get(l)).copied();
+            let entry = match layer {
+                None => Err("the keyboard has no such layer".to_string()),
+                Some(l) if kb.host.get(l) == Some(&true) => Err("the host fills this layer; app profiles set it".to_string()),
+                Some(l) => crate::haptics::entries(l as u8, cell, value, &KEY_ROWS),
+            };
+            let none = crate::haptics::is_none(value);
+            match entry {
+                // an older keyboard would take the whole file as damaged: one line for them all
+                Ok(_) if !kb.haptics => haptics_not_taken += usize::from(!none && !quiet(cell, value)),
+                Ok(e) => entries.extend(e),
+                Err(_) if none || quiet(cell, value) => {}
+                Err(why) => errors.push(format!("{cell}: {why}")),
+            }
+            continue;
+        }
         if crate::trackball::is_cell(cell) {
             let layer = cell.split('.').next().and_then(|l| layers.get(l)).copied();
             let entry = match layer {
@@ -487,6 +531,9 @@ fn build<'a>(
     }
     if trackball_not_taken > 0 {
         errors.push(format!("{trackball_not_taken} layer trackball settings: need keyboard firmware 5.36.0 or later"));
+    }
+    if haptics_not_taken > 0 {
+        errors.push(format!("{haptics_not_taken} haptic settings: need keyboard firmware 5.38.0 or later"));
     }
     if panel_not_taken > 0 {
         errors.push(format!("{panel_not_taken} wing panel colours: need keyboard firmware 5.28.0 or later"));
@@ -670,6 +717,7 @@ impl LayersClient {
         let layer_anims = matches!(support, crate::ident::Support::Has(v) if v >= LAYER_ANIMS_FROM_IDENT);
         let encoder_anims = matches!(support, crate::ident::Support::Has(v) if v >= ENCODER_ANIMS_FROM_IDENT);
         let trackball = matches!(support, crate::ident::Support::Has(v) if v >= TRACKBALL_FROM_IDENT);
+        let haptics = matches!(support, crate::ident::Support::Has(v) if v >= HAPTICS_FROM_IDENT);
         Some(KeyboardLayers {
             layout_id: info.layout_id,
             names,
@@ -682,6 +730,7 @@ impl LayersClient {
             layer_anims,
             encoder_anims,
             trackball,
+            haptics,
         })
     }
 }
@@ -706,6 +755,8 @@ mod tests {
             encoder_anims: true,
             // the trackball's 14 entries a layer would be in every full build: its own tests turn it on
             trackball: false,
+            // and the haptics' 165 a layer: their own tests turn them on
+            haptics: false,
         }
     }
 
@@ -909,7 +960,7 @@ mod tests {
             .map(|(i, k)| (k["name"].as_str().unwrap().to_string(), 0x7E00 + i as u16)).collect();
         let layer_names: Vec<String> = names["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
         let host = names["layers"].as_array().unwrap().iter().map(|l| l["host"] == true).collect();
-        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false, panel_leds: true, anims: true, layer_anims: true, encoder_anims: true, trackball: false };
+        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false, panel_leds: true, anims: true, layer_anims: true, encoder_anims: true, trackball: false, haptics: false };
         let names = crate::layer_file::Names::parse(&names);
         let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, None);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
@@ -1021,6 +1072,79 @@ mod tests {
         let c = compile_layers(&bad, None, &names, &kb, &custom, 0, None);
         assert_eq!(c.errors.len(), 1);
         assert!(c.errors[0].starts_with("_NAV.trackball: right.cpi"), "{:?}", c.errors);
+    }
+
+    #[test]
+    fn haptics_are_kinds_14_to_16() {
+        use crate::haptics::{KIND_ENCODER_HAPTIC as ENC, KIND_KEY_HAPTIC as KEY, KIND_LAYER_HAPTIC as LAYER};
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "___t___", "values": [255, 255] } ] }));
+        let layer = |name: &str| json!({ "name": name, "keys": [], "leds": [], "dpad": [], "encoders": [] });
+        let mut nav = layer("_NAV");
+        nav["haptic"] = json!({"keys": "SOFT_BUMP_60", "when": "both"});
+        let mut keys: Vec<Vec<Value>> = KEY_ROWS.iter().map(|n| vec![json!("___t___"); *n]).collect();
+        keys[1][2] = json!("OFF");
+        nav["haptics"] = json!(keys);
+        let mut turns = vec![json!(["___t___", "___t___"]); ENCODERS];
+        turns[2] = json!(["SHARP_CLICK_30", "___t___"]);
+        nav["encoderHaptics"] = json!(turns);
+        let doc = json!({"layers": [layer("_QWERTY"), nav]});
+        let kb = KeyboardLayers { haptics: true, ..keyboard() };
+        let custom = CustomKeycodes::new();
+        let haptic = |c: &Compiled| -> Vec<[u8; 6]> { entries(c).into_iter().filter(|e| (LAYER..=ENC).contains(&e[1])).collect() };
+        let c = compile_layers(&doc, None, &names, &kb, &custom, 0, None);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        let h = haptic(&c);
+        assert_eq!(h.len(), 6 * (5 + 74 * 2 + 12), "every non-host layer, all none where it sets nothing");
+        assert!(h.iter().all(|e| e[0] != 1), "not _APP, the host's");
+        assert!(h.contains(&[4, LAYER, 3, 0, 0, 8]), "_NAV's keys soft bump 60");
+        assert!(h.contains(&[4, LAYER, 4, 0, 0, 1]), "on both");
+        assert!(h.contains(&[4, KEY, 14, 0, 0, 0]), "a key off");
+        assert!(h.contains(&[4, ENC, 2, 0, 0, 6]), "the left ring's ccw turn");
+        assert!(h.contains(&[0, KEY, 0, 0, 0xFF, 0xFF]), "_QWERTY sets nothing");
+        // against a factory file with none: only what differs
+        let factory = json!({"layers": [layer("_QWERTY"), layer("_NAV")]});
+        let c = compile_layers(&doc, Some(&factory), &names, &kb, &custom, 0, Some(1));
+        let mut h = haptic(&c);
+        h.sort();
+        assert_eq!(
+            h,
+            vec![
+                [4, LAYER, 0, 0, 0xFF, 0xFF],
+                [4, LAYER, 1, 0, 0xFF, 0xFF],
+                [4, LAYER, 2, 0, 0xFF, 0xFF],
+                [4, LAYER, 3, 0, 0, 8],
+                [4, LAYER, 4, 0, 0, 1],
+                [4, KEY, 14, 0, 0, 0],
+                [4, KEY, 14, 1, 0xFF, 0xFF],
+                [4, ENC, 2, 0, 0, 6],
+            ]
+        );
+        // the factory has them and this file took them out: they go as none, so the compiled ones don't show
+        let c = compile_layers(&factory, Some(&doc), &names, &kb, &custom, 0, Some(1));
+        let h = haptic(&c);
+        assert_eq!(h.len(), 8);
+        assert!(h.iter().all(|e| e[0] == 4 && e[4..] == [0xFF, 0xFF]));
+        // a live edit of one key sends that key; taking the part away sends its cells back to none
+        let mut changed = doc.clone();
+        changed["layers"][1]["haptics"][1][2] = json!({"effect": "OFF", "when": "release"});
+        let old = compile_layers(&doc, None, &names, &kb, &custom, 0, None);
+        let new = compile_layers(&changed, None, &names, &kb, &custom, 0, None);
+        assert_eq!(live_cells(&entries(&old), &entries(&new)), vec![[4, KEY, 14, 1, 0, 2]]);
+        let new = compile_layers(&factory, None, &names, &kb, &custom, 0, None);
+        let mut gone = live_cells(&entries(&old), &entries(&new));
+        gone.sort();
+        assert_eq!(gone.len(), 4);
+        assert!(gone.iter().all(|e| e[0] == 4 && e[4..] == [0xFF, 0xFF]));
+        // an older keyboard: one line, none sent
+        let c = compile_layers(&doc, None, &names, &keyboard(), &custom, 0, None);
+        assert!(haptic(&c).is_empty());
+        assert_eq!(c.errors, vec!["3 haptic settings: need keyboard firmware 5.38.0 or later".to_string()]);
+        // a bad one says why, and the rest still go
+        let mut bad = doc.clone();
+        bad["layers"][1]["haptics"][0][0] = json!("LOUD");
+        let c = compile_layers(&bad, None, &names, &kb, &custom, 0, None);
+        assert_eq!(c.errors.len(), 1);
+        assert!(c.errors[0].starts_with("_NAV.haptics.0.0: "), "{:?}", c.errors);
     }
 
     #[test]
