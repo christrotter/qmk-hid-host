@@ -59,3 +59,11 @@ Rank on what's known, not what's feared: a row's priority can't rest on a sympto
 | P4 | 11 | 2026-12-01 | docs | `README.md`, configuration | gives the `reconnectDelay` default as 5000; `main` uses 1000. `apiEndpoint` and `chromeTabMappings` aren't listed | confirmed | open |
 | P4 | 12 | 2026-12-01 | docs | `README.md`, provider table | lists Time, Volume and Input layout as working on macOS, but `get_providers` has them commented out. AppSense isn't listed | confirmed | open |
 | P4 | 50 | 2026-12-19 | cleanup | `src/keyboard/tests.rs` (the test folder per test), `src/profiles/mod.rs`, `src/telemetry.rs`, `src/firmware.rs`, `src/providers/flash_run.rs` | `cargo test` leaves its temp folders behind: 313 `qmk-hid-host-test-<pid>[-<test>]` folders in `$TMPDIR` on 2026-12-19 (~70 KB, every run adding more; `pipeline.sh deploy` runs the tests each time). Settings' Clear Temp Files and Logs removes them now. Fix: remove each test's folder at its end (a guard that deletes on drop, so a failing test cleans up too) | confirmed (`ls $TMPDIR`) | open |
+
+## Inbox
+
+Added with `/add-idea`, not triaged: check it, give it an ID and a priority and move it into the table above (or the firmware's or wled-pipeline's `issues.md`).
+
+| Added | Issue | Attachments |
+|---|---|---|
+| 2026-12-21 | app profiles can't set an led to off, only transparent. |  |
