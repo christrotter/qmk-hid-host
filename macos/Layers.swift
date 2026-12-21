@@ -347,25 +347,32 @@ final class BaseLayers {
 
     /// The cells of a layer that differ from another, by name.
     static func differences(_ a: BaseLayer, _ b: BaseLayer) -> [String] {
-        let fields = (a.label != b.label ? ["\(a.name).label"] : []) + (a.colour != b.colour ? ["\(a.name).colour"] : [])
-            + (a.animation != b.animation ? ["\(a.name).animation"] : [])
-            + (a.trackball != b.trackball ? ["\(a.name).trackball"] : [])
-            + (a.haptic != b.haptic ? ["\(a.name).haptic"] : [])
+        // Built up a part at a time: one long `+` chain is too much for older Swift's type checker.
+        var fields: [String] = []
+        if a.label != b.label { fields.append("\(a.name).label") }
+        if a.colour != b.colour { fields.append("\(a.name).colour") }
+        if a.animation != b.animation { fields.append("\(a.name).animation") }
+        if a.trackball != b.trackball { fields.append("\(a.name).trackball") }
+        if a.haptic != b.haptic { fields.append("\(a.name).haptic") }
         guard !a.host, !b.host else { return fields }
-        let pedals = (0..<pedalCount).flatMap { i -> [String] in
+        var out = fields
+        out.append(contentsOf: cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key))
+        for i in 0..<pedalCount {
             let at = "\(i / 4).\(i % 4)"
-            return (a.pedalKeys[i] != b.pedalKeys[i] ? ["\(a.name).pedalKeys.\(at)"] : [])
-                + (a.pedalLeds[i] != b.pedalLeds[i] ? ["\(a.name).pedalLeds.\(at)"] : [])
-                + (a.pedalAnims[i] != b.pedalAnims[i] ? ["\(a.name).pedalAnims.\(at)"] : [])
+            if a.pedalKeys[i] != b.pedalKeys[i] { out.append("\(a.name).pedalKeys.\(at)") }
+            if a.pedalLeds[i] != b.pedalLeds[i] { out.append("\(a.name).pedalLeds.\(at)") }
+            if a.pedalAnims[i] != b.pedalAnims[i] { out.append("\(a.name).pedalAnims.\(at)") }
         }
-        let panel = (0..<panelCount).filter { a.panelLeds[$0] != b.panelLeds[$0] }.map { "\(a.name).panelLeds.\($0 / 2).\($0 % 2)" }
-        let anims = (0..<ledCount).filter { a.ledAnims[$0] != b.ledAnims[$0] }.map { cell(a.name, "ledAnims", $0, rows: ledRows) }
-            + (0..<dpadCount).filter { a.dpadAnims[$0] != b.dpadAnims[$0] }.map { cell(a.name, "dpadAnims", $0, rows: [4, 4]) }
-            + (0..<encoderCount).filter { a.encoderAnims[$0] != b.encoderAnims[$0] }.map { "\(a.name).encoderAnims.0.\($0)" }
-            + (0..<encoderCount).filter { a.encoderTurns[$0] != b.encoderTurns[$0] }.map { "\(a.name).encoderTurns.0.\($0)" }
-        let haptics = (0..<keyCount).filter { a.haptics[$0] != b.haptics[$0] }.map { cell(a.name, "haptics", $0, rows: keyRows) }
-            + (0..<encoderCount).flatMap { e in (0..<2).filter { a.encoderHaptics[e][$0] != b.encoderHaptics[e][$0] }.map { "\(a.name).encoderHaptics.\(e).\($0)" } }
-        return fields + cells(of: a.name).filter { $0.get(a) != $0.get(b) }.map(\.key) + pedals + panel + anims + haptics
+        for i in 0..<panelCount where a.panelLeds[i] != b.panelLeds[i] { out.append("\(a.name).panelLeds.\(i / 2).\(i % 2)") }
+        for i in 0..<ledCount where a.ledAnims[i] != b.ledAnims[i] { out.append(cell(a.name, "ledAnims", i, rows: ledRows)) }
+        for i in 0..<dpadCount where a.dpadAnims[i] != b.dpadAnims[i] { out.append(cell(a.name, "dpadAnims", i, rows: [4, 4])) }
+        for e in 0..<encoderCount where a.encoderAnims[e] != b.encoderAnims[e] { out.append("\(a.name).encoderAnims.0.\(e)") }
+        for e in 0..<encoderCount where a.encoderTurns[e] != b.encoderTurns[e] { out.append("\(a.name).encoderTurns.0.\(e)") }
+        for i in 0..<keyCount where a.haptics[i] != b.haptics[i] { out.append(cell(a.name, "haptics", i, rows: keyRows)) }
+        for e in 0..<encoderCount {
+            for d in 0..<2 where a.encoderHaptics[e][d] != b.encoderHaptics[e][d] { out.append("\(a.name).encoderHaptics.\(e).\(d)") }
+        }
+        return out
     }
 
     private var overlayCells: [String: Any] { overlay["cells"] as? [String: Any] ?? [:] }

@@ -68,6 +68,8 @@ install_summary() { sed -n '/^Installed and running/,$p' "$OUT_DIR/$1.log"; }
 
 do_check() {
     run check cargo check --locked --all-targets --message-format=short
+    # Older Swift gives up on expressions newer Swift takes (a long `+` chain of closures), so say which one this was.
+    echo "    swift $(swiftc --version 2>&1 | sed -n 's/.*Swift version \([0-9.]*\).*/\1/p' | head -n 1) ($(xcode-select -p))"
     run check-swift swiftc -typecheck macos/*.swift
     run check-meeting swiftc -typecheck macos/meeting/*.swift
 }
