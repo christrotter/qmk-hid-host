@@ -67,3 +67,4 @@ Added with `/add-idea`, not triaged: check it, give it an ID and a priority and 
 | Added | Issue | Attachments |
 |---|---|---|
 | 2026-12-21 | app profiles can't set an led to off, only transparent. |  |
+| 2026-12-21 | haptic has no 'reset' button.  the reset should set it back to transparent/inherited.  the reset should also set the 'haptic when' to transparent/inherited. |  |
