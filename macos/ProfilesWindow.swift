@@ -97,15 +97,20 @@ private final class ProfileCell: NSTableCellView {
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 1
-        // the text takes the room between the icon and the swatch, which keeps to the right edge
+        // the text takes the room between the icon and the swatch; the swatch is pinned to the right edge on its own,
+        // since in the stack it followed the text's width (a ragged column down the list)
         text.setContentHuggingPriority(.init(1), for: .horizontal)
-        let stack = NSStackView(views: [icon, text, swatch])
+        let stack = NSStackView(views: [icon, text])
         stack.translatesAutoresizingMaskIntoConstraints = false
+        swatch.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
+        addSubview(swatch)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: swatch.leadingAnchor, constant: -8),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            swatch.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            swatch.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: Theme.listIconSize),
             icon.heightAnchor.constraint(equalToConstant: Theme.listIconSize),
             swatch.widthAnchor.constraint(equalToConstant: Theme.swatchSize),

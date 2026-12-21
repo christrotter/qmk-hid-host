@@ -322,11 +322,18 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         return false
     }
 
-    /// ⌘1 to ⌘5 pick a tab; anything else goes to the page showing.
+    /// ⌘1 to ⌘5 pick a tab, ⌘⌥← / ⌘⌥→ the one before or after (wrapping, as the keyboard's KC_TAB_L / R);
+    /// anything else goes to the page showing.
     private func handleShortcut(_ event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .option, .shift, .control])
         if mods == .command, let digit = Int(event.charactersIgnoringModifiers ?? ""), let tab = Tab(rawValue: digit - 1) {
             if tab != current { select(tab) }
+            return true
+        }
+        if mods == [.command, .option], event.keyCode == 123 || event.keyCode == 124 {
+            let count = Tab.allCases.count
+            let step = event.keyCode == 123 ? count - 1 : 1
+            if let tab = Tab(rawValue: (current.rawValue + step) % count) { select(tab) }
             return true
         }
         return pages[current]?.handleShortcut(event) ?? false
