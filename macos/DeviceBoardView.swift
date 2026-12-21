@@ -66,6 +66,9 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     var openSlot: String? { didSet { needsDisplay = true } }
     /// A base layer being edited: a part was clicked, or opened from the keyboard; with its name and where it is.
     var onEdit: ((BoardTarget, String, NSRect) -> Void)? { didSet { needsDisplay = true } }
+    /// On a base layer, a click on a trackball (the silver the dpad's cap leaves showing) opens the layer's trackball
+    /// settings (Trackball.swift), given where the ball is in the view.
+    var onTrackball: ((NSRect) -> Void)?
     /// A base layer's parts that differ from the factory layer, marked with a dot.
     var changed: ((BoardTarget) -> Bool)? { didSet { needsDisplay = true } }
     /// Parts an upgrade of the board's template brought in (BoardMarks), marked with a diamond, and why ("the upgrade to ...").
@@ -572,8 +575,23 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         return NSRect(x: c.x - 20, y: c.y + mid - 10, width: 40, height: 20)
     }
 
+    /// The trackball under a point on a base layer that can open it, as its square in the view; nil for none.
+    private func trackball(at point: NSPoint) -> NSRect? {
+        guard onTrackball != nil, !appMode, shown.map({ !$0.host }) == true, let g = keyboardCase, g.trackball.radius > 0 else { return nil }
+        for left in [true, false] {
+            let c = place(g.trackball.centre, left: left), r = g.trackball.radius * scale
+            if hypot(point.x - c.x, point.y - c.y) <= r { return NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r) }
+        }
+        return nil
+    }
+
     override func mouseDown(with event: NSEvent) {
-        guard interactive, let i = part(at: convert(event.locationInWindow, from: nil)), clickable(parts[i]) else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if part(at: point) == nil, let ball = trackball(at: point) {
+            onTrackball?(ball)
+            return
+        }
+        guard interactive, let i = part(at: point), clickable(parts[i]) else { return }
         focused = i
         window?.makeFirstResponder(self)
         open(i)
@@ -783,8 +801,11 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        hover = part(at: convert(event.locationInWindow, from: nil))
-        let opens = interactive && hover.map { clickable(parts[$0]) } == true
+        let point = convert(event.locationInWindow, from: nil)
+        hover = part(at: point)
+        let ball = hover == nil ? trackball(at: point) : nil
+        if ball != nil { toolTip = "Trackball: this layer's settings for both balls and the automouse" }
+        let opens = ball != nil || (interactive && hover.map { clickable(parts[$0]) } == true)
         (opens ? NSCursor.pointingHand : NSCursor.arrow).set()
     }
 

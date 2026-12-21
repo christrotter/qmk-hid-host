@@ -70,6 +70,8 @@ const PANEL_LEDS_FROM_IDENT: u8 = 8;
 const ANIMS_FROM_IDENT: u8 = 9;
 const LAYER_ANIMS_FROM_IDENT: u8 = 10;
 const ENCODER_ANIMS_FROM_IDENT: u8 = 11;
+// a layer's trackball settings, entry kind 13 (the firmware's trackball-and-haptics.md, T1; 5.36.0)
+const TRACKBALL_FROM_IDENT: u8 = 12;
 const LABEL_PAIRS: u8 = 4;
 // layers.json's shape (the firmware's gen-layers.py): LAYOUT's rows, LEDMAP's rows, 4 dpad leds per half, 6 encoders
 pub(crate) const KEY_ROWS: [usize; 7] = [12, 12, 12, 12, 10, 6, 10];
@@ -105,6 +107,8 @@ pub struct KeyboardLayers {
     pub layer_anims: bool,
     /// the encoders' animations (kind 9 sub 2) and turn styles (kind 12) (layers byte 11, firmware 5.33.0)
     pub encoder_anims: bool,
+    /// a layer's trackball settings, entry kind 13 (layers byte 12, firmware 5.36.0; trackball.rs)
+    pub trackball: bool,
 }
 
 impl KeyboardLayers {
@@ -316,6 +320,17 @@ pub fn compile_layers(
     cells.retain(|cell, _| {
         !crate::layer_file::is_pedal_cell(cell) && !crate::layer_file::is_named_cell(cell) && !crate::layer_file::is_anim_cell(cell)
     });
+    // a layer with no trackball is one with every field unset, on this side and the factory's alike: its 14 entries say
+    // so (a live edit that takes one away, a factory one a layer leaves out), and the sparse format drops it when both
+    // have none (trackball.rs)
+    let no_trackball = |cells: &mut BTreeMap<String, Value>| {
+        for (i, name) in kb.names.iter().enumerate() {
+            if !kb.host.get(i).copied().unwrap_or(false) {
+                cells.entry(format!("{name}.{}", crate::trackball::FIELD)).or_insert_with(|| Value::Object(Default::default()));
+            }
+        }
+    };
+    no_trackball(&mut cells);
     let base = kb.behaviour_base(custom);
     let defines = crate::custom_keycodes::with_defines(&names.defines, doc, base);
     let mut errors: Vec<String> = crate::custom_keycodes::defines(doc).1;
@@ -323,7 +338,13 @@ pub fn compile_layers(
         errors.extend(crate::custom_keycodes::behaviours(doc).1);
     }
     let factory_doc = factory;
-    let factory = factory.map(crate::layer_file::cells).unwrap_or_default();
+    let factory = factory
+        .map(|f| {
+            let mut cells = crate::layer_file::cells(f);
+            no_trackball(&mut cells);
+            cells
+        })
+        .unwrap_or_default();
     let sparse = sparse.filter(|_| !factory.is_empty());
     if sparse.is_some() {
         // a cell the same as the factory's is in the compiled layers, unless a custom keycode it names now means
@@ -406,7 +427,25 @@ fn build<'a>(
     let mut errors = Vec::new();
     let mut fields_not_taken = 0;
     let mut panel_not_taken = 0;
+    let mut trackball_not_taken = 0;
     for (cell, value) in cells {
+        if crate::trackball::is_cell(cell) {
+            let layer = cell.split('.').next().and_then(|l| layers.get(l)).copied();
+            let entry = match layer {
+                None => Err("the keyboard has no such layer".to_string()),
+                Some(l) if kb.host.get(l) == Some(&true) => Err("the host fills this layer; app profiles set it".to_string()),
+                Some(l) => crate::trackball::entries(l as u8, value),
+            };
+            let none = value.as_object().is_some_and(|o| o.is_empty());
+            match entry {
+                // an older keyboard would take the whole file as damaged: one line for them all
+                Ok(_) if !kb.trackball => trackball_not_taken += usize::from(!none && !quiet(cell, value)),
+                Ok(e) => entries.extend(e),
+                Err(_) if none || quiet(cell, value) => {}
+                Err(why) => errors.push(format!("{cell}: {why}")),
+            }
+            continue;
+        }
         if crate::layer_file::is_panel_cell(cell) {
             match panel_entry(cell, value, &layers, &kb.host, led) {
                 // an older keyboard would take the whole file as damaged: one line for them all
@@ -445,6 +484,9 @@ fn build<'a>(
     }
     if fields_not_taken > 0 {
         errors.push(format!("{fields_not_taken} layer labels and colours: need keyboard firmware 5.20.0 or later"));
+    }
+    if trackball_not_taken > 0 {
+        errors.push(format!("{trackball_not_taken} layer trackball settings: need keyboard firmware 5.36.0 or later"));
     }
     if panel_not_taken > 0 {
         errors.push(format!("{panel_not_taken} wing panel colours: need keyboard firmware 5.28.0 or later"));
@@ -627,6 +669,7 @@ impl LayersClient {
         let anims = matches!(support, crate::ident::Support::Has(v) if v >= ANIMS_FROM_IDENT);
         let layer_anims = matches!(support, crate::ident::Support::Has(v) if v >= LAYER_ANIMS_FROM_IDENT);
         let encoder_anims = matches!(support, crate::ident::Support::Has(v) if v >= ENCODER_ANIMS_FROM_IDENT);
+        let trackball = matches!(support, crate::ident::Support::Has(v) if v >= TRACKBALL_FROM_IDENT);
         Some(KeyboardLayers {
             layout_id: info.layout_id,
             names,
@@ -638,6 +681,7 @@ impl LayersClient {
             anims,
             layer_anims,
             encoder_anims,
+            trackball,
         })
     }
 }
@@ -660,6 +704,8 @@ mod tests {
             anims: true,
             layer_anims: true,
             encoder_anims: true,
+            // the trackball's 14 entries a layer would be in every full build: its own tests turn it on
+            trackball: false,
         }
     }
 
@@ -863,7 +909,7 @@ mod tests {
             .map(|(i, k)| (k["name"].as_str().unwrap().to_string(), 0x7E00 + i as u16)).collect();
         let layer_names: Vec<String> = names["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
         let host = names["layers"].as_array().unwrap().iter().map(|l| l["host"] == true).collect();
-        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false, panel_leds: true, anims: true, layer_anims: true, encoder_anims: true };
+        let kb = KeyboardLayers { layout_id: 1, names: layer_names, host, encoder_leds: true, layer_fields: true, keycode_section: false, panel_leds: true, anims: true, layer_anims: true, encoder_anims: true, trackball: false };
         let names = crate::layer_file::Names::parse(&names);
         let c = compile_layers(&doc, Some(&doc), &names, &kb, &custom, 0, None);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
@@ -926,6 +972,55 @@ mod tests {
         let c = compile_layers(&doc(Some(("AAA", json!({"kind": "text", "text": "a"})))), Some(&factory), &names, &old, &custom, 0, Some(1));
         assert_eq!(c.data[4], FORMAT_SPARSE);
         assert_eq!(c.entries, 0, "YAY's cell is the factory's, which the keyboard has");
+    }
+
+    #[test]
+    fn trackball_is_kind_13_with_every_field() {
+        let names = crate::layer_file::Names::parse(&json!({ "colours": [ { "name": "___t___", "values": [255, 255] } ] }));
+        let layer = |name: &str| json!({ "name": name, "keys": [], "leds": [], "dpad": [], "encoders": [] });
+        let mut nav = layer("_NAV");
+        nav["trackball"] = json!({"right": {"mode": "scroll", "divisor": 4}});
+        let doc = json!({"layers": [layer("_QWERTY"), nav]});
+        let kb = KeyboardLayers { trackball: true, ..keyboard() };
+        let custom = CustomKeycodes::new();
+        let c = compile_layers(&doc, None, &names, &kb, &custom, 0, None);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        let tb: Vec<[u8; 6]> = entries(&c).into_iter().filter(|e| e[1] == crate::trackball::KIND_TRACKBALL).collect();
+        assert_eq!(tb.len(), 6 * 14, "every non-host layer, its fields unset when it has no trackball");
+        assert!(tb.iter().all(|e| e[0] != 1), "not _APP, the host's");
+        assert!(tb.contains(&[4, 13, 0, 0, 0, 1]), "_NAV's right ball scrolls");
+        assert!(tb.contains(&[4, 13, 0, 2, 0, 4]), "with a divisor of 4");
+        assert!(tb.contains(&[0, 13, 0, 0, 0xFF, 0xFF]), "_QWERTY sets nothing");
+        // against a factory file: only the layer that differs, all 14 of its fields
+        let factory = json!({"layers": [layer("_QWERTY"), layer("_NAV")]});
+        let c = compile_layers(&doc, Some(&factory), &names, &kb, &custom, 0, Some(1));
+        let tb: Vec<[u8; 6]> = entries(&c).into_iter().filter(|e| e[1] == 13).collect();
+        assert_eq!(tb.len(), 14);
+        assert!(tb.iter().all(|e| e[0] == 4));
+        // the factory has one this file took out: the layer's fields go as unset, so the compiled ones don't show
+        let c = compile_layers(&factory, Some(&doc), &names, &kb, &custom, 0, Some(1));
+        let tb: Vec<[u8; 6]> = entries(&c).into_iter().filter(|e| e[1] == 13).collect();
+        assert_eq!(tb.len(), 14);
+        assert!(tb.iter().all(|e| e[0] == 4 && e[4..] == [0xFF, 0xFF]));
+        // a live edit of one field sends that field
+        let mut changed = doc.clone();
+        changed["layers"][1]["trackball"]["right"]["divisor"] = json!(6);
+        let new = compile_layers(&changed, None, &names, &kb, &custom, 0, None);
+        let old = compile_layers(&doc, None, &names, &kb, &custom, 0, None);
+        assert_eq!(live_cells(&entries(&old), &entries(&new)), vec![[4, 13, 0, 2, 0, 6]]);
+        // and taking the trackball away sends its set fields back to unset
+        let new = compile_layers(&factory, None, &names, &kb, &custom, 0, None);
+        assert_eq!(live_cells(&entries(&old), &entries(&new)), vec![[4, 13, 0, 0, 0xFF, 0xFF], [4, 13, 0, 2, 0xFF, 0xFF]]);
+        // an older keyboard: one line, none sent
+        let c = compile_layers(&doc, None, &names, &keyboard(), &custom, 0, None);
+        assert!(entries(&c).iter().all(|e| e[1] != 13));
+        assert_eq!(c.errors, vec!["1 layer trackball settings: need keyboard firmware 5.36.0 or later".to_string()]);
+        // a bad one says why, and the rest still go
+        let mut bad = doc.clone();
+        bad["layers"][1]["trackball"] = json!({"right": {"cpi": 150}});
+        let c = compile_layers(&bad, None, &names, &kb, &custom, 0, None);
+        assert_eq!(c.errors.len(), 1);
+        assert!(c.errors[0].starts_with("_NAV.trackball: right.cpi"), "{:?}", c.errors);
     }
 
     #[test]

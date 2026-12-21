@@ -73,8 +73,9 @@ fn optional_part(part: &str) -> bool {
 /// `colour`, a QMK colour name or `[hue, sat]` (the layer fin, WLED's layer segment). Optional, and not filled in when
 /// absent; a host layer (`_APP`) has them too. Their cells are `layer.label` and `layer.colour`. And `animation`, the
 /// layer's own led animation (the firmware's led-animations.md, R2, 5.31.0: a preset's name or `{"preset", ...tuning,
-/// "targets"}`; led_anims.rs), not on a host layer yet: cell `layer.animation`.
-pub const LAYER_FIELDS: [&str; 3] = ["label", "colour", "animation"];
+/// "targets"}`; led_anims.rs), not on a host layer yet: cell `layer.animation`. And `trackball`, the layer's trackball
+/// settings (the firmware's trackball-and-haptics.md, T1, 5.36.0; trackball.rs), one cell `layer.trackball`.
+pub const LAYER_FIELDS: [&str; 4] = ["label", "colour", "animation", "trackball"];
 /// A layer's own animation's field.
 pub const LAYER_ANIMATION: &str = "animation";
 
@@ -771,6 +772,35 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("qmk-anim-format-{}.json", std::process::id()));
         std::fs::write(&tmp, &text).unwrap();
         let gen = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO).join(REPO_LAYERS).with_file_name("gen-layers.py");
+        let ran = std::process::Command::new("python3").arg(&gen).arg("--format-board").arg(&tmp).output();
+        let after = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let Ok(ran) = ran else { return };
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert_eq!(after, text);
+    }
+
+    // a layer's trackball (the firmware's trackball-and-haptics.md, T1): one line after animation, its keys sorted, as
+    // gen-layers.py's --format-board writes it, and gen-layers.py's check takes it (skipped on a Mac without the repo)
+    #[test]
+    fn trackball_formats_as_gen_layers() {
+        let path = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO).join(REPO_LAYERS);
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        let d: Value = serde_json::from_slice(&bytes).unwrap();
+        let set = BTreeMap::from([
+            ("_NAV.trackball".to_string(), json!({"right": {"mode": "scroll", "invertY": true, "divisor": 4}, "automouse": {"on": false}})),
+            ("_QWERTY.trackball".to_string(), json!({"left": {"cpi": 400, "mode": "pointer"}})),
+        ]);
+        let (d, missed) = with_cells(&d, &set);
+        assert!(missed.is_empty(), "{missed:?}");
+        let text = String::from_utf8(format(&d)).unwrap();
+        assert!(
+            text.contains("\"trackball\": {\"automouse\": {\"on\": false}, \"right\": {\"divisor\": 4, \"invertY\": true, \"mode\": \"scroll\"}}"),
+            "one line, keys sorted"
+        );
+        let tmp = std::env::temp_dir().join(format!("qmk-trackball-format-{}.json", std::process::id()));
+        std::fs::write(&tmp, &text).unwrap();
+        let gen = path.with_file_name("gen-layers.py");
         let ran = std::process::Command::new("python3").arg(&gen).arg("--format-board").arg(&tmp).output();
         let after = std::fs::read_to_string(&tmp).unwrap();
         let _ = std::fs::remove_file(&tmp);

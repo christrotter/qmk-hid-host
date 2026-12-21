@@ -13,7 +13,7 @@ enum LayerFile {
     /// animation presets.
     static let sections = ["keycodes", "animations"]
     /// A layer's own fields, after its name (and host), before its parts; optional, a host layer's too (firmware 5.20.0).
-    static let fields = ["label", "colour", "animation"]
+    static let fields = ["label", "colour", "animation", "trackball"]
 
     /// A string as Python's json.dumps writes it (ensure_ascii).
     static func pyString(_ s: String) -> String {

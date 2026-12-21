@@ -194,6 +194,18 @@ func render(fixtures: URL, out: URL) {
             png(settings.view, size: NSSize(width: 1080, height: 1500), appearance: appearance,
                 to: out.appendingPathComponent("settings-\(suffix)"))
             count += 1
+            // a base layer's trackball popover (the firmware's trackball-and-haptics.md, T1): the right ball scrolling
+            // slower with its Y flipped, the automouse off, the rest the layer below's
+            let trackball = TrackballEditor()
+            var t = LayerTrackball()
+            t.right.mode = "scroll"
+            t.right.divisor = 4
+            t.right.invertY = true
+            t.left.cpi = 400
+            t.automouse = false
+            trackball.show(t, factory: LayerTrackball(), layer: "NAV", editable: true)
+            png(trackball.view, size: NSSize(width: 460, height: 470), appearance: appearance, to: out.appendingPathComponent("trackball-\(suffix)"))
+            count += 1
         }
     }
     print("rendered \(count) images to \(out.path)")

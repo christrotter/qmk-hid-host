@@ -17,6 +17,7 @@ mod profiles;
 mod providers;
 mod sync;
 mod telemetry;
+mod trackball;
 
 use config::load_config;
 use keyboard::Keyboard;

@@ -1,23 +1,45 @@
 import AppKit
 
 /// The Settings tab's Keyboard section (custom-keycodes.md's phase 4; firmware 5.27.0): the hold mode, the tapping term
-/// and the one-shot timeout, the user datablock's `hold_mode`, `tapping_term` and `oneshot_timeout`. Read from the host's
+/// and the one-shot timeout, the user datablock's `hold_mode`, `tapping_term` and `oneshot_timeout`; and the global
+/// trackball and haptic settings (2026-12-20), the kb word's `cpi_right`, `cpi_left`, `cpi_dragscroll` and the user
+/// datablock's `haptic_effect`, what the config screen's `MOUSE` and `HAPTIC` tabs change. Read from the host's
 /// `firmware-status.json` (the settings and their schema) every 2 s while the tab shows; Write & Restart Keyboard sends
 /// `firmware-request.json`'s `write-settings` for the fields that changed, with `then_reboot` (the keyboard reads them
 /// at boot), and follows it until the keyboard is back with them. The host writes the half on the cable, which uses
-/// them; the other half keeps its own (improvements.md, an idea).
+/// them. The other half keeps its own tap settings (improvements.md, an idea), but takes the CPIs and effects from the
+/// half on the cable over the split link (the ui sync) and saves them too.
 ///
 /// Their encoding (the firmware's `custom_keycodes.c`, `setting16`): `hold_mode` 1 byte, 0 the default (Vial), 1 Vial,
-/// 2 QMK permissive; the two times 2 bytes little-endian, ms + 1, 0 the `config.h` default.
+/// 2 QMK permissive; the two times 2 bytes little-endian, ms + 1, 0 the `config.h` default. A CPI is one byte of sensor
+/// steps (`arcboard_mk22.c`'s `cpi_load`: the PMW3360's 100 CPI, 1 to 120), anything else the `config.h` default. An
+/// effect is one byte per device in `enum haptic_device`'s order (ring, upper top, lower top, keys), the effect + 1
+/// (`haptics.c`), 0 or past the library the default.
 final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
     static let termRange = 50...1_000, termDefault = 225
     static let oneShotRange = 250...10_000, oneShotDefault = 2_000
+    /// The PMW3360's (drivers/sensors/pmw3360.h); the defaults are the keymap config.h's, right, left, drag-scroll.
+    static let cpiStep = 100, cpiRange = 100...12_000
+    static let cpiDefaults = [500, 100, 100]
+    static let cpiFields = ["cpi_right", "cpi_left", "cpi_dragscroll"]
+    /// The keymap config.h's `HAPTIC_*_EFFECT`, every device's: sharp click 100.
+    static let effectDefault = 4
+    /// `haptic_effect`'s bytes, by `enum haptic_device`.
+    enum Device: Int, CaseIterable { case ring, topUpper, topLower, keys }
+    static let fieldNames = ["hold_mode", "tapping_term", "oneshot_timeout", "haptic_effect"] + cpiFields
 
     let holdMode = ThemedSegmentedControl(labels: ["Vial", "QMK permissive"], trackingMode: .selectOne, target: nil, action: nil)
     let term = NSTextField()
     let termNote = NSTextField(labelWithString: "ms, \(KeyboardSettingsForm.termRange.lowerBound) to 1,000 (225 if empty)")
     let oneShot = NSTextField()
     let oneShotNote = NSTextField(labelWithString: "ms, \(KeyboardSettingsForm.oneShotRange.lowerBound) to 10,000 (2,000 if empty)")
+    /// Right (the pointer), left (always scroll), drag-scroll (the right ball while `DRG_TOG` is on).
+    let cpi = [NSTextField(), NSTextField(), NSTextField()]
+    let cpiNotes = ["the pointer", "scrolling", "the right ball while drag-scroll is on"].enumerated().map { i, what in
+        NSTextField(labelWithString: "CPI, \(what) (\(KeyboardSettingsForm.cpiDefaults[i]) if empty)")
+    }
+    /// By `Device`.
+    let effects = Device.allCases.map { _ in ThemedPopUpButton() }
     let explain = NSTextField(wrappingLabelWithString: "")
     let status = spacerLabel()
     let revert = ThemedButton(title: "Revert", target: nil, action: nil)
@@ -30,6 +52,10 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
         var holdMode: Int
         var term: Int?
         var oneShot: Int?
+        /// By `cpiFields`, in CPI.
+        var cpi: [Int?]
+        /// By `Device`, the effect's number.
+        var effects: [Int?]
     }
 
     private enum Phase {
@@ -63,12 +89,27 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
         term.toolTip = "How long a mod-tap, layer-tap or tap / hold must be down to count as held, unless it has a term of its own"
         oneShot.placeholderString = "\(Self.oneShotDefault)"
         oneShot.toolTip = "How long a one-shot key waits for the next key before it lets go"
-        for f in [term, oneShot] {
+        for (i, f) in cpi.enumerated() {
+            f.placeholderString = "\(Self.cpiDefaults[i])"
+            f.toolTip = "Counts per inch, \(Self.cpiRange.lowerBound) to \(Self.cpiRange.upperBound.formatted()) "
+                + "in steps of \(Self.cpiStep): "
+                + "higher moves further for the same roll. The config screen's MOUSE tab changes the same setting"
+        }
+        for f in [term, oneShot] + cpi {
             f.delegate = self
             f.widthAnchor.constraint(equalToConstant: 80).isActive = true
         }
+        for (device, popup) in zip(Device.allCases, effects) {
+            popup.target = self
+            popup.action = #selector(changed)
+            popup.menu = Self.effectMenu()
+            popup.toolTip = "The buzz for " + ["each step of the ring encoders", "each step of the upper top encoders",
+                                               "each step of the lower top encoders", "each key press, and combos"][device.rawValue]
+                + ". The config screen's HAPTIC tab changes the same setting, with its short names"
+        }
         explain.stringValue = "Kept on the keyboard, in the half on the cable (which uses them), and read when it starts: "
-            + "writing them restarts the keyboard, a few seconds without typing. The other half keeps its own until the cable moves to it."
+            + "writing them restarts the keyboard, a few seconds without typing. The other half takes the trackball speeds and "
+            + "buzzes from it, but keeps its own tap settings until the cable moves to it."
         revert.target = self
         revert.action = #selector(revertClicked)
         write.target = self
@@ -100,12 +141,30 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
+    /// Default, then every effect by number, each named as the app does with the config screen's name in its tooltip.
+    private static func effectMenu() -> NSMenu {
+        let menu = NSMenu()
+        let fallback = HapticEffect.all[effectDefault]
+        let first = NSMenuItem(title: "Default (\(fallback.name))", action: nil, keyEquivalent: "")
+        first.tag = -1
+        first.toolTip = "The firmware's config.h default"
+        menu.addItem(first)
+        menu.addItem(.separator())
+        for e in HapticEffect.all {
+            let item = NSMenuItem(title: "\(e.number)  \(e.name)", action: nil, keyEquivalent: "")
+            item.tag = e.number
+            item.toolTip = "\"\(e.screen)\" on the keyboard's config screen; DRV2605L_EFFECT_\(e.id)"
+            menu.addItem(item)
+        }
+        return menu
+    }
+
     func applyTheme() {
-        for f in [term, oneShot] {
+        for f in [term, oneShot] + cpi {
             f.font = Theme.field
             f.textColor = Theme.text
         }
-        for note in [termNote, oneShotNote, explain] {
+        for note in [termNote, oneShotNote, explain] + cpiNotes {
             note.font = Theme.isPixel ? Theme.small : .systemFont(ofSize: NSFont.smallSystemFontSize)
             note.textColor = Theme.secondaryText
         }
@@ -117,7 +176,7 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
     /// The keyboard's settings from firmware-status.json, and the form from them unless it has edits.
     func refresh() {
         let s = FirmwareStatus.read(dir: dir)
-        fields = Dictionary(s.fields.filter { ["hold_mode", "tapping_term", "oneshot_timeout"].contains($0.name) }.map { ($0.name, $0) },
+        fields = Dictionary(s.fields.filter { Self.fieldNames.contains($0.name) }.map { ($0.name, $0) },
                             uniquingKeysWith: { a, _ in a })
         side = s.this?.side
         let before = keyboard
@@ -132,8 +191,8 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
             unavailable = "The keyboard's firmware is older than 5.12.0, which can't have its settings read or written."
         } else if s.keyboard != "ok" || s.settings == nil {
             unavailable = s.settingsError.map { "The keyboard's settings couldn't be read: \($0)" } ?? "Reading the keyboard's settings…"
-        } else if fields.count < 3 {
-            unavailable = "The keyboard's firmware has no tap settings: they're in 5.27.0 and later."
+        } else if fields.count < Self.fieldNames.count {
+            unavailable = "The keyboard's firmware doesn't list all of these settings: they're in 5.27.0 and later."
         } else if let settings = s.settings, let v = decode(settings) {
             unavailable = nil
             keyboard = v
@@ -153,25 +212,37 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
             guard let f = fields[name], f.offset + f.size <= settings.count else { return nil }
             return [UInt8](settings.subdata(in: f.offset..<f.offset + f.size))
         }
-        guard let mode = bytes("hold_mode"), let t = bytes("tapping_term"), let o = bytes("oneshot_timeout"), t.count == 2, o.count == 2 else {
+        guard let mode = bytes("hold_mode"), let t = bytes("tapping_term"), let o = bytes("oneshot_timeout"), t.count == 2, o.count == 2,
+              let haptic = bytes("haptic_effect"), haptic.count == Device.allCases.count else {
             return nil
         }
+        var cpi: [Int?] = []
+        for name in Self.cpiFields {
+            guard let b = bytes(name), b.count == 1 else { return nil }
+            let steps = Int(b[0])
+            cpi.append(Self.cpiRange.contains(steps * Self.cpiStep) ? steps * Self.cpiStep : nil) // as cpi_load reads it
+        }
+        let effects = haptic.map { (1...HapticEffect.all.count).contains(Int($0)) ? Int($0) - 1 : nil } // as haptics_post_init
         func ms(_ b: [UInt8], _ range: ClosedRange<Int>) -> Int? {
             let stored = Int(b[0]) | Int(b[1]) << 8
             return stored == 0 ? nil : min(max(stored - 1, range.lowerBound), range.upperBound) // as the firmware clamps it
         }
-        return Values(holdMode: mode.first == 2 ? 2 : 1, term: ms(t, Self.termRange), oneShot: ms(o, Self.oneShotRange))
+        return Values(holdMode: mode.first == 2 ? 2 : 1, term: ms(t, Self.termRange), oneShot: ms(o, Self.oneShotRange), cpi: cpi,
+                      effects: effects)
     }
 
     private func show(_ v: Values) {
         holdMode.selectedSegment = v.holdMode == 2 ? 1 : 0
         term.stringValue = v.term.map(String.init) ?? ""
         oneShot.stringValue = v.oneShot.map(String.init) ?? ""
+        for (field, value) in zip(cpi, v.cpi) { field.stringValue = value.map(String.init) ?? "" }
+        for (popup, value) in zip(effects, v.effects) { popup.selectItem(withTag: value ?? -1) }
     }
 
     private func values() -> Values {
         let n = { (f: NSTextField) in Int(f.stringValue.trimmingCharacters(in: .whitespaces)) }
-        return Values(holdMode: holdMode.selectedSegment == 1 ? 2 : 1, term: n(term), oneShot: n(oneShot))
+        return Values(holdMode: holdMode.selectedSegment == 1 ? 2 : 1, term: n(term), oneShot: n(oneShot), cpi: cpi.map(n),
+                      effects: effects.map { $0.selectedTag() < 0 ? nil : $0.selectedTag() })
     }
 
     private func problem() -> String? {
@@ -180,6 +251,15 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
             guard !text.isEmpty else { continue }
             guard let ms = Int(text), range.contains(ms) else {
                 return "\(name) must be a whole number of ms from \(range.lowerBound) to \(range.upperBound.formatted()), or empty for the default."
+            }
+        }
+        for (field, name) in zip(cpi, ["The right trackball's CPI", "The left trackball's CPI", "The drag-scroll CPI"]) {
+            let text = field.stringValue.trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
+            guard let value = Int(text), Self.cpiRange.contains(value), value % Self.cpiStep == 0 else {
+                return "\(name) must be \(Self.cpiRange.lowerBound) to \(Self.cpiRange.upperBound.formatted()) "
+                    + "in steps of \(Self.cpiStep), "
+                    + "or empty for the default."
             }
         }
         return nil
@@ -195,6 +275,16 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
         if v.holdMode != keyboard.holdMode, let f = fields["hold_mode"] { writes.append(["offset": f.offset, "hex": String(format: "%02x", v.holdMode)]) }
         if v.term != keyboard.term, let f = fields["tapping_term"] { writes.append(["offset": f.offset, "hex": le(v.term)]) }
         if v.oneShot != keyboard.oneShot, let f = fields["oneshot_timeout"] { writes.append(["offset": f.offset, "hex": le(v.oneShot)]) }
+        for (i, name) in Self.cpiFields.enumerated() where v.cpi[i] != keyboard.cpi[i] {
+            if let f = fields[name] { writes.append(["offset": f.offset, "hex": String(format: "%02x", (v.cpi[i] ?? 0) / Self.cpiStep)]) }
+        }
+        for device in Device.allCases where v.effects[device.rawValue] != keyboard.effects[device.rawValue] {
+            // one byte each, so a device left alone keeps following config.h's default, as the config screen does
+            if let f = fields["haptic_effect"] {
+                let stored = v.effects[device.rawValue].map { $0 + 1 } ?? 0
+                writes.append(["offset": f.offset + device.rawValue, "hex": String(format: "%02x", stored)])
+            }
+        }
         guard !writes.isEmpty else { return }
         let id = FirmwareRequest.send(dir: dir, action: "write-settings", side: side, extra: ["writes": writes, "then_reboot": true])
         phase = .writing(id: id, target: v, since: Date())
@@ -261,7 +351,7 @@ final class KeyboardSettingsForm: NSObject, NSTextFieldDelegate {
         default: busy = true
         }
         let available = keyboard != nil && !busy
-        for c in [holdMode, term, oneShot] as [NSControl] { c.isEnabled = available }
+        for c in [holdMode, term, oneShot] + cpi + effects as [NSControl] { c.isEnabled = available }
         let dirty = isDirty, problem = self.problem()
         write.isEnabled = available && dirty && problem == nil
         write.wantsAttention = write.isEnabled

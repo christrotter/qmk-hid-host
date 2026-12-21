@@ -222,6 +222,13 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         return box
     }
     private let layerAnimRow = NSStackView()
+    // the layer's trackball settings (the firmware's trackball-and-haptics.md, T1): what it sets, and the popover that
+    // edits them, which a click on a trackball on the board opens too
+    private let layerTrackballRow = NSStackView()
+    private let layerTrackballSummary = NSTextField(labelWithString: "")
+    private let layerTrackballEdit = ThemedButton(title: "Edit…", target: nil, action: nil)
+    private let trackballEditor = TrackballEditor()
+    private var trackballPopover: NSPopover?
     private var layerFieldLabels: [NSTextField] = []
     private let layerSave = ThemedButton(title: "Save Layers", target: nil, action: nil)
     private let layerDiscard = ThemedButton(title: "Discard Changes", target: nil, action: nil)
@@ -564,6 +571,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             self.layerBoard.openPart = name
             self.layerEditor.open(layer: layer.name, target: target, name: name, at: rect, of: self.layerBoard)
         }
+        layerBoard.onTrackball = { [weak self] rect in
+            guard let self else { return }
+            self.openTrackball(at: rect, of: self.layerBoard)
+        }
         layerPedals.onEdit = { [weak self] target, name, rect in
             guard let self, let layer = self.shownBaseLayer else { return }
             if let why = self.cantEditLayers ?? self.cantEditPedals {
@@ -615,7 +626,10 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             layerAnimRow.topAnchor.constraint(equalTo: layerFields.bottomAnchor, constant: 8),
             layerAnimRow.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
             layerAnimRow.trailingAnchor.constraint(lessThanOrEqualTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
-            layerNote.topAnchor.constraint(equalTo: layerAnimRow.bottomAnchor, constant: 8),
+            layerTrackballRow.topAnchor.constraint(equalTo: layerAnimRow.bottomAnchor, constant: 8),
+            layerTrackballRow.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
+            layerTrackballRow.trailingAnchor.constraint(lessThanOrEqualTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
+            layerNote.topAnchor.constraint(equalTo: layerTrackballRow.bottomAnchor, constant: 8),
             layerNote.leadingAnchor.constraint(equalTo: layerPage.leadingAnchor, constant: Theme.windowInset),
             layerNote.trailingAnchor.constraint(equalTo: layerPage.trailingAnchor, constant: -Theme.windowInset),
             // the keyboard, its own shape, as wide as the page when the page is tall enough for it and the pedals
@@ -689,6 +703,48 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerAnimRow.spacing = 20
         layerAnimRow.translatesAutoresizingMaskIntoConstraints = false
         layerPage.addSubview(layerAnimRow)
+
+        let trackballLabel = NSTextField(labelWithString: "Trackball:")
+        trackballLabel.font = Theme.label
+        layerFieldLabels.append(trackballLabel)
+        layerTrackballSummary.font = Theme.field
+        layerTrackballSummary.lineBreakMode = .byTruncatingTail
+        layerTrackballSummary.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        layerTrackballEdit.target = self
+        layerTrackballEdit.action = #selector(layerTrackballClicked)
+        layerTrackballEdit.toolTip = "Each trackball's mode, CPI, scroll divisor and axes, and the automouse, on this layer (or click a trackball on the board)"
+        trackballEditor.onChange = { [weak self] value, action in
+            guard let self, let layer = self.shownBaseLayer else { return }
+            self.editLayer(layer.name, action) { $0.trackball = value }
+        }
+        for v in [trackballLabel, layerTrackballSummary, layerTrackballEdit] { layerTrackballRow.addArrangedSubview(v) }
+        layerTrackballRow.alignment = .firstBaseline
+        layerTrackballRow.spacing = 8
+        layerTrackballRow.translatesAutoresizingMaskIntoConstraints = false
+        layerPage.addSubview(layerTrackballRow)
+    }
+
+    @objc private func layerTrackballClicked() {
+        openTrackball(at: layerTrackballEdit.bounds, of: layerTrackballEdit)
+    }
+
+    /// The trackball popover for the base layer showing, from the row's button or a trackball on the board.
+    private func openTrackball(at rect: NSRect, of view: NSView) {
+        guard let layer = shownBaseLayer else { return }
+        if let why = cantEditLayers { sayLayers(why, problem: true) }
+        trackballPopover?.close()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = trackballEditor
+        trackballPopover = popover
+        showTrackballEditor(layer)
+        popover.show(relativeTo: rect, of: view, preferredEdge: .maxY)
+    }
+
+    private func showTrackballEditor(_ layer: BaseLayer) {
+        let factory = layers.factory.first { $0.name == layer.name }?.trackball ?? LayerTrackball()
+        trackballEditor.show(layer.trackball, factory: factory, layer: layer.title,
+                             editable: cantEditLayers == nil && layers.source == .layerFile)
     }
 
     /// Sets the layer's own animation: a preset (nil: none), its tuning, and its targets (the ticked ones without).
@@ -745,6 +801,11 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
             box.isEnabled = r != nil && why == nil
         }
         layerAnimRow.isHidden = layers.source != .layerFile
+        layerTrackballRow.isHidden = layers.source != .layerFile
+        layerTrackballSummary.stringValue = layer.trackball.summary
+        layerTrackballSummary.textColor = layer.trackball.isEmpty ? Theme.secondaryText : Theme.text
+        // an undo, a Use Default or another layer: the open popover follows
+        if trackballPopover?.isShown == true { showTrackballEditor(layer) }
         layerFields.toolTip = why
     }
 

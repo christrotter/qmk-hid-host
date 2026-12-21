@@ -6,7 +6,7 @@ private let demoAboutText = "Runs each of the board's animation presets in turn 
 /// The Settings tab (Settings…, ⌘,): one form in sections. Host: the host's state, with Start / Restart / Stop
 /// (`HostPage`). App: the look, whether 8-bit takes the keyboard's colour
 /// palette, light / dark. This Mac: the firmware repo and home base, and the keyboard and pedals the board draws. Host
-/// settings: the host's config, `qmk-hid-host.json`. Keyboard: its tap settings (`KeyboardSettingsForm`). Logging: the rules, read-only. App and This Mac take effect at once; the
+/// settings: the host's config, `qmk-hid-host.json`. Keyboard: its tap settings, trackball CPIs and haptic effects (`KeyboardSettingsForm`). Logging: the rules, read-only. App and This Mac take effect at once; the
 /// host's section has its own save, which restarts the host. A Config / JSON switch at the top shows the whole config file
 /// as JSON instead (`ConfigWindow`), with its own save; each side keeps its edits while the other shows.
 /// New app-wide settings go here, not in the menu.
@@ -170,6 +170,11 @@ final class SettingsWindow: NSObject, TabPage {
         termRow.spacing = 8
         let oneShotRow = NSStackView(views: [k.oneShot, k.oneShotNote])
         oneShotRow.spacing = 8
+        let cpiRows = zip(k.cpi, k.cpiNotes).map { field, note -> NSView in
+            let row = NSStackView(views: [field, note])
+            row.spacing = 8
+            return row
+        }
         k.explain.preferredMaxLayoutWidth = 460
         let keyboardBar = NSStackView(views: [k.status, k.revert, k.write])
         keyboardBar.spacing = 8
@@ -228,6 +233,13 @@ final class SettingsWindow: NSObject, TabPage {
             [label("Hold mode"), k.holdMode],
             [label("Tapping term"), termRow],
             [label("One-shot timeout"), oneShotRow],
+            [label("Right trackball"), cpiRows[0]],
+            [label("Left trackball"), cpiRows[1]],
+            [label("Drag-scroll"), cpiRows[2]],
+            [label("Buzz: keys"), k.effects[KeyboardSettingsForm.Device.keys.rawValue]],
+            [label("Buzz: ring encoders"), k.effects[KeyboardSettingsForm.Device.ring.rawValue]],
+            [label("Buzz: upper encoders"), k.effects[KeyboardSettingsForm.Device.topUpper.rawValue]],
+            [label("Buzz: lower encoders"), k.effects[KeyboardSettingsForm.Device.topLower.rawValue]],
             [none, k.explain],
             [none, keyboardBar],
             [label("Demo"), demoButtons],
@@ -250,6 +262,8 @@ final class SettingsWindow: NSObject, TabPage {
         row(palette)?.yPlacement = .center
         row(appearance)?.topPadding = 8
         row(keyboardDevice)?.topPadding = 8 // after the home base rows
+        row(cpiRows[0])?.topPadding = 8 // the trackballs, after the tap settings
+        row(k.effects[KeyboardSettingsForm.Device.keys.rawValue])?.topPadding = 8 // the buzzes
         if let demo = rows.firstIndex(where: { $0.last === demoNote }) { grid.row(at: demo - 1).topPadding = 12 } // after the keyboard's bar
         if let devices = rows.firstIndex(where: { $0.last === host.devices }) { grid.row(at: devices + 1).topPadding = 8 } // Config file
         grid.columnSpacing = 12

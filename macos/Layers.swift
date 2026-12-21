@@ -147,6 +147,9 @@ struct BaseLayer: Equatable {
     /// The layer's own animation (R2, firmware 5.31.0): `___t___` (none), a preset's name, or a cell's JSON text with its
     /// tuning and `targets` (`leds`, `fin`, `wled`; leds and fin without). layers.json's optional `animation`.
     var animation = "___t___"
+    /// The layer's trackball settings (the firmware's trackball-and-haptics.md, T1; firmware 5.36.0): layers.json's
+    /// optional `trackball`, each field left out falling through (Trackball.swift).
+    var trackball = LayerTrackball()
 
     var title: String { name.hasPrefix("_") ? String(name.dropFirst()) : name }
     /// What the keyboard's screens show for it.
@@ -340,6 +343,7 @@ final class BaseLayers {
     static func differences(_ a: BaseLayer, _ b: BaseLayer) -> [String] {
         let fields = (a.label != b.label ? ["\(a.name).label"] : []) + (a.colour != b.colour ? ["\(a.name).colour"] : [])
             + (a.animation != b.animation ? ["\(a.name).animation"] : [])
+            + (a.trackball != b.trackball ? ["\(a.name).trackball"] : [])
         guard !a.host, !b.host else { return fields }
         let pedals = (0..<pedalCount).flatMap { i -> [String] in
             let at = "\(i / 4).\(i % 4)"
@@ -491,6 +495,7 @@ final class BaseLayers {
                 list[i]["colour"] = layer.colour?.json
                 guard !layer.host else { continue }
                 list[i]["animation"] = layer.animation == "___t___" ? nil : Self.animJSON(layer.animation)
+                list[i]["trackball"] = layer.trackball.json
                 list[i]["keys"] = LayerFile.rows(layer.keys, Self.keyRows)
                 let json = { (cells: [String]) in cells.map(Self.ledJSON) }
                 list[i]["leds"] = LayerFile.rows(layer.leds, Self.ledRows).map(json)
@@ -685,6 +690,7 @@ final class BaseLayers {
             }
             if let a = try anims("ledAnims", ledCount) { out.ledAnims = a }
             if let a = layer["animation"].flatMap(animCell) { out.animation = a }
+            out.trackball = LayerTrackball(json: layer["trackball"])
             if let a = try anims("dpadAnims", dpadCount) { out.dpadAnims = a }
             if let a = try anims("encoderAnims", encoderCount) { out.encoderAnims = a }
             if let a = try anims("pedalAnims", pedalCount) { out.pedalAnims = a }
