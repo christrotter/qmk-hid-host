@@ -576,3 +576,41 @@ fn flash_other_progress_holds_writes_until_the_end() {
     assert_eq!(saved["state"], "failed");
     assert_eq!(saved["error"], "an erase failed");
 }
+
+// step 10 (firmware 5.37.0): what the other half sent while the master synced, logged in one line (the firmware's
+// issue 42). Only the formatter: the packet also takes the one flash hold, which the test above checks
+#[test]
+fn flash_sync_capture_reads_the_bytes_heard() {
+    let mut c = [0u8; 32];
+    c[2] = crate::firmware::FIRMWARE_TYPE;
+    c[3] = FLASH_OTHER;
+    c[6] = 0xFF;
+    c[7] = FLASH_SYNC_CAPTURE;
+    c[8] = 1;
+    c[10..12].copy_from_slice(&50u16.to_be_bytes());
+    c[12..14].copy_from_slice(&3000u16.to_be_bytes());
+    c[14..16].copy_from_slice(&240u16.to_be_bytes());
+    c[16] = 5;
+    for (i, (byte, ms)) in [(0xFEu8, 0u16), (0xFE, 12), (0xF3, 24), (0xFE, 36), (0xF3, 2990)].iter().enumerate() {
+        c[17 + 3 * i] = *byte;
+        c[18 + 3 * i..20 + 3 * i].copy_from_slice(&ms.to_be_bytes());
+    }
+    assert_eq!(
+        flash_sync_capture(&c),
+        "sync capture: rpc taken, first 0x7f 50 ms after it, synced none after 3000 ms, 240 byte(s) heard: \
+         0xfe at 0 ms, 0xfe at 12 ms, 0xf3 at 24 ms, 0xfe at 36 ms, 0xf3 at 2990 ms (the first 4 and the last)"
+    );
+
+    let mut quiet = [0u8; 32];
+    quiet[7] = FLASH_SYNC_CAPTURE;
+    quiet[9] = 0x79;
+    quiet[12..14].copy_from_slice(&640u16.to_be_bytes());
+    quiet[14..16].copy_from_slice(&1u16.to_be_bytes());
+    quiet[16] = 1;
+    quiet[17] = 0x79;
+    quiet[18..20].copy_from_slice(&640u16.to_be_bytes());
+    assert_eq!(
+        flash_sync_capture(&quiet),
+        "sync capture: rpc not taken, first 0x7f 0 ms after it, synced ack after 640 ms, 1 byte(s) heard: 0x79 at 640 ms"
+    );
+}

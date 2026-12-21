@@ -422,6 +422,15 @@ struct FlashOtherStatus: Equatable {
     var step: Int
     var stepName: String
     var done: Int, total: Int
+    var updated = Date.distantPast
+
+    /// A failure before the erase (sync or identify): nothing was written, and the other half's rom bootloader, once it
+    /// hasn't answered, doesn't answer a retry either until the power is cut (the firmware's issue 42), so the way out is
+    /// a replug, not Try Again. From the erase on, the half has no firmware and waits for a retry: don't unplug it
+    var needsReplug: Bool {
+        if case .failed = state { return step == 3 || step == 4 }
+        return false
+    }
 
     /// A running flash whose last packet is older than this has stopped reporting (the host stopped, the keyboard reset).
     static let staleAfter: TimeInterval = 25
@@ -441,7 +450,8 @@ struct FlashOtherStatus: Equatable {
         }
         return FlashOtherStatus(state: state, step: (json["step"] as? NSNumber)?.intValue ?? 0,
                                 stepName: json["step_name"] as? String ?? "",
-                                done: (json["done"] as? NSNumber)?.intValue ?? 0, total: (json["total"] as? NSNumber)?.intValue ?? 0)
+                                done: (json["done"] as? NSNumber)?.intValue ?? 0, total: (json["total"] as? NSNumber)?.intValue ?? 0,
+                                updated: Date(timeIntervalSince1970: updated / 1000))
     }
 
     /// The whole flash as one fraction: checking the image is the first 10%, reaching, identifying and erasing the
@@ -465,8 +475,12 @@ struct FlashOtherStatus: Equatable {
         case .running:
             let percent = step == 6 && total > 0 ? " \(Int((Double(done) / Double(total) * 100).rounded(.down)))%" : ""
             return "FLASHING THE OTHER HALF: DO NOT UNPLUG THE CABLE · \(stepName)\(percent)"
+        case .failed(let error) where needsReplug:
+            return "FLASHING THE OTHER HALF FAILED (\(error)): nothing was written; unplug and replug the cable, then flash it again"
+        case .failed(let error) where step >= 5:
+            return "FLASHING THE OTHER HALF FAILED (\(error)): don't unplug it; Try Again (or flash-other.swift --staged)"
         case .failed(let error):
-            return "FLASHING THE OTHER HALF FAILED (\(error)): don't unplug it; run flash-other.swift --staged again"
+            return "FLASHING THE OTHER HALF FAILED (\(error)): nothing was written; Try Again"
         }
     }
 }
@@ -702,6 +716,7 @@ final class FlashRun {
     private var copying: Process?
     private var linking: Process?
     private var linkOutput = "" // flash-other.swift's last line, for a failure
+    private var linkStarted = Date.distantPast // when flash-other.swift started, so an older flash-other-status.json isn't taken for its result
     private(set) var linkFailed = false // the link flash failed: Try Again runs it again
     private var oldCrc: UInt32? // the half's image before the copy, so a status from before it isn't taken as the result
     private var otherAtStart: HalfStatus? // the other half as the connected one reported it before anything was flashed
@@ -1061,8 +1076,15 @@ final class FlashRun {
                     self.begin(.finalCheck)
                 } else {
                     let why = self.linkOutput.isEmpty ? "exit \(proc.terminationStatus)" : self.linkOutput
-                    self.begin(.failed("flashing \(self.otherName) over the split link failed (\(why)). Don't unplug the keyboard: Try Again runs it again"))
-                    self.linkFailed = true
+                    if let status = FlashOtherStatus.read(dir: self.dir), status.updated >= self.linkStarted, status.needsReplug {
+                        // nothing written, and a retry fails the same way until the power is cut (the firmware's issue 42)
+                        self.begin(.failed("nothing was written to \(self.otherName): its rom bootloader didn't answer over the split link, and trying again doesn't help until the power is cut. Unplug the keyboard's cable and plug it back in, then Flash Keyboard and pick Skip It, which flashes only \(self.otherName)"))
+                        self.log("flash-other: failed before the erase (step \(status.stepName)): replug, then Flash Keyboard")
+                        self.linkFailed = false
+                    } else {
+                        self.begin(.failed("flashing \(self.otherName) over the split link failed (\(why)). Don't unplug the keyboard: Try Again runs it again"))
+                        self.linkFailed = true
+                    }
                     self.onChange()
                 }
             }
@@ -1071,6 +1093,7 @@ final class FlashRun {
             try p.run()
             linking = p
             linkOutput = ""
+            linkStarted = Date()
             log("Running flash-other.swift \(build.uf2.lastPathComponent)")
         } catch {
             begin(.failed("couldn't run flash-other.swift: \(error)"))

@@ -263,7 +263,39 @@ fn flash_other_json(data: &[u8; 32]) -> serde_json::Value {
     })
 }
 
+// step 10 (firmware 5.37.0, rom_link.c's flash_report_capture): what the other half sent while the master synced with
+// its rom bootloader (the firmware's issue 42), logged; it isn't a step of the flash, so the status file keeps the sync's
+const FLASH_SYNC_CAPTURE: u8 = 10;
+
+fn flash_sync_capture(data: &[u8; 32]) -> String {
+    let be16 = |i: usize| u16::from_be_bytes([data[i], data[i + 1]]);
+    let reply = match data[9] {
+        0x79 => "ack",
+        0x1F => "nack",
+        _ => "none",
+    };
+    let heard = be16(14);
+    let entries: Vec<String> =
+        (0..(data[16] as usize).min(5)).map(|i| format!("{:#04x} at {} ms", data[17 + 3 * i], be16(18 + 3 * i))).collect();
+    format!(
+        "sync capture: rpc {}, first 0x7f {} ms after it, synced {} after {} ms, {} byte(s) heard{}{}",
+        if data[8] != 0 { "taken" } else { "not taken" },
+        be16(10),
+        reply,
+        be16(12),
+        heard,
+        if entries.is_empty() { String::new() } else { format!(": {}", entries.join(", ")) },
+        if heard > 5 { " (the first 4 and the last)" } else { "" },
+    )
+}
+
 fn flash_other_progress(path: &std::path::Path, name: &String, data: &[u8; 32]) {
+    if data[6] == 0xFF && data[7] == FLASH_SYNC_CAPTURE {
+        tracing::info!("{}: flashing its other half: {}", name, flash_sync_capture(data));
+        let mut hold = FLASH_HOLD_UNTIL.lock().unwrap();
+        *hold = Some((name.clone(), std::time::Instant::now() + FLASH_HOLD));
+        return;
+    }
     let status = flash_other_json(data);
     let running = data[6] == 0xFF;
     {
