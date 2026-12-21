@@ -676,10 +676,12 @@ pub(crate) fn make_wled_meeting_call(wled: &Wled, client: &Client, state: [u8; 2
 }
 
 // a flash run (providers/flash_run.rs): the meeting segments, the bezel's sides, in yellow and black stripes of
-// WLED_FLASH_STRIPE leds each. wled's Solid Pattern lights sx + 1 leds in the first colour, then ix + 1 in the second;
-// palette 0 keeps it to the segment's own colours
-const WLED_FX_SOLID_PATTERN: u8 = 83;
+// WLED_FLASH_STRIPE leds each, moving along the segment. wled's Chase 2 (`running` with two colours) alternates
+// 1 + ix / 16 leds of the first colour and of the second and moves them one led every 50 + (255 - sx) ms; palette 0
+// keeps it to the segment's own colours
+const WLED_FX_CHASE_2: u8 = 37;
 const WLED_FLASH_STRIPE: u8 = 4;
+const WLED_FLASH_STEP_MS: u8 = 80; // per led moved: a stripe's width every 320 ms
 const WLED_FLASH_YELLOW: [u8; 3] = [255, 170, 0];
 const WLED_FLASH_BRI: u8 = 255;
 
@@ -689,13 +691,16 @@ pub(crate) fn make_wled_flash_call(wled: &Wled, client: &Client, tt: u16) -> boo
     if wled.asleep() {
         return false;
     }
-    let seg = |id: u8| {
-        json!({ "id": id, "on": true, "bri": WLED_FLASH_BRI, "fx": WLED_FX_SOLID_PATTERN, "sx": WLED_FLASH_STRIPE - 1,
-                "ix": WLED_FLASH_STRIPE - 1, "pal": 0, "col": [WLED_FLASH_YELLOW, [0, 0, 0]] })
-    };
-    let segs = [seg(WLED_MEETING_MIC_SEGMENT), seg(WLED_MEETING_CAM_SEGMENT)];
-    post_wled_state_with(client, wled, &String::from("flash run"), &json!({ "tt": tt, "seg": segs }));
+    post_wled_state_with(client, wled, &String::from("flash run"), &wled_flash_payload(tt));
     true
+}
+
+fn wled_flash_payload(tt: u16) -> serde_json::Value {
+    let seg = |id: u8| {
+        json!({ "id": id, "on": true, "bri": WLED_FLASH_BRI, "fx": WLED_FX_CHASE_2, "sx": 255 - (WLED_FLASH_STEP_MS - 50),
+                "ix": (WLED_FLASH_STRIPE - 1) << 4, "pal": 0, "col": [WLED_FLASH_YELLOW, [0, 0, 0]] })
+    };
+    json!({ "tt": tt, "seg": [seg(WLED_MEETING_MIC_SEGMENT), seg(WLED_MEETING_CAM_SEGMENT)] })
 }
 
 // how long the meeting check waits for wled's state; short, since the meeting's wled thread can't post a new state while

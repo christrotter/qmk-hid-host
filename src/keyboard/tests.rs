@@ -614,3 +614,15 @@ fn flash_sync_capture_reads_the_bytes_heard() {
         "sync capture: rpc not taken, first 0x7f 0 ms after it, synced ack after 640 ms, 1 byte(s) heard: 0x79 at 640 ms"
     );
 }
+
+#[test]
+fn flash_run_stripes_move() {
+    // chase 2 (fx 37): 4 leds yellow, 4 black (ix 48: 1 + 48 / 16), one led on every 80 ms (sx 225: 50 + 255 - 225)
+    let seg = json!({ "on": true, "bri": 255, "fx": 37, "sx": 225, "ix": 48, "pal": 0, "col": [[255, 170, 0], [0, 0, 0]] });
+    let with = |id: u8| {
+        let mut s = seg.clone();
+        s["id"] = json!(id);
+        s
+    };
+    assert_eq!(wled_flash_payload(5), json!({ "tt": 5, "seg": [with(4), with(0)] }));
+}
