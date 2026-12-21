@@ -6,7 +6,7 @@
   "title": "ARCBOARD MK22",
   "measured": "docs/board/mk22-right-top-view.png, the right half, in its pixels (about 6 to the mm); the case and the ring from a top-down photo of the finished board warped onto it",
   "mirror": "left",
-  "extent": [74, 32, 1532, 1212],
+  "extent": [74, 15, 1532, 1212],
   "gap": 70,
   "titleBar": 64,
   "parts": [
