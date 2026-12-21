@@ -20,6 +20,8 @@ Read each one fresh. Don't rank from memory or from an earlier answer in the con
 | WLED-only ideas | `~/git/wled-pipeline/improvements.md` |
 | pedals, if anything points there | `~/git/qmk_firmware/keyboards/handwired/arcpedals_mk2/` (its CLAUDE.md names its lists) |
 
+Also list the **Inbox** entries `/idea` leaves (an `## Inbox` section at the end of qmk-hid-host's `issues.md`, a `### Inbox` table under improvements.md's Ideas): they are unsorted, so offer to triage them under housekeeping rather than ranking them.
+
 Before ranking, read `wont-do.md` in each repo, so a rejected idea isn't recommended again. The files are long, so pull the table rows with `grep '^| P'` or read the section rather than the whole file.
 
 ## Ranking, in this order

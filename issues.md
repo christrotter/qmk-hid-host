@@ -61,7 +61,7 @@ Rank on what's known, not what's feared: a row's priority can't rest on a sympto
 
 ## Inbox
 
-Added with `/add-idea`, not triaged: check it, give it an ID and a priority and move it into the table above (or the firmware's or wled-pipeline's `issues.md`).
+Added with `/idea`, not triaged: check it, give it an ID and a priority and move it into the table above (or the firmware's or wled-pipeline's `issues.md`).
 
 | Added | Issue | Attachments |
 |---|---|---|
