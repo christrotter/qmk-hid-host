@@ -84,6 +84,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
     private let trackballEditor = TrackballEditor()
     private var trackballPopover: NSPopover?
     private var trackballSide = false
+    // haptics (the firmware's trackball-and-haptics.md, T3, 5.39.0): each key slot's cell by slot name, each encoder
+    // turn's by `name.ccw` / `name.cw` (an effect only), and the profile's own, shaped as a layer's
+    private var slotHaptics: [String: HapticCell] = [:]
+    private var haptic = LayerHaptic()
+    private let hapticEditor = LayerHapticEditor()
+    private var hapticPopover: NSPopover?
+    private lazy var hapticButton = ThemedButton(title: "Haptics…", target: self, action: #selector(openHaptics(_:)))
     /// The board's animation presets (layers.json's `animations`).
     var animationPresets: () -> [String: [String: Any]] = { [:] } {
         didSet { showAnimation() }
@@ -217,8 +224,15 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         colour.target = self
         colour.action = #selector(changed(_:))
         // the label first: it's what the keyboard's screens show (on the board above)
-        for v in [label("Display label:"), labelField, label("Profile name:"), nameField, label("Layer colour:"), colour] {
+        for v in [label("Display label:"), labelField, label("Profile name:"), nameField, label("Layer colour:"), colour, hapticButton] {
             form.addArrangedSubview(v)
+        }
+        form.setCustomSpacing(20, after: colour)
+        hapticEditor.onChange = { [weak self] value, _ in
+            guard let self else { return }
+            self.haptic = value
+            self.showHaptics()
+            self.notifyChange()
         }
         form.setCustomSpacing(20, after: labelField)
         form.setCustomSpacing(20, after: nameField)
@@ -583,6 +597,68 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         showAnimation()
         trackball = LayerTrackball(json: original["trackball"])
         if trackballPopover?.isShown == true { showTrackball() }
+        slotHaptics = [:]
+        for (name, spec) in slots {
+            if let cell = spec["haptic"] { slotHaptics[name] = HapticCell(json: cell) }
+            for turn in ["ccw", "cw"] {
+                if let effect = spec[turn + "Haptic"] as? String, effect != Haptics.transparent { slotHaptics["\(name).\(turn)"] = HapticCell(effect: effect) }
+            }
+        }
+        haptic = LayerHaptic(json: original["haptic"])
+        showHaptics()
+    }
+
+    // MARK: haptics
+
+    /// The profile's own haptics: the layer's popover, from the Haptics button in the top fields.
+    @objc private func openHaptics(_ sender: NSButton) {
+        hapticPopover?.close()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = hapticEditor
+        hapticPopover = popover
+        showHaptics()
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
+    private func showHaptics() {
+        hapticEditor.show(haptic, layer: name.isEmpty ? "This profile" : name, editable: true)
+        hapticButton.toolTip = haptic.summary.map { "This profile's haptics: \($0)" }
+            ?? "This profile's haptics: none of its own, so the layers under it, else the keyboard's own (Settings). Firmware 5.39.0"
+    }
+
+    /// The open slot's haptic cell's key: the slot's name, or an encoder turn's `name.ccw` / `name.cw`; nil for a pedal.
+    private func hapticKey(cell: Int) -> (key: String, turn: Bool)? {
+        let indices = openRows
+        guard cell < indices.count, let slotName = openSlotName,
+              let slot = editorSlots.first(where: { $0.name == slotName }), !slot.pedal, !slot.panel else { return nil }
+        if let direction = rows[indices[cell]].direction { return ("\(slotName).\(direction)", true) }
+        return (slotName, false)
+    }
+
+    /// A slot's own haptic in words, for the board: a key's cell, or an encoder's turns.
+    private func hapticWords(_ slot: String) -> String? {
+        if let cell = slotHaptics[slot] { return cell.summary }
+        let turns = zip(["⟲", "⟳"], ["ccw", "cw"]).compactMap { arrow, t in slotHaptics["\(slot).\(t)"]?.summary.map { "\(arrow) \($0.lowercased())" } }
+        return turns.isEmpty ? nil : turns.joined(separator: ", ")
+    }
+
+    func editorHaptic(cell: Int) -> KeyEditorHaptic? {
+        guard let (key, turn) = hapticKey(cell: cell) else { return nil }
+        let below = "the layers under this profile, else the keyboard's own (Settings)"
+        let field = turn ? (key.contains("RING") ? "ring" : key.contains("UPPER") ? "upper" : "lower") : "keys"
+        let inherited = haptic.effects[field].map { "this profile's: \(Haptics.title($0).lowercased())" } ?? below
+        let inheritedWhen = haptic.when.flatMap { Haptics.whens.firstIndex(of: $0) }
+            .map { "this profile's, \(Haptics.whenTitles[$0].lowercased())" } ?? below + "; press if none sets it"
+        return KeyEditorHaptic(cell: slotHaptics[key] ?? HapticCell(), inherited: inherited, inheritedWhen: inheritedWhen, hasWhen: !turn,
+                               half: key.hasPrefix("L_") ? 0 : 1)
+    }
+
+    func editorSetHaptic(_ value: HapticCell, cell: Int) {
+        guard let (key, _) = hapticKey(cell: cell) else { return }
+        slotHaptics[key] = value.isTransparent ? nil : value
+        notifyChange()
+        slotEditor.reload()
     }
 
     // MARK: trackball
@@ -640,6 +716,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         for b in [keyboardBoard, board] { // the pedals animate too (R6)
             b.profileAnimation = { [weak self] in self?.profileAnim ?? LedAnims.none }
             b.slotAnimation = { [weak self] slot in self?.slotAnims[slot] }
+            b.slotHaptic = { [weak self] slot in self?.hapticWords(slot) }
         }
     }
 
@@ -719,6 +796,13 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         }
         profile["animation"] = profileAnim == LedAnims.none ? nil : BaseLayers.animJSON(profileAnim)
         profile["trackball"] = trackball.json
+        profile["haptic"] = haptic.json
+        for (key, cell) in slotHaptics where !cell.isTransparent {
+            let bits = key.split(separator: ".").map(String.init)
+            var spec = slots[bits[0]] ?? [:]
+            if bits.count == 2 { spec[bits[1] + "Haptic"] = cell.effect } else { spec["haptic"] = cell.json }
+            slots[bits[0]] = spec
+        }
         for (name, field) in ringNames {
             let text = field.stringValue.trimmingCharacters(in: .whitespaces)
             guard !text.isEmpty else { continue }

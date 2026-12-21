@@ -823,7 +823,14 @@ mod tests {
     fn haptics_format_as_gen_layers() {
         let path = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(DEFAULT_REPO).join(REPO_LAYERS);
         let Ok(bytes) = std::fs::read(&path) else { return };
-        let d: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut d: Value = serde_json::from_slice(&bytes).unwrap();
+        // from a board with none (the repo's is a working copy, which may have some)
+        for layer in d["layers"].as_array_mut().unwrap() {
+            let layer = layer.as_object_mut().unwrap();
+            for key in ["haptic", "haptics", "encoderHaptics"] {
+                layer.remove(key);
+            }
+        }
         let set = BTreeMap::from([
             ("_NAV.haptic".to_string(), json!({"when": "both", "keys": "SOFT_BUMP_60"})),
             ("_NAV.haptics.1.2".to_string(), json!("OFF")),

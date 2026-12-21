@@ -342,11 +342,12 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
         }
         if dotted { drawChangedDot(part) }
         if diamond { drawMark(part) }
-        if !appMode, hapticSummary(part) != nil { drawHapticMark(part) }
+        if hapticSummary(part) != nil { drawHapticMark(part) }
     }
 
     /// A base layer part's own haptic in words (T2): a key's cell, or an encoder's turns; nil when it has none.
     func hapticSummary(_ part: Part) -> String? {
+        if appMode { return part.slot.flatMap { slotHaptic?($0) } }
         guard let layer = shown, !layer.host else { return nil }
         switch part.kind {
         case .key(let index, _), .dpad(let index, _, _):
@@ -530,6 +531,7 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
                 if !state.summary.isEmpty { lines.append(state.summary) }
                 if state.led == nil, let from = stackLed(part).from { lines.append("led: \(from)") }
             }
+            if let haptic = hapticSummary(part) { lines.append("haptic: \(haptic)") }
             return lines.joined(separator: "\n")
         }
         guard let layer = shown else {
@@ -664,6 +666,8 @@ final class DeviceBoardView: PixelBoardView, NSPopoverDelegate {
     /// App mode: the profile's own animation cell (R3), and a slot's.
     var profileAnimation: (() -> String)?
     var slotAnimation: ((String) -> String?)?
+    /// App mode: a slot's own haptic in words (T3), for its squiggle and tooltip; nil for none.
+    var slotHaptic: ((String) -> String?)? { didSet { needsDisplay = true } }
     /// The clock the animations run on, in ms (not the keyboard's: the board runs beside it, not in step).
     var animationClock: () -> Double = { CACurrentMediaTime() * 1000 }
     private var animating = false // the last draw had an animated led

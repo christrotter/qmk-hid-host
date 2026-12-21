@@ -148,6 +148,39 @@ pub fn entries(layer: u8, cell: &str, value: &Value, key_rows: &[usize]) -> Resu
     }
 }
 
+/// An app profile's haptics (the firmware's trackball-and-haptics.md, T3; firmware 5.39.0, `_IDENT` profiles 8): entry
+/// type 7, on a key slot its effect and when, on an encoder direction slot that turn's effect, on `PROFILE_SLOT` a field
+/// of the profile's own (`LAYER_FIELDS`' order) and its value; `0xFF` for one left to the layers below.
+pub const PROFILE_ENTRY: u8 = 7;
+pub const PROFILE_SLOT: u8 = 0xFD;
+
+fn byte(v: u16) -> u8 {
+    if v == NONE { 0xFF } else { v as u8 }
+}
+
+/// A key slot's `haptic` cell as its entry; none for `___t___`.
+pub fn profile_key_entry(slot: u8, cell: &Value) -> Result<Option<[u8; 8]>, String> {
+    let (e, w) = key_values(cell)?;
+    Ok((e != NONE || w != NONE).then_some([slot, PROFILE_ENTRY, byte(e), byte(w), 0, 0, 0, 0]))
+}
+
+/// An encoder direction slot's effect (`ccwHaptic`, `cwHaptic`) as its entry; none for `___t___`.
+pub fn profile_encoder_entry(slot: u8, cell: &Value) -> Result<Option<[u8; 8]>, String> {
+    let e = encoder_value(cell)?;
+    Ok((e != NONE).then_some([slot, PROFILE_ENTRY, byte(e), 0xFF, 0, 0, 0, 0]))
+}
+
+/// The profile's own `haptic`, shaped as a layer's, as its entries: only the fields it sets.
+pub fn profile_entries(haptic: &Value) -> Result<Vec<[u8; 8]>, String> {
+    let values = layer_values(haptic)?;
+    Ok(values
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v != NONE)
+        .map(|(i, v)| [PROFILE_SLOT, PROFILE_ENTRY, i as u8, byte(*v), 0, 0, 0, 0])
+        .collect())
+}
+
 /// The app's preview (firmware 5.38.0, `_IDENT` byte 18): `_HAPTIC` `[BA CE][17][01][effect][half]`, half 0 left,
 /// 1 right, 2 both; providers/haptic.rs sends it.
 pub const HAPTIC_TYPE: u8 = 0x17;

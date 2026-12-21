@@ -132,6 +132,8 @@ struct ProfileSpec {
     animation: Option<serde_json::Value>,
     // the profile's trackball, shaped as a layer's (the firmware's trackball-and-haptics.md, T3, 5.37.0)
     trackball: Option<serde_json::Value>,
+    // the profile's own haptics, shaped as a layer's `haptic` (T3, 5.39.0)
+    haptic: Option<serde_json::Value>,
     // reserved for later iterations; accepted and ignored
     #[allow(dead_code)]
     actions: Option<serde_json::Value>,
@@ -167,6 +169,12 @@ struct SlotSpec {
     anim: Option<serde_json::Value>,
     // an encoder's turn style, `sides` or `meter` (R4, 5.33.0)
     turn: Option<String>,
+    // a key's haptic, a cell as a layer's `haptics` (T3, 5.39.0); an encoder's per turn, an effect each
+    haptic: Option<serde_json::Value>,
+    #[serde(rename = "ccwHaptic")]
+    ccw_haptic: Option<serde_json::Value>,
+    #[serde(rename = "cwHaptic")]
+    cw_haptic: Option<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -314,12 +322,14 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
     let no_custom = CustomKeycodes::new();
     let pedal = PEDAL_SLOTS.iter().find(|(n, _)| *n == name).map(|(_, s)| (*s, &no_custom));
     if let Some((slot, custom)) = key.or(pedal) {
-        if spec.ccw.is_some() || spec.cw.is_some() || spec.ccw_led.is_some() || spec.cw_led.is_some() || spec.turn.is_some() {
-            return Err("a key takes keycode and led, not ccw/cw, their leds or a turn".into());
+        if spec.ccw.is_some() || spec.cw.is_some() || spec.ccw_led.is_some() || spec.cw_led.is_some() || spec.turn.is_some()
+            || spec.ccw_haptic.is_some() || spec.cw_haptic.is_some()
+        {
+            return Err("a key takes keycode and led, not ccw/cw, their leds and haptics or a turn".into());
         }
         if spec.keycode.is_none() && spec.led.is_none() {
-            // only an animation: its entry is the profile's (Profiles::load), this slot keeps its base function
-            return if spec.anim.is_some() { Ok(vec![]) } else { Err("needs a keycode or a led".into()) };
+            // only an animation or a haptic: its entries are made apart (Profiles::load), this slot keeps its base function
+            return if spec.anim.is_some() || spec.haptic.is_some() { Ok(vec![]) } else { Err("needs a keycode or a led".into()) };
         }
         let kc = spec.keycode.as_deref().map(|k| keycode(k, custom)).transpose()?.unwrap_or(KC_TRNS);
         return Ok(vec![entry(slot, kc, led)]);
@@ -334,8 +344,8 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
         return Ok(vec![entry(slot, KC_TRNS, led)]);
     }
     if let Some(index) = ENCODERS.iter().position(|n| *n == name) {
-        if spec.keycode.is_some() {
-            return Err("an encoder takes ccw and/or cw, not keycode".into());
+        if spec.keycode.is_some() || spec.haptic.is_some() {
+            return Err("an encoder takes ccw and/or cw (and ccwHaptic, cwHaptic), not keycode or haptic".into());
         }
         let base = 0x90 + 2 * index as u8;
         let mut entries = vec![];
@@ -350,8 +360,10 @@ fn slot_entries(name: &str, spec: &SlotSpec, custom: &CustomKeycodes) -> Result<
         if spec.led.is_some() {
             entries.push(entry(ENCODER_LED_FIRST + index as u8, KC_TRNS, led));
         }
-        if entries.is_empty() && spec.label.is_none() && spec.anim.is_none() && spec.turn.is_none() {
-            return Err("needs ccw, cw, a led, a label, an animation or a turn".into());
+        if entries.is_empty() && spec.label.is_none() && spec.anim.is_none() && spec.turn.is_none() && spec.ccw_haptic.is_none()
+            && spec.cw_haptic.is_none()
+        {
+            return Err("needs ccw, cw, a led, a label, an animation, a turn or a haptic".into());
         }
         return Ok(entries);
     }
@@ -443,6 +455,33 @@ impl Profiles {
                 match crate::led_anims::turn_style(turn) {
                     Some(style) => entries.push([ENCODER_LED_FIRST + index as u8, crate::led_anims::ENTRY_ENCODER_TURN, style, 0, 0, 0, 0, 0]),
                     None => tracing::warn!("profiles: {name}: {slot}: turn: {turn} is sides or meter; left out"),
+                }
+            }
+            // haptics: each key's, each encoder turn's, then the profile's own (T3, 5.39.0)
+            for (slot, s) in &spec.slots {
+                let result = if let Some(number) = key_slot(slot) {
+                    s.haptic.as_ref().map(|c| crate::haptics::profile_key_entry(number, c)).transpose().map(|e| e.flatten().into_iter().collect())
+                } else if let Some(index) = ENCODERS.iter().position(|n| n == slot) {
+                    let base = 0x90 + 2 * index as u8;
+                    [(0, &s.ccw_haptic), (1, &s.cw_haptic)]
+                        .into_iter()
+                        .filter_map(|(dir, c)| c.as_ref().map(|c| crate::haptics::profile_encoder_entry(base + dir, c)))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|e| e.into_iter().flatten().collect::<Vec<_>>())
+                } else if s.haptic.is_some() || s.ccw_haptic.is_some() || s.cw_haptic.is_some() {
+                    Err("only a key, a dpad direction or an encoder buzzes".to_string())
+                } else {
+                    Ok(vec![])
+                };
+                match result {
+                    Ok(mut e) => entries.append(&mut e),
+                    Err(e) => tracing::warn!("profiles: {name}: {slot}: haptic: {e}; left out"),
+                }
+            }
+            if let Some(h) = &spec.haptic {
+                match crate::haptics::profile_entries(h) {
+                    Ok(mut e) => entries.append(&mut e),
+                    Err(e) => tracing::warn!("profiles: {name}: haptic: {e}; left out"),
                 }
             }
             if let Some(t) = &spec.trackball {
@@ -572,6 +611,31 @@ mod tests {
     }
 
     #[test]
+    fn haptics_are_type_7_on_keys_encoder_turns_and_slot_0xfd() {
+        let p = load(r#"{"version": 1, "profiles": {"Figma": {"match": [{"bundleId": "f"}],
+            "haptic": {"keys": "SOFT_BUMP_60", "when": "release"},
+            "slots": {"L_R1_C1": {"haptic": "OFF"}, "R_R1_C1": {"keycode": "KC_A", "haptic": {"when": "both"}},
+                      "L_RING": {"cwHaptic": "SHARP_TICK_1_100"}, "R_RING": {"ccw": "KC_VOLD", "ccwHaptic": "___t___"}}}}}"#);
+        let e = &p.profiles[0].entries;
+        let soft = crate::haptics::effect_number("SOFT_BUMP_60").unwrap() as u8;
+        let tick = crate::haptics::effect_number("SHARP_TICK_1_100").unwrap() as u8;
+        let l = key_slot("L_R1_C1").unwrap();
+        let r = key_slot("R_R1_C1").unwrap();
+        assert!(e.contains(&[l, 7, 0, 0xFF, 0, 0, 0, 0]), "a key off: {e:?}");
+        assert!(e.contains(&[r, 7, 0xFF, 1, 0, 0, 0, 0]), "only a when");
+        assert!(e.contains(&[0x90 + 2 * 2 + 1, 7, tick, 0xFF, 0, 0, 0, 0]), "L_RING's cw turn");
+        assert!(!e.iter().any(|x| x[0] == 0x90 + 2 * 5 && x[1] == 7), "a transparent turn sends nothing");
+        assert!(e.contains(&[0xFD, 7, 3, soft, 0, 0, 0, 0]) && e.contains(&[0xFD, 7, 4, 2, 0, 0, 0, 0]), "the profile's keys and when");
+        assert_eq!(e.iter().filter(|x| x[0] == 0xFD).count(), 2, "only the fields it sets");
+        // a key slot with only a haptic keeps its base function: no keycode entry
+        assert!(!e.iter().any(|x| x[0] == l && x[1] == 1));
+        // a bad one is left out, the rest kept
+        let p = load(r#"{"version": 1, "profiles": {"Figma": {"match": [{"bundleId": "f"}],
+            "slots": {"L_R1_C1": {"haptic": "NOT_AN_EFFECT"}, "L_R1_C2": {"keycode": "KC_B"}}}}}"#);
+        assert_eq!(p.profiles[0].entries.len(), 1);
+    }
+
+    #[test]
     fn keycodes() {
         let none = CustomKeycodes::new();
         assert_eq!(keycode("KC_A", &none), Ok(0x0004));
@@ -640,6 +704,9 @@ mod tests {
             label: None,
             anim: None,
             turn: None,
+            haptic: None,
+            ccw_haptic: None,
+            cw_haptic: None,
         };
         assert_eq!(slot_entries("PEDAL_L_TOE", &spec("KC_LGUI"), &custom), Ok(vec![[0xE1, 1, 0x00, 0xE3, 0, 0, 0, 0]]));
         assert_eq!(slot_entries("PEDAL_R_RIGHT", &spec("MS_BTN3"), &custom), Ok(vec![[0xE7, 1, 0x00, 0xD3, 0, 0, 0, 0]]));
@@ -653,19 +720,19 @@ mod tests {
     fn encoder_colours() {
         let none = CustomKeycodes::new();
         let name = |n: &str| Some(ColourSpec::Name(n.into()));
-        let spec = SlotSpec { keycode: None, ccw: None, cw: Some("KC_VOLU".into()), led: name("GREEN"), ccw_led: name("RED"), cw_led: name("CYAN"), label: None, anim: None, turn: None };
+        let spec = SlotSpec { keycode: None, ccw: None, cw: Some("KC_VOLU".into()), led: name("GREEN"), ccw_led: name("RED"), cw_led: name("CYAN"), label: None, anim: None, turn: None, haptic: None, ccw_haptic: None, cw_haptic: None };
         assert_eq!(
             slot_entries("L_RING", &spec, &none),
             Ok(vec![[0x94, 1, 0x00, 0x01, 0, 0, 0, 255], [0x95, 1, 0x00, 0xA9, 0, 0, 128, 255], [0xF2, 1, 0x00, 0x01, 0, 0, 85, 255]])
         );
-        let still_only = SlotSpec { keycode: None, ccw: None, cw: None, led: name("WHITE"), ccw_led: None, cw_led: None, label: None, anim: None, turn: None };
+        let still_only = SlotSpec { keycode: None, ccw: None, cw: None, led: name("WHITE"), ccw_led: None, cw_led: None, label: None, anim: None, turn: None, haptic: None, ccw_haptic: None, cw_haptic: None };
         assert_eq!(slot_entries("R_RING", &still_only, &none), Ok(vec![[0xF5, 1, 0x00, 0x01, 0, 0, 0, 0]]));
-        let nothing = SlotSpec { keycode: None, ccw: None, cw: None, led: None, ccw_led: None, cw_led: None, label: None, anim: None, turn: None };
+        let nothing = SlotSpec { keycode: None, ccw: None, cw: None, led: None, ccw_led: None, cw_led: None, label: None, anim: None, turn: None, haptic: None, ccw_haptic: None, cw_haptic: None };
         assert!(slot_entries("R_RING", &nothing, &none).is_err());
         // a label only names the encoder on the editor's board: nothing to send, and not an error
         let named = SlotSpec { label: Some("volume".into()), ..nothing };
         assert_eq!(slot_entries("R_RING", &named, &none), Ok(vec![]));
-        let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None, label: None, anim: None, turn: None };
+        let key_turn = SlotSpec { keycode: Some("KC_A".into()), ccw: None, cw: None, led: None, ccw_led: name("RED"), cw_led: None, label: None, anim: None, turn: None, haptic: None, ccw_haptic: None, cw_haptic: None };
         assert!(slot_entries("L_DPAD_UP", &key_turn, &none).is_err());
     }
 
@@ -674,7 +741,7 @@ mod tests {
     fn panel_colours() {
         let none = CustomKeycodes::new();
         let name = |n: &str| Some(ColourSpec::Name(n.into()));
-        let spec = |keycode: Option<&str>, led| SlotSpec { keycode: keycode.map(|k| k.into()), ccw: None, cw: None, led, ccw_led: None, cw_led: None, label: None, anim: None, turn: None };
+        let spec = |keycode: Option<&str>, led| SlotSpec { keycode: keycode.map(|k| k.into()), ccw: None, cw: None, led, ccw_led: None, cw_led: None, label: None, anim: None, turn: None, haptic: None, ccw_haptic: None, cw_haptic: None };
         assert_eq!(slot_entries("L_PANEL_LOGO", &spec(None, name("CYAN")), &none), Ok(vec![[0xF6, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert_eq!(slot_entries("R_PANEL_SURROUND", &spec(None, name("CYAN")), &none), Ok(vec![[0xF9, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert!(slot_entries("L_PANEL_LOGO", &spec(Some("KC_A"), name("CYAN")), &none).is_err());
@@ -685,7 +752,7 @@ mod tests {
     #[test]
     fn key_colours() {
         let none = CustomKeycodes::new();
-        let colour_only = SlotSpec { keycode: None, ccw: None, cw: None, led: Some(ColourSpec::Name("CYAN".into())), ccw_led: None, cw_led: None, label: None, anim: None, turn: None };
+        let colour_only = SlotSpec { keycode: None, ccw: None, cw: None, led: Some(ColourSpec::Name("CYAN".into())), ccw_led: None, cw_led: None, label: None, anim: None, turn: None, haptic: None, ccw_haptic: None, cw_haptic: None };
         // R_R2_C1 is matrix (14, 5), L_THUMB_3 (0, 2)
         assert_eq!(slot_entries("R_R2_C1", &colour_only, &none), Ok(vec![[89, 1, 0x00, 0x01, 0, 0, 128, 255]]));
         assert_eq!(slot_entries("L_THUMB_3", &colour_only, &none), Ok(vec![[2, 1, 0x00, 0x01, 0, 0, 128, 255]]));

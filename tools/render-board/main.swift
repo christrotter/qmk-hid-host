@@ -133,6 +133,10 @@ func render(fixtures: URL, out: URL) {
             app.layerColour = { Theme.qmkColour("TEAL") }
             app.slotState = fixtureState
             png(app, size: boardSize, appearance: appearance, to: out.appendingPathComponent("board-app-\(suffix)"))
+            // a profile's slots with haptics of their own (T3): a key, the dpad, a ring's turn
+            app.slotHaptic = { ["L_R2_C3": "Soft bump, 60%", "R_DPAD_DOWN": "Off", "R_RING": "⟳ sharp tick 1, 100%"][$0] }
+            png(app, size: boardSize, appearance: appearance, to: out.appendingPathComponent("board-app-haptics-\(suffix)"))
+            app.slotHaptic = nil
             // the pedals, as wide as they're shown under the keyboard (ProfileForm, the layer page)
             let pedalWidth = (boardSize.width * DeviceBoardView.pedalShare).rounded()
             let pedalSize = NSSize(width: pedalWidth, height: (pedalWidth / DeviceBoardView(device: Devices.pedals).aspect).rounded())
