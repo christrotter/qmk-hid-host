@@ -563,7 +563,8 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
         add("Build checks", .fail, build.failures.map { "\($0.check): \($0.message)" }.joined(separator: "; "))
     } else {
         add("Build checks", .pass, "\(build.checks.count) passed or warned at build time")
-        for w in build.warnings { add("Build: \(w.check)", .warn, w.message) }
+        // uncommitted (+dirty) isn't a reason to stop a flash (the user, 2026-12-21): it stays in the build's log only
+        for w in build.warnings where w.check != "uncommitted" { add("Build: \(w.check)", .warn, w.message) }
     }
 
     do {
