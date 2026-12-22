@@ -28,6 +28,10 @@ pub struct Device {
     pub usage: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_page: Option<u16>,
+    /// the board to use when more than one of this kind is plugged in: its USB serial (boards.rs). Unset, the host
+    /// picks (the one connected, the only one, or the one synced last)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -79,6 +83,7 @@ pub fn load_config(path: PathBuf) -> &'static Config {
             product_id: 0x0844,
             usage: None,
             usage_page: None,
+            serial: None,
         }],
         layouts: vec!["en".to_string()],
         api_endpoint: default_api_endpoint(),

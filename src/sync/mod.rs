@@ -437,6 +437,7 @@ impl Worker {
             match event {
                 Ok(Event::Connected) => {
                     self.connected = true;
+                    self.pick_board();
                     self.files_ready = false;
                     self.check_all = true;
                     self.held = None; // asked again: the keyboard may have changed while it was away
@@ -454,6 +455,15 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
             self.tick();
+        }
+    }
+
+    // the board connected, for its own sync state (store.rs's use_board) and settings backups: the device with the
+    // keyboard's files, by its usb serial (the firmware's multiple-boards.md)
+    fn pick_board(&mut self) {
+        if let Some((serial, alone)) = crate::boards::files_board() {
+            self.store.use_board(&serial, alone);
+            self.firmware.set_board(&serial);
         }
     }
 
@@ -557,7 +567,11 @@ impl Worker {
             let info = self.layers.info.clone();
             self.write_layers_status(info.as_ref());
         }
-        if !self.connected || self.retry_at.is_some_and(|t| now < t) {
+        if self.connected && !self.store.has_board() {
+            self.pick_board(); // the board's ident may have come in late
+        }
+        // no file of a board is compared until it's known which board it is: another's base would be the wrong one
+        if !self.connected || !self.store.has_board() || self.retry_at.is_some_and(|t| now < t) {
             return;
         }
         // every connected device answered _IDENT and none keeps files (the pedals alone): nothing to sync with (ident.rs)

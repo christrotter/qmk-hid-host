@@ -65,12 +65,15 @@ pub const LAYER_STATE: usize = 15;
 pub const DEMO: usize = 17;
 /// the app's haptic preview, _HAPTIC (keyboard 5.38.0; providers/haptic.rs)
 pub const HAPTIC: usize = 18;
+/// the inactive look, _INACTIVE (keyboard 5.41.0; boards.rs sends it to a board it isn't using, which needs no answer)
+#[allow(dead_code)]
+pub const INACTIVE: usize = 19;
 
 /// _LAYER_STATE (0x14): the keyboard's layer state, which the relay passes to the pedals
 pub const LAYER_STATE_TYPE: u8 = 0x14;
 
 // each feature's name in the log and firmware-status.json, and the keyboard firmware it first came in
-const FEATURES: [(&str, &str); 19] = [
+const FEATURES: [(&str, &str); 20] = [
     ("profiles", "3.0.0"),
     ("keycodes", "3.0.0"),
     ("files", "3.4.0"),
@@ -90,6 +93,7 @@ const FEATURES: [(&str, &str); 19] = [
     ("telemetry", "5.23.0"),
     ("demo", "5.34.0"),
     ("haptic", "5.38.0"),
+    ("inactive", "5.41.0"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]

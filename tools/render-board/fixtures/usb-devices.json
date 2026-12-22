@@ -1,0 +1,25 @@
+{
+  "entries": [
+    {
+      "name": "arcboard_mk22",
+      "product_id": "0xf022",
+      "wanted": null,
+      "active": "4C004100165135333837303700000000",
+      "reason": "already connected",
+      "devices": [
+        {"serial": "4C004100165135333837303700000000", "product": "handwired/arcboard_mk22", "state": "active"},
+        {"serial": "2E003100185133343836313600000000", "product": "handwired/arcboard_mk22", "state": "inactive"}
+      ]
+    },
+    {
+      "name": "arcpedals_mk2",
+      "product_id": "0xf001",
+      "wanted": null,
+      "active": "E4629C95935523270000000000000000",
+      "reason": "the only one plugged in",
+      "devices": [
+        {"serial": "E4629C95935523270000000000000000", "product": "handwired/arcpedals_mk2", "state": "active"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,348 @@
+// More than one board of a kind plugged in at once (the firmware's multiple-boards.md, phase 1). A device entry in the
+// config matches by USB product id and usage page, which every board of that kind shares; the USB serial (the chip's
+// unique id, which QMK sends by default on ChibiOS) tells them apart. For each entry a watcher lists every matching
+// device once a second and picks the one the host uses, its *active* board:
+//   - the entry's `serial`, when the config sets one (Settings' Keyboard and Pedals rows), and only that one
+//   - else the one already connected, while it's still there
+//   - else the only one plugged in
+//   - else the one this Mac synced with last (sync/boards/<serial>/), if it's plugged in
+//   - else none: two or more and nothing to choose by, so the app asks
+// The connect thread (keyboard.rs) opens only the active board. Every other matching board gets `_INACTIVE` (0x18)
+// once a second on a small thread of its own, so its appsense cell says INACTIVE instead of looking broken; it gets
+// nothing else, and none of its packets reach the host's channels. usb-devices.json, next to the config, lists them
+// all for the menu-bar app.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use hidapi::HidApi;
+use serde::Serialize;
+
+use crate::config::{config_dir, Device};
+
+/// `_INACTIVE` (0x18, host to keyboard, no data; firmware 5.41.0, `_IDENT` byte 19)
+pub const INACTIVE_TYPE: u8 = 0x18;
+const SOURCE_ID: [u8; 2] = [0xBA, 0xCE];
+/// how often the watcher lists the devices, and an inactive board is told so: under the firmware's
+/// UI_HEARTBEAT_TIMEOUT (2.5 s), as the heartbeat is
+const EVERY: Duration = Duration::from_secs(1);
+pub const DEVICES_FILE: &str = "usb-devices.json";
+/// sync/boards/<serial>/: each board's own sync state (sync/store.rs)
+pub const BOARDS_DIR: &str = "boards";
+
+/// One matching device on USB.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Seen {
+    pub serial: String,
+    pub product: String,
+    /// "active" (the host uses it), "inactive" (told so), or "unusable" (it sends no serial, so it can't be told apart)
+    pub state: String,
+}
+
+/// One device entry of the config, as usb-devices.json has it.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub product_id: String,
+    /// the entry's `serial` in the config, if set
+    pub wanted: Option<String>,
+    /// the board the host uses, if any
+    pub active: Option<String>,
+    /// why none is, or how this one was picked
+    pub reason: String,
+    pub devices: Vec<Seen>,
+}
+
+/// How the active board was picked, or why none was.
+#[derive(Debug, PartialEq)]
+pub enum Choice {
+    Open(String, &'static str),
+    None(&'static str),
+}
+
+/// Picks the active board from the serials plugged in. `wanted` is the config's, `connected` the one open now,
+/// `last_synced` the board this Mac synced with last. Serials compare without regard to case.
+pub fn choose(present: &[String], wanted: Option<&str>, connected: Option<&str>, last_synced: Option<&str>) -> Choice {
+    let find = |s: &str| present.iter().find(|p| p.eq_ignore_ascii_case(s)).cloned();
+    if let Some(w) = wanted.filter(|w| !w.is_empty()) {
+        return find(w).map_or(Choice::None("the board picked in Settings isn't plugged in"), |s| Choice::Open(s, "picked in Settings"));
+    }
+    if let Some(c) = connected.and_then(find) {
+        return Choice::Open(c, "already connected");
+    }
+    match present.len() {
+        0 => return Choice::None("none plugged in"),
+        1 => return Choice::Open(present[0].clone(), "the only one plugged in"),
+        _ => {}
+    }
+    if let Some(l) = last_synced.and_then(find) {
+        return Choice::Open(l, "the one this Mac synced with last");
+    }
+    Choice::None("more than one plugged in: pick one in Settings")
+}
+
+/// A serial as a folder name: hex and nothing else, so it can't leave sync/boards/
+pub fn folder_name(serial: &str) -> String {
+    serial.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase()
+}
+
+/// The board this Mac synced with last: the sync/boards/ folder whose state.json changed last.
+pub fn last_synced(sync_dir: &Path) -> Option<String> {
+    std::fs::read_dir(sync_dir.join(BOARDS_DIR))
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| Some((e.path().join("state.json").metadata().ok()?.modified().ok()?, e.file_name().into_string().ok()?)))
+        .max()
+        .map(|(_, name)| name)
+}
+
+struct Boards {
+    /// per entry: the active board's serial, for the connect thread
+    active: HashMap<String, String>,
+    /// per entry: the serial its connect thread has open
+    connected: HashMap<String, String>,
+    /// serials being told they're inactive
+    inactive: HashSet<String>,
+    /// what usb-devices.json says, by entry
+    entries: BTreeMap<String, Entry>,
+}
+
+static BOARDS: Mutex<Option<Boards>> = Mutex::new(None);
+
+fn with<T>(f: impl FnOnce(&mut Boards) -> T) -> T {
+    let mut guard = BOARDS.lock().unwrap();
+    let boards = guard.get_or_insert_with(|| Boards { active: HashMap::new(), connected: HashMap::new(), inactive: HashSet::new(), entries: BTreeMap::new() });
+    f(boards)
+}
+
+/// The board the entry's connect thread should open, if one is picked.
+pub fn active(name: &str) -> Option<String> {
+    with(|b| b.active.get(name).cloned())
+}
+
+/// The entry's connect thread opened this board (Some), or lost it (None).
+pub fn set_connected(name: &str, serial: Option<&str>) {
+    with(|b| match serial {
+        Some(s) => {
+            b.connected.insert(name.to_string(), s.to_string());
+        }
+        None => {
+            b.connected.remove(name);
+        }
+    });
+}
+
+/// The board the entry has open, if any.
+pub fn connected(name: &str) -> Option<String> {
+    with(|b| b.connected.get(name).cloned())
+}
+
+/// The board with the keyboard's files (the file sync's): a connected entry that may have them (`_IDENT`), its serial,
+/// and whether it's the only one of its kind plugged in.
+pub fn files_board() -> Option<(String, bool)> {
+    let connected: Vec<(String, String)> = with(|b| {
+        let mut c: Vec<(String, String)> = b.connected.iter().map(|(n, s)| (n.clone(), s.clone())).collect();
+        c.sort();
+        c
+    });
+    let (name, serial) = connected.into_iter().find(|(n, _)| crate::ident::IDENTS.may_have(n, crate::ident::FILES))?;
+    let alone = with(|b| b.entries.get(&name).map_or(true, |e| e.devices.len() <= 1));
+    Some((serial, alone))
+}
+
+/// The serial of a hidapi device, if it sent one.
+pub fn serial_of(info: &hidapi::DeviceInfo) -> Option<String> {
+    info.serial_number().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// Starts the entry's watcher: lists its devices every second, picks the active board, tells the others they're
+/// inactive, and keeps usb-devices.json up to date.
+pub fn watch(device: &Device) {
+    let name = device.name.clone().unwrap_or_else(|| "Unknown Device".to_string());
+    let pid = device.product_id;
+    let usage = device.usage.unwrap_or(0x61);
+    let usage_page = device.usage_page.unwrap_or(0xff60);
+    let wanted = device.serial.clone();
+    std::thread::spawn(move || {
+        let mut api = match HidApi::new() {
+            Ok(api) => api,
+            Err(e) => {
+                tracing::error!("{name}: couldn't list usb devices: {e}");
+                return;
+            }
+        };
+        let mut logged: Option<Entry> = None;
+        loop {
+            if let Err(e) = api.refresh_devices() {
+                tracing::warn!("{name}: couldn't list usb devices: {e}");
+            }
+            let matching: Vec<hidapi::DeviceInfo> = api
+                .device_list()
+                .filter(|d| d.product_id() == pid && d.usage() == usage && d.usage_page() == usage_page)
+                .cloned()
+                .collect();
+            let mut present: Vec<String> = matching.iter().filter_map(serial_of).collect();
+            present.sort();
+            present.dedup();
+            let unusable = matching.iter().filter(|d| serial_of(d).is_none()).count();
+            let sync_dir = config_dir().join("sync");
+            let choice = choose(&present, wanted.as_deref(), connected(&name).as_deref(), last_synced(&sync_dir).as_deref());
+            let (active, reason) = match &choice {
+                Choice::Open(s, why) => (Some(s.clone()), *why),
+                Choice::None(why) => (None, *why),
+            };
+            // a device that sends no serial can only be used while it's the only one: today's behaviour
+            let (active, reason) = if present.is_empty() && unusable == 1 && wanted.is_none() {
+                (Some(String::new()), "the only one plugged in (it sends no serial)")
+            } else {
+                (active, reason)
+            };
+            let entry = Entry {
+                name: name.clone(),
+                product_id: format!("0x{pid:04x}"),
+                wanted: wanted.clone(),
+                active: active.clone().filter(|s| !s.is_empty()),
+                reason: reason.to_string(),
+                devices: matching
+                    .iter()
+                    .map(|d| {
+                        let serial = serial_of(d).unwrap_or_default();
+                        let state = if active.as_deref() == Some(serial.as_str()) {
+                            "active"
+                        } else if serial.is_empty() {
+                            "unusable"
+                        } else {
+                            "inactive"
+                        };
+                        Seen { serial, product: d.product_string().unwrap_or("").to_string(), state: state.to_string() }
+                    })
+                    .collect(),
+            };
+            if logged.as_ref() != Some(&entry) {
+                if entry.devices.len() > 1 || logged.as_ref().is_some_and(|l| l.devices.len() > 1) {
+                    tracing::info!("{name}: {} plugged in, active {} ({})", entry.devices.len(), entry.active.as_deref().unwrap_or("none"), entry.reason);
+                }
+                logged = Some(entry.clone());
+            }
+            let others: Vec<(String, hidapi::DeviceInfo)> = matching
+                .iter()
+                .filter_map(|d| Some((serial_of(d)?, d.clone())))
+                .filter(|(s, _)| active.as_deref() != Some(s.as_str()))
+                .collect();
+            let changed = with(|b| {
+                match &active {
+                    Some(s) => b.active.insert(name.clone(), s.clone()),
+                    None => b.active.remove(&name),
+                };
+                let changed = b.entries.get(&name) != Some(&entry);
+                b.entries.insert(name.clone(), entry);
+                // a board no longer here, or now active, stops being told it's inactive (its thread sees it's gone)
+                b.inactive.retain(|s| others.iter().any(|(o, _)| o == s));
+                changed
+            });
+            for (serial, info) in others {
+                tell_inactive(&name, serial, info);
+            }
+            if changed {
+                write_devices(&config_dir());
+            }
+            std::thread::sleep(EVERY);
+        }
+    });
+}
+
+/// A thread that sends `_INACTIVE` to a board once a second, until it's unplugged or becomes active. Only one per
+/// board; it opens the device for itself and reads nothing back.
+fn tell_inactive(name: &str, serial: String, info: hidapi::DeviceInfo) {
+    let started = with(|b| b.inactive.insert(serial.clone()));
+    if !started {
+        return;
+    }
+    let name = name.to_string();
+    std::thread::spawn(move || {
+        tracing::info!("{name}: {serial} is plugged in but not the active board: telling it it's inactive");
+        let mut packet = [0u8; 32];
+        packet[0..2].copy_from_slice(&SOURCE_ID);
+        packet[2] = INACTIVE_TYPE;
+        let device = HidApi::new().ok().and_then(|api| info.open_device(&api).ok());
+        let Some(device) = device else {
+            tracing::warn!("{name}: couldn't open {serial} to tell it it's inactive");
+            // not taken off the list, so it isn't tried every second; the watcher drops it when it's unplugged
+            return;
+        };
+        let mut buf = [0u8; 32];
+        loop {
+            let still = with(|b| b.inactive.contains(&serial) && b.active.get(&name) != Some(&serial));
+            if !still || device.write(&packet).is_err() {
+                break;
+            }
+            // what it sends (telemetry and the like need the heartbeat, so little) is read and dropped
+            while matches!(device.read_timeout(&mut buf, 0), Ok(n) if n > 0) {}
+            std::thread::sleep(EVERY);
+        }
+        with(|b| b.inactive.remove(&serial));
+        tracing::info!("{name}: stopped telling {serial} it's inactive");
+    });
+}
+
+/// usb-devices.json: every entry, the devices it matches and which is active
+fn write_devices(dir: &Path) {
+    let entries: Vec<Entry> = with(|b| b.entries.values().cloned().collect());
+    let json = serde_json::to_vec_pretty(&serde_json::json!({"entries": entries})).unwrap_or_default();
+    if let Err(e) = crate::sync::write_file(&dir.join(DEVICES_FILE), &json) {
+        tracing::warn!("couldn't write {DEVICES_FILE}: {e}");
+    }
+}
+
+/// sync/boards/<serial>/ for a board
+pub fn board_dir(sync_dir: &Path, serial: &str) -> PathBuf {
+    sync_dir.join(BOARDS_DIR).join(folder_name(serial))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn one_board_is_used() {
+        assert_eq!(choose(&s(&["A"]), None, None, None), Choice::Open("A".into(), "the only one plugged in"));
+    }
+
+    #[test]
+    fn none_plugged_in() {
+        assert_eq!(choose(&[], None, None, Some("A")), Choice::None("none plugged in"));
+    }
+
+    #[test]
+    fn the_picked_board_and_only_it() {
+        assert_eq!(choose(&s(&["A", "B"]), Some("b"), Some("A"), Some("A")), Choice::Open("B".into(), "picked in Settings"));
+        assert_eq!(choose(&s(&["A"]), Some("B"), Some("A"), None), Choice::None("the board picked in Settings isn't plugged in"));
+    }
+
+    #[test]
+    fn a_second_board_doesnt_take_over() {
+        assert_eq!(choose(&s(&["A", "B"]), None, Some("B"), Some("A")), Choice::Open("B".into(), "already connected"));
+    }
+
+    #[test]
+    fn two_boards_go_by_the_last_sync() {
+        assert_eq!(choose(&s(&["A", "B"]), None, None, Some("B")), Choice::Open("B".into(), "the one this Mac synced with last"));
+    }
+
+    #[test]
+    fn two_boards_and_nothing_to_go_by_open_none() {
+        assert_eq!(choose(&s(&["A", "B"]), None, None, Some("C")), Choice::None("more than one plugged in: pick one in Settings"));
+        assert_eq!(choose(&s(&["A", "B"]), Some(""), None, None), Choice::None("more than one plugged in: pick one in Settings"));
+    }
+
+    #[test]
+    fn folder_names_stay_in_the_folder() {
+        assert_eq!(folder_name("4c00/../x"), "4C00X");
+    }
+}

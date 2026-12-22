@@ -318,6 +318,8 @@ struct FirmwareStatus {
     let backup: String?
     let settingsError: String?
     let request: [String: Any]?
+    /// the connected half's usb serial (the host's boards.rs): its settings backups are in settings-backups/<serial>/
+    let board: String?
 
     static let file = "firmware-status.json"
 
@@ -343,6 +345,7 @@ struct FirmwareStatus {
         backup = s?["backup"] as? String
         settingsError = d?["settings_error"] as? String
         request = d?["request"] as? [String: Any]
+        board = d?["board"] as? String
     }
 
     var connected: Bool { keyboard == "ok" || keyboard == "unsupported" || keyboard == "asking" }
@@ -533,11 +536,24 @@ func layersFilesReady(dir: URL) -> Bool? {
         .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["files_ready"] as? Bool
 }
 
-/// The newest settings backup for a half (firmware.rs's settings-backups/<side>-<time>.json): its fields and bytes.
-func latestSettingsBackup(dir: URL, side: String) -> (name: String, fields: [SettingsField], bytes: Data)? {
-    let folder = dir.appendingPathComponent("settings-backups")
-    let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix(side + "-") && $0.hasSuffix(".json") }.sorted()
-    guard let name = names.last,
+/// The newest settings backup for a half (firmware.rs's settings-backups/<serial>/<side>-<time>.json): its fields and
+/// bytes. `board`: that half's usb serial, whose folder alone is looked in, so another board's never stands in for it
+/// (multiple-boards.md); nil looks in every folder, for what only the layout matters to (the other half's).
+func latestSettingsBackup(dir: URL, side: String, board: String?) -> (name: String, fields: [SettingsField], bytes: Data)? {
+    let root = dir.appendingPathComponent("settings-backups")
+    let fm = FileManager.default
+    let folders: [URL]
+    if let board {
+        let name = board.filter { $0.isLetter || $0.isNumber }.uppercased()
+        folders = [name.isEmpty ? root : root.appendingPathComponent(name)]
+    } else {
+        folders = [root] + ((try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []).filter { $0.hasDirectoryPath }
+    }
+    // names start with the side then the time, so the newest is the last by name
+    let found = folders.flatMap { folder in
+        ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix(side + "-") && $0.hasSuffix(".json") }.map { ($0, folder) }
+    }.sorted { $0.0 < $1.0 }
+    guard let (name, folder) = found.last,
           let d = (try? Data(contentsOf: folder.appendingPathComponent(name))).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }),
           let bytes = hexData(d["hex"] as? String) else { return nil }
     return (name, (d["fields"] as? [[String: Any]] ?? []).compactMap(SettingsField.init), bytes)
@@ -553,7 +569,8 @@ struct PreflightItem {
 }
 
 /// The checks before a flash, like a pre-commit run: a fail blocks it, a warning has to be acknowledged.
-func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedBuild], layers: String?, hostRunning: Bool) -> (items: [PreflightItem], plan: SettingsPlan) {
+func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedBuild], layers: String?, hostRunning: Bool,
+               usbDevices: UsbDevices? = nil) -> (items: [PreflightItem], plan: SettingsPlan) {
     var items: [PreflightItem] = []
     func add(_ name: String, _ result: PreflightItem.Result, _ message: String) { items.append(PreflightItem(name: name, result: result, message: message)) }
 
@@ -593,6 +610,15 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
     }
     if !BootloaderDrive.accessSeen {
         add("Drive access", .warn, "the first flash on this Mac: macOS will ask to let QMK HID Host use a removable volume once the half is in its bootloader, when the keyboard and its trackball can't click Allow. Have a mouse or trackpad ready. Without one: unplug the cable and plug it back in (the prompt comes before anything is written, so the half starts its old firmware), click Allow, and flash again")
+    }
+
+    // two keyboards plugged in: the bootloader's drive could be either one's, and the copy goes to whichever mounts
+    // first. Matching the drive to the board by its usb serial is multiple-boards.md's phase 3; until then, one board
+    let keyboards = Set(Devices.available("keyboard").map(\.id))
+    for entry in usbDevices?.entries ?? [] where keyboards.contains(entry.name) && entry.devices.count > 1 {
+        let others = entry.devices.filter { $0.state != "active" }.map { formatSerial($0.serial) }
+        add("One board", .fail, "\(entry.devices.count) \(entry.name) boards are plugged in: unplug the one you're not flashing (\(others.joined(separator: ", "))), "
+            + "since its bootloader's drive can't be told apart yet (multiple-boards.md, phase 3)")
     }
 
     switch status.keyboard {
@@ -1038,7 +1064,7 @@ final class FlashRun {
             return other?.version.map { "it runs \($0), older than 5.13.0, which the link needs" } ?? "the connected half hasn't heard from it, so its firmware is unknown"
         }
         let side = other?.side ?? firstSide.map { $0 == "left" ? "right" : "left" }
-        let verdict = side.flatMap { latestSettingsBackup(dir: dir, side: $0) }.map { SettingsPlan.make(old: $0.fields, new: build.settings).verdict } ?? plan?.verdict
+        let verdict = side.flatMap { latestSettingsBackup(dir: dir, side: $0, board: nil) }.map { SettingsPlan.make(old: $0.fields, new: build.settings).verdict } ?? plan?.verdict
         guard verdict == .kept else { return "this build stores the settings differently, and only the connected half's can be written back" }
         return nil
     }
@@ -1104,7 +1130,7 @@ final class FlashRun {
     /// A half flashed without a backup first (by hand, or from an old firmware): true if its settings differ from its
     /// newest backup, which then becomes what it's checked against, so Restore Settings can put them back.
     private func differsFromBackup(_ status: FirmwareStatus) -> Bool {
-        guard let side = status.this?.side, let now = status.settings, let saved = latestSettingsBackup(dir: dir, side: side) else { return false }
+        guard let side = status.this?.side, let now = status.settings, let saved = latestSettingsBackup(dir: dir, side: side, board: status.board) else { return false }
         let restore = SettingsPlan.make(old: saved.fields, new: status.fields)
         let differ = restore.mismatches(backup: saved.bytes, now: now)
         guard !differ.isEmpty else { return false }

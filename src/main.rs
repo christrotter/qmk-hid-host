@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod boards;
 mod config;
 mod custom_keycodes;
 mod data_type;
@@ -80,6 +81,8 @@ fn main() {
     let config = load_config(config_path);
     let reconnect_delay = config.reconnect_delay.unwrap_or(1000);
     for device in &config.devices {
+        // which of the matching boards is the active one, and telling the others (boards.rs)
+        boards::watch(device);
         let host_to_device_sender = host_to_device_sender.clone();
         let device_to_host_sender = device_to_host_sender.clone();
         let is_connected_sender = is_connected_sender.clone();

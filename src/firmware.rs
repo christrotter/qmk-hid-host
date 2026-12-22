@@ -296,6 +296,7 @@ pub struct FirmwareSync {
     info_at: Option<Instant>,
     request: Option<Value>, // the last request's result
     status: Option<Value>,  // what firmware-status.json says, without its time
+    board: Option<String>,  // the connected board's usb serial (boards.rs): its backups go in settings-backups/<serial>/
 }
 
 impl FirmwareSync {
@@ -315,6 +316,21 @@ impl FirmwareSync {
             info_at: None,
             request: None,
             status: None,
+            board: None,
+        }
+    }
+
+    /// The board connected (its usb serial), for its own settings backups. A serial is one half's chip, so each
+    /// half's backups are in that half's folder, whichever board it's in
+    pub fn set_board(&mut self, serial: &str) {
+        self.board = Some(serial.to_string());
+    }
+
+    // settings-backups/<serial>, relative to the config folder; settings-backups/ itself for a board without a serial
+    fn backup_dir(&self) -> String {
+        match self.board.as_deref().map(crate::boards::folder_name).filter(|f| !f.is_empty()) {
+            Some(folder) => format!("{BACKUP_DIR}/{folder}"),
+            None => BACKUP_DIR.to_string(),
         }
     }
 
@@ -404,7 +420,8 @@ impl FirmwareSync {
 
     // keeps a backup of this half's settings unless the newest one for it already has them; returns the newest's name
     fn keep_backup(&self, this: &Identity, settings: &[u8]) -> Option<String> {
-        let dir = self.dir.join(BACKUP_DIR);
+        let rel = self.backup_dir();
+        let dir = self.dir.join(&rel);
         let prefix = format!("{}-", this.side());
         let mut names: Vec<String> = std::fs::read_dir(&dir)
             .map(|rd| rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.starts_with(&prefix) && n.ends_with(".json")).collect())
@@ -416,21 +433,21 @@ impl FirmwareSync {
                 .and_then(|d| serde_json::from_slice::<Value>(&d).ok())
                 .is_some_and(|v| v["hex"].as_str() == Some(hex(settings).as_str()));
             if same {
-                return Some(format!("{BACKUP_DIR}/{newest}"));
+                return Some(format!("{rel}/{newest}"));
             }
         }
         let name = format!("{prefix}{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"));
         let backup = backup_json(this, &self.schema, settings, &crate::sync::now());
         if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| crate::sync::write_file(&dir.join(&name), &serde_json::to_vec_pretty(&backup).unwrap_or_default())) {
             tracing::warn!("firmware: couldn't back up the {} half's settings: {e}", this.side());
-            return names.last().map(|n| format!("{BACKUP_DIR}/{n}"));
+            return names.last().map(|n| format!("{rel}/{n}"));
         }
-        tracing::info!("firmware: backed up the {} half's settings as {BACKUP_DIR}/{name}", this.side());
+        tracing::info!("firmware: backed up the {} half's settings as {rel}/{name}", this.side());
         names.push(name.clone());
         for old in names.iter().take(names.len().saturating_sub(BACKUPS_KEPT)) {
             let _ = std::fs::remove_file(dir.join(old));
         }
-        Some(format!("{BACKUP_DIR}/{name}"))
+        Some(format!("{rel}/{name}"))
     }
 
     fn take_request(&self) -> Option<Value> {
@@ -526,6 +543,7 @@ impl FirmwareSync {
         };
         let status = json!({
             "keyboard": keyboard,
+            "board": self.board,
             "this": self.this.as_ref().map(Identity::to_json),
             "other": self.other.as_ref().map(Identity::to_json),
             "match": self.this.as_ref().map_or("unknown", |t| halves_match(t, self.other.as_ref())),

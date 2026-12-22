@@ -35,17 +35,20 @@ impl Keyboard {
         };
     }
 
-    fn get_device_info(hid_api: &HidApi, product_id: &u16, usage: &u16, usage_page: &u16) -> Option<DeviceInfo> {
-        let devices = hid_api.device_list();
-        tracing::debug!("Searching for product id: {}", *product_id);
-        for device_info in devices {
-            // tracing::info!("{}: device", device_info.product_id().to_string());
-            if device_info.product_id() == *product_id && device_info.usage() == *usage && device_info.usage_page() == *usage_page {
-                tracing::debug!("{}: found device", device_info.product_id().to_string());
-                return Some(device_info.clone());
-            }
-        }
-        None
+    // the entry's active board (boards.rs), when it's plugged in: never just the first that matches, since with two
+    // boards of a kind that's whichever the usb list has first. "" is a device that sends no serial, used only alone
+    fn get_device_info(name: &str, hid_api: &HidApi, product_id: &u16, usage: &u16, usage_page: &u16) -> Option<DeviceInfo> {
+        let active = crate::boards::active(name)?;
+        tracing::debug!("Searching for product id: {} serial {}", *product_id, active);
+        hid_api
+            .device_list()
+            .find(|d| {
+                d.product_id() == *product_id
+                    && d.usage() == *usage
+                    && d.usage_page() == *usage_page
+                    && crate::boards::serial_of(d).unwrap_or_default() == active
+            })
+            .cloned()
     }
 
     pub fn connect(
@@ -96,7 +99,7 @@ impl Keyboard {
 
                 // Continue with device connection logic...
                 let hid_api = HidApi::new().unwrap();
-                if let Some(device_info) = Self::get_device_info(&hid_api, &pid, &usage, &usage_page) {
+                if let Some(device_info) = Self::get_device_info(&name, &hid_api, &pid, &usage, &usage_page) {
                     // from here until it answers _IDENT, the other devices' answers alone decide nothing (ident.rs)
                     crate::ident::IDENTS.asking(&name);
                     let reconnect_timeout = 1000;
@@ -134,6 +137,10 @@ impl Keyboard {
                         std::thread::sleep(std::time::Duration::from_millis(reconnect_timeout));
                     }
                     tracing::info!("{}: connected", name);
+                    // a line of its own: pipeline.sh and the app read the one above as it is
+                    let serial = crate::boards::serial_of(&device_info).unwrap_or_default();
+                    tracing::info!("{}: serial {}", name, if serial.is_empty() { "none" } else { serial.as_str() });
+                    crate::boards::set_connected(&name, Some(&serial));
                     // who it is and what it can do (ident.rs), before the providers start, so their first requests know
                     crate::ident::ask(&host_to_device_sender, &name);
                     is_connected.store(true, Relaxed);
@@ -144,6 +151,7 @@ impl Keyboard {
                     loop {
                         if !is_connected.load(Relaxed) {
                             tracing::warn!("{}: disconnected", name);
+                            crate::boards::set_connected(&name, None);
                             crate::ident::IDENTS.forget(&name);
                             if crate::ident::IDENTS.devices_with(crate::ident::DEMO).is_empty() {
                                 let _ = std::fs::remove_file(crate::providers::demo::demo_status_path()); // no demo without it

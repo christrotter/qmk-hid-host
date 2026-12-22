@@ -231,7 +231,8 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
             note.stringValue = keyboardLine()
         }
         if let b = selected {
-            checks = preflight(build: b, status: status, history: builds, layers: layersKeyboardState(dir: dir), hostRunning: hostRunning()).items
+            checks = preflight(build: b, status: status, history: builds, layers: layersKeyboardState(dir: dir), hostRunning: hostRunning(),
+                               usbDevices: UsbDevices.read(dir.appendingPathComponent("usb-devices.json"))).items
         } else {
             checks = []
         }

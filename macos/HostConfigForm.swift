@@ -23,6 +23,8 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         struct Device: Equatable {
             var name: String
             var productId: String
+            /// the board to use when more than one is plugged in (the host's boards.rs); "" is Automatic
+            var serial: String = ""
         }
         var endpoint: String
         var delay: String
@@ -39,7 +41,13 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         /// A keyboard's board: its template and version, and Upgrade….
         let template = NSTextField(labelWithString: "")
         let upgrade = ThemedButton(title: "Upgrade…", target: nil, action: nil)
+        /// Which board of this kind the host uses: Automatic, or one by its serial (the firmware's multiple-boards.md).
+        let board = ThemedPopUpButton()
+        /// What the host is doing now: the board in use, the others it tells they're inactive (usb-devices.json).
+        let live = NSTextField(wrappingLabelWithString: "")
     }
+    /// usb-devices.json as last read, to refill the board popups only when it changes.
+    private var usbDevicesText: String?
     private var popover: NSPopover?
     /// While the tab shows: the boards' templates are worked out again when git or this Mac's board changes (a commit
     /// that adds a template version, an upgrade, a save), not only when the rows are built.
@@ -56,6 +64,7 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
     private var fileValues = Values(endpoint: "", delay: "", devices: [])
     private var readable = false
     private var fields: [NSTextField] { [endpoint, delay] + rows.flatMap { [$0.name, $0.productId] } }
+    private var usbDevicesURL: URL { url.deletingLastPathComponent().appendingPathComponent("usb-devices.json") }
 
     /// `restart` restarts the host after a save, reporting on the label it's given.
     init(path: String, undoManager: UndoManager, restart: @escaping (NSTextField) -> Void) {
@@ -94,6 +103,7 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
     }
 
     func applyTheme() {
+        for row in rows { row.live.font = Theme.label }
         for f in fields {
             f.font = Theme.field
             f.textColor = Theme.text
@@ -132,8 +142,9 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         let list = file["devices"] as? [[String: Any]] ?? []
         fileValues = Values(endpoint: file["apiEndpoint"] as? String ?? "",
                             delay: (file["reconnectDelay"] as? NSNumber).map { "\($0.int64Value)" } ?? "",
-                            devices: list.map { .init(name: $0["name"] as? String ?? "", productId: $0["productId"] as? String ?? "") })
-        show(fileValues, extras: list.map { $0.filter { $0.key != "name" && $0.key != "productId" } })
+                            devices: list.map { .init(name: $0["name"] as? String ?? "", productId: $0["productId"] as? String ?? "",
+                                                      serial: $0["serial"] as? String ?? "") })
+        show(fileValues, extras: list.map { $0.filter { !["name", "productId", "serial"].contains($0.key) } })
         for f in fields { f.isEnabled = readable }
         undoManager.removeAllActions(withTarget: self)
         update()
@@ -143,7 +154,8 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         Values(endpoint: endpoint.stringValue.trimmingCharacters(in: .whitespaces),
                delay: delay.stringValue.trimmingCharacters(in: .whitespaces),
                devices: rows.map { .init(name: $0.name.stringValue.trimmingCharacters(in: .whitespaces),
-                                         productId: $0.productId.stringValue.trimmingCharacters(in: .whitespaces)) })
+                                         productId: $0.productId.stringValue.trimmingCharacters(in: .whitespaces),
+                                         serial: $0.board.selectedItem?.representedObject as? String ?? "") })
     }
 
     /// The file with the form's values in it, as the host writes JSON (two spaces, `"key": value`), keys sorted.
@@ -156,6 +168,7 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
             var device = row.extra
             if !d.name.isEmpty { device["name"] = d.name }
             device["productId"] = d.productId
+            if !d.serial.isEmpty { device["serial"] = d.serial }
             return device
         }
         guard let data = try? JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
@@ -183,7 +196,7 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
     private func show(_ v: Values, extras: [[String: Any]]) {
         endpoint.stringValue = v.endpoint
         delay.stringValue = v.delay
-        rows.forEach { row in [row.name, row.productId, row.remove, row.template, row.upgrade].forEach { $0.removeFromSuperview() } }
+        rows.forEach { row in [row.name, row.productId, row.remove, row.template, row.upgrade, row.board, row.live].forEach { $0.removeFromSuperview() } }
         devices.arrangedSubviews.forEach { $0.removeFromSuperview() }
         rows = zip(v.devices, extras).map { makeRow($0, extra: $1) }
         for row in rows {
@@ -192,8 +205,17 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
             let line = NSStackView(views: [row.name, row.productId, row.remove, row.template, row.upgrade])
             line.spacing = 8
             devices.addArrangedSubview(line)
+            let board = NSStackView(views: [row.board, row.live])
+            board.spacing = 8
+            board.alignment = .firstBaseline
+            board.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 4, right: 0)
+            devices.addArrangedSubview(board)
         }
         devices.addArrangedSubview(addDevice)
+        usbDevicesText = nil
+        refreshBoards()
+        // the file's choice, now the popups have it
+        for (row, d) in zip(rows, v.devices) { selectBoard(row, serial: d.serial) }
         applyTheme()
         refreshTemplates()
     }
@@ -203,7 +225,10 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
     func didShow() {
         refreshTemplatesIfChanged()
         templateWatch?.invalidate()
-        templateWatch = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refreshTemplatesIfChanged() }
+        templateWatch = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.refreshTemplatesIfChanged()
+            self?.refreshBoards()
+        }
     }
 
     func didHide() {
@@ -310,7 +335,15 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         }
         let remove = ThemedButton(title: "−", target: self, action: #selector(removeClicked(_:)))
         remove.toolTip = "Remove this device"
-        return Row(name: name, productId: productId, remove: remove, extra: extra)
+        let row = Row(name: name, productId: productId, remove: remove, extra: extra)
+        row.board.target = self
+        row.board.action = #selector(boardChanged(_:))
+        row.board.toolTip = "Which of these the host uses when more than one is plugged in, by its USB serial (the board's config screen shows it on its GENERAL tab). "
+            + "Automatic: the one connected, the only one plugged in, or the one this Mac synced with last. The others show INACTIVE"
+        row.live.preferredMaxLayoutWidth = 420
+        row.board.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+        selectBoard(row, serial: d.serial)
+        return row
     }
 
     /// Puts the rows back as they were before an add or a remove, and registers the way back again.
@@ -347,7 +380,7 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         save.isEnabled = dirty && problem == nil
         revert.isEnabled = dirty
         addDevice.isEnabled = readable
-        rows.forEach { $0.remove.isEnabled = readable }
+        rows.forEach { $0.remove.isEnabled = readable; $0.board.isEnabled = readable }
         if readable {
             status.stringValue = problem ?? (dirty ? "Unsaved changes" : "")
             status.textColor = problem == nil ? Theme.secondaryText : Theme.problem
@@ -356,6 +389,62 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         }
         save.wantsAttention = dirty && problem == nil
         dirtyChanged()
+    }
+
+    // MARK: the boards (multiple-boards.md)
+
+    @objc private func boardChanged(_ sender: NSPopUpButton) { update() }
+
+    /// Fills a row's popup: Automatic, the board its entry names, and every one of its kind plugged in; then picks
+    /// `serial` ("" Automatic).
+    private func selectBoard(_ row: Row, serial: String) {
+        let name = row.name.stringValue.trimmingCharacters(in: .whitespaces)
+        let entry = UsbDevices.read(usbDevicesURL)?.entries.first { $0.name == name }
+        var serials = entry?.devices.map(\.serial).filter { !$0.isEmpty } ?? []
+        if !serial.isEmpty, !serials.contains(where: { $0.caseInsensitiveCompare(serial) == .orderedSame }) { serials.insert(serial, at: 0) }
+        let plugged = Set((entry?.devices ?? []).map { $0.serial.uppercased() })
+        row.board.removeAllItems()
+        row.board.addItem(withTitle: "Board: Automatic")
+        row.board.lastItem?.representedObject = ""
+        for s in serials {
+            row.board.addItem(withTitle: "Board: \(formatSerial(s))" + (plugged.contains(s.uppercased()) ? "" : " (not plugged in)"))
+            row.board.lastItem?.representedObject = s
+        }
+        let index = serials.firstIndex { $0.caseInsensitiveCompare(serial) == .orderedSame }.map { $0 + 1 } ?? 0
+        row.board.selectItem(at: index)
+        row.board.isEnabled = readable
+    }
+
+    /// The live line under each row, and the popups' boards, from usb-devices.json when it changed.
+    func refreshBoards() {
+        let text = try? String(contentsOf: usbDevicesURL, encoding: .utf8)
+        guard text != usbDevicesText || text == nil else { return }
+        usbDevicesText = text
+        let devices = text.flatMap { UsbDevices.parse(Data($0.utf8)) }
+        for row in rows {
+            let chosen = row.board.selectedItem?.representedObject as? String ?? ""
+            selectBoard(row, serial: chosen)
+            row.live.font = Theme.label
+            let name = row.name.stringValue.trimmingCharacters(in: .whitespaces)
+            guard let entry = devices?.entries.first(where: { $0.name == name }) else {
+                row.live.stringValue = devices == nil ? "The host hasn't said which boards it sees (it isn't running, or is older)." : ""
+                row.live.textColor = Theme.secondaryText
+                continue
+            }
+            let others = entry.devices.filter { $0.state == "inactive" }.map { formatSerial($0.serial) }
+            var line: String
+            if let active = entry.active {
+                line = "In use: \(formatSerial(active)) (\(entry.reason))."
+            } else if entry.devices.isEmpty {
+                line = entry.wanted == nil ? "Not plugged in." : "Its board isn't plugged in."
+            } else {
+                line = "None in use: \(entry.reason)."
+            }
+            if !others.isEmpty { line += " Also plugged in, shown INACTIVE: " + others.joined(separator: ", ") + "." }
+            if entry.devices.contains(where: { $0.state == "unusable" }) { line += " One sends no serial, so it can't be told apart." }
+            row.live.stringValue = line
+            row.live.textColor = entry.active == nil && !entry.devices.isEmpty ? Theme.problem : Theme.secondaryText
+        }
     }
 
     // MARK: actions
@@ -457,4 +546,51 @@ final class RestartWatch {
             }
         }
     }
+}
+
+/// A USB serial as the keyboard's config screen shows it: in fours, without the zero padding at its end (QMK sends the
+/// chip id padded to 16 bytes: the STM32's is 12, the RP2040's 8).
+func formatSerial(_ serial: String) -> String {
+    var s = serial.uppercased()
+    while s.count > 8, s.hasSuffix("00000000") { s.removeLast(8) }
+    var groups: [String] = []
+    var rest = Substring(s)
+    while !rest.isEmpty {
+        groups.append(String(rest.prefix(4)))
+        rest = rest.dropFirst(4)
+    }
+    return groups.joined(separator: " ")
+}
+
+/// usb-devices.json, the host's list of the boards it sees for each device entry (boards.rs).
+struct UsbDevices {
+    struct Device {
+        let serial: String
+        let product: String
+        /// "active", "inactive" or "unusable"
+        let state: String
+    }
+    struct Entry {
+        let name: String
+        let wanted: String?
+        let active: String?
+        let reason: String
+        let devices: [Device]
+    }
+    let entries: [Entry]
+
+    static func read(_ url: URL) -> UsbDevices? { (try? Data(contentsOf: url)).flatMap(parse) }
+
+    static func parse(_ data: Data) -> UsbDevices? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let list = root["entries"] as? [[String: Any]] else { return nil }
+        return UsbDevices(entries: list.map { e in
+            Entry(name: e["name"] as? String ?? "", wanted: e["wanted"] as? String, active: e["active"] as? String, reason: e["reason"] as? String ?? "",
+                  devices: (e["devices"] as? [[String: Any]] ?? []).map {
+                      Device(serial: $0["serial"] as? String ?? "", product: $0["product"] as? String ?? "", state: $0["state"] as? String ?? "")
+                  })
+        })
+    }
+
+    /// Entries with more than one board plugged in and none in use: the host is waiting for a pick in Settings.
+    var waiting: [Entry] { entries.filter { $0.active == nil && $0.devices.count > 1 } }
 }

@@ -78,6 +78,9 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
     private let templateBand = NSStackView()
     private let templateText = NSTextField(labelWithString: "")
     private var templateHeight: NSLayoutConstraint?
+    /// Reads usb-devices.json every 2 s, for the orange band when two boards of a kind are plugged in and none is in use.
+    private var boardsWatch: Timer?
+    private var boardsWaiting: String?
     private var toolbar: NSToolbar?
     private var containerUnderBar: NSLayoutConstraint?
     private var containerAtTop: NSLayoutConstraint?
@@ -242,15 +245,28 @@ final class MainWindow: NSObject, NSWindowDelegate, NSToolbarDelegate {
         setFirmwareMismatch(pendingMismatch, flashing: pendingFlash)
         followTemplate()
         NotificationCenter.default.addObserver(forName: Devices.didChange, object: nil, queue: .main) { [weak self] _ in self?.followTemplate() }
+        boardsWatch = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.followBoards() }
     }
 
     /// The template band, shown while Settings has a board template picked as the keyboard.
     private func followTemplate() {
         let template = BoardTemplates.editing
-        templateText.stringValue = template.map { "Editing the template \($0.name) \($0.version). The keyboard isn't changed." } ?? ""
+        // the template's band, else the boards' (multiple-boards.md): both orange, both "look at Settings"
+        let text = template.map { "Editing the template \($0.name) \($0.version). The keyboard isn't changed." } ?? boardsWaiting
+        templateText.stringValue = text ?? ""
         templateText.toolTip = template.map { "The Keyboard and Keycodes tabs show and save \($0.repoPath). Pick the keyboard again in Settings to edit the board." }
-        templateBand.isHidden = template == nil
-        templateHeight?.constant = template == nil ? 0 : 32
+            ?? boardsWaiting.map { _ in "Settings › Host settings › Devices: pick the board in each row's Board popup, then Save & Restart Host. The board's config screen shows its serial on its GENERAL tab." }
+        templateBand.isHidden = text == nil
+        templateHeight?.constant = text == nil ? 0 : 32
+    }
+
+    /// Two or more boards of a kind plugged in and none in use: the host opens none until one is picked.
+    private func followBoards() {
+        let waiting = UsbDevices.read(HomeBase.configDir.appendingPathComponent("usb-devices.json"))?.waiting ?? []
+        let text = waiting.first.map { "\($0.devices.count) \($0.name) boards are plugged in and none is in use: pick one in Settings › Host settings." }
+        guard text != boardsWaiting else { return }
+        boardsWaiting = text
+        followTemplate()
     }
 
     private func applyTheme() {
