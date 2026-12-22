@@ -20,7 +20,7 @@ Use `./pipeline.sh` rather than running `cargo`, `install.sh` or `launchctl` by 
 |---|---|---|
 | `check` | `cargo check` all targets, typechecks the Swift menu-bar app | it compiles |
 | `test` | `cargo test` | packet layouts and the WLED calls against a fake WLED (`src/keyboard/tests.rs`), profile encoding, sync merge |
-| `deploy` | check, test, release build, `install.sh --release`: restarts the host and menu-bar app; writes `qmk-hid-host.deployed` (commit, build, time) | the host starts and stays up |
+| `deploy` | check, test, release build, `install.sh --release`: restarts the host and menu-bar app; writes `qmk-hid-host.deployed` (commit, build, time). The app's Swift binaries are reused from `target/install-swift/` when their sources, flags and compiler haven't changed (delete the folder to force a rebuild) | the host starts and stays up |
 | `status` | host pid and uptime, installed and previous commit, keyboards, last acked profile, WLED's segments, errors this run | what's running now; exits 1 if the host is down, no keyboard is connected or WLED doesn't answer |
 | `verify` | focuses Finder, an app with a profile colour, Finder, and checks WLED's layer segment follows; refocuses the user's app | the layer path end to end: AppSense -> profile push -> keyboard -> `_WLED` -> WLED |
 | `rollback` | reinstalls the previous binary (`.prev`), swapping it with the current one | |
