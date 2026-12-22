@@ -103,8 +103,8 @@ struct LayerTrackball: Equatable {
 /// The trackball popover for a base layer, for one ball (the one clicked on the board, or the page's Left ball… /
 /// Right ball…): its mode, CPI, scroll divisor and axes, and the layer's automouse (shared by both balls), each
 /// "Inherited" (left out: the layers below decide) or a value. A change is handed to `onChange` at once (a text field
-/// on Return or when it loses focus), which makes it an undoable edit of the layer's draft; Use Default goes back to
-/// the template's for what the popover shows (this ball and the automouse).
+/// on Return or when it loses focus), which makes it an undoable edit of the layer's draft; Reset puts this ball back as
+/// it was before it was changed (the template's on a base layer, all inherited on a profile), the automouse kept.
 final class TrackballEditor: NSViewController, NSTextFieldDelegate {
     var onChange: ((LayerTrackball, String) -> Void)?
 
@@ -115,7 +115,7 @@ final class TrackballEditor: NSViewController, NSTextFieldDelegate {
     private let heading = NSTextField(labelWithString: "Trackball")
     private let note = NSTextField(wrappingLabelWithString: "")
     private let problem = NSTextField(wrappingLabelWithString: "")
-    private let useDefault = ThemedButton(title: "Use Default", target: nil, action: nil)
+    private let reset = ThemedButton(title: "Reset", target: nil, action: nil)
     private var mode = ThemedPopUpButton()
     private var cpi = NSTextField()
     private var divisor = NSTextField()
@@ -178,10 +178,15 @@ final class TrackballEditor: NSViewController, NSTextFieldDelegate {
         }
         note.textColor = Theme.secondaryText
         problem.textColor = Theme.problem
-        useDefault.target = self
-        useDefault.action = #selector(useDefaultClicked)
-        useDefault.toolTip = "Back to the default for this ball and the automouse: the template's on a base layer, all inherited on a profile"
-        let stack = NSStackView(views: [heading, grid, note, problem, useDefault])
+        reset.target = self
+        reset.action = #selector(resetClicked)
+        reset.danger = .fill
+        reset.toolTip = "This ball as it was before you changed it: the template's on a base layer, all inherited on a profile. "
+            + "The automouse stays as it is"
+        let top = NSStackView(views: [heading, NSView(), reset])
+        top.alignment = .centerY
+        top.widthAnchor.constraint(equalToConstant: 308).isActive = true
+        let stack = NSStackView(views: [top, grid, note, problem])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -189,8 +194,8 @@ final class TrackballEditor: NSViewController, NSTextFieldDelegate {
         view = stack
     }
 
-    /// Shows one ball of a layer's (or a profile's) settings (`left`: the left ball); `factory` is the template's, for Use
-    /// Default; `firmware` the keyboard firmware it needs.
+    /// Shows one ball of a layer's (or a profile's) settings (`left`: the left ball); `factory` is the template's, for
+    /// Reset; `firmware` the keyboard firmware it needs.
     func show(_ t: LayerTrackball, factory: LayerTrackball, layer: String, left: Bool, editable: Bool, firmware: String = "5.36.0") {
         _ = view
         value = t
@@ -217,17 +222,11 @@ final class TrackballEditor: NSViewController, NSTextFieldDelegate {
         problem.stringValue = ""
         problem.isHidden = true
         for c in [mode, cpi, divisor, flipX, flipY, swap, automouse, timeout] as [NSControl] { c.isEnabled = editable }
-        useDefault.isEnabled = editable && shown(t) != shown(factory)
+        reset.isEnabled = editable && shownBall(t) != shownBall(factory)
     }
 
-    /// The part of a layer's settings this popover shows: this ball and the automouse.
-    private func shown(_ t: LayerTrackball) -> LayerTrackball {
-        var out = LayerTrackball()
-        if left { out.left = t.left } else { out.right = t.right }
-        out.automouse = t.automouse
-        out.timeout = t.timeout
-        return out
-    }
+    /// The ball this popover shows, which Reset puts back.
+    private func shownBall(_ t: LayerTrackball) -> TrackballBall { left ? t.left : t.right }
 
     /// The controls as a value (the other ball as it was), or what's wrong with a field.
     private func read() -> Result<LayerTrackball, Problem> {
@@ -274,7 +273,7 @@ final class TrackballEditor: NSViewController, NSTextFieldDelegate {
             problem.isHidden = true
             guard t != value else { return }
             value = t
-            useDefault.isEnabled = shown(t) != shown(factory)
+            reset.isEnabled = shownBall(t) != shownBall(factory)
             onChange?(t, "Change Trackball")
         }
     }
@@ -282,13 +281,11 @@ final class TrackballEditor: NSViewController, NSTextFieldDelegate {
     // a field's edit counts when it ends (Return, Tab, a click elsewhere), so one change is one undo
     func controlTextDidEndEditing(_ obj: Notification) { changed() }
 
-    @objc private func useDefaultClicked() {
+    @objc private func resetClicked() {
         guard editable else { return }
         var t = value
         if left { t.left = factory.left } else { t.right = factory.right }
-        t.automouse = factory.automouse
-        t.timeout = factory.timeout
         value = t
-        onChange?(t, "Use Default Trackball")
+        onChange?(t, "Reset \(left ? "Left" : "Right") Trackball")
     }
 }

@@ -213,6 +213,29 @@ func render(fixtures: URL, out: URL) {
                     to: out.appendingPathComponent("trackball-\(name)-\(suffix)"))
                 count += 1
             }
+            // the key editor (issue 44) and its Reset: MGMT's left row 1, column 4 and its left ring, as the template has
+            // them (Reset dimmed), then the key with a colour of its own (Reset on)
+            let edits = LayerEditController()
+            var edited = layers
+            edits.layer = { name in edited.first { $0.name == name } }
+            edits.factory = { name in layers.first { $0.name == name } }
+            edits.layerNames = { layers.map(\.name) }
+            edits.colours = colours
+            edits.change = { name, _, body in
+                if let i = edited.firstIndex(where: { $0.name == name }) { body(&edited[i]) }
+            }
+            for (target, name, file, height) in [(BoardTarget.key(index: 3, led: 3), "Left row 1, column 4", "key", 700.0),
+                                                 (.encoder(2), "Left ring", "ring", 720.0)] {
+                png(edits.preview(layer: "_MGMT", target: target, name: name), size: NSSize(width: Theme.isPixel ? 532 : 472, height: height),
+                    appearance: appearance, to: out.appendingPathComponent("key-editor-\(file)-\(suffix)"))
+                count += 1
+            }
+            _ = edits.preview(layer: "_MGMT", target: .key(index: 3, led: 3), name: "Left row 1, column 4")
+            edits.editorSetLed("RED", led: 0)
+            png(edits.preview(layer: "_MGMT", target: .key(index: 3, led: 3), name: "Left row 1, column 4"),
+                size: NSSize(width: Theme.isPixel ? 532 : 472, height: 700), appearance: appearance,
+                to: out.appendingPathComponent("key-editor-key-changed-\(suffix)"))
+            count += 1
             // haptics (T2): NAV with its own haptic on a few keys, a dpad button and an encoder's turn, for the squiggles
             var haptic = nav
             haptic.haptics[0] = HapticCell(effect: "SOFT_BUMP_60")

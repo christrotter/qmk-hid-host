@@ -50,7 +50,8 @@ struct KeyEditorHeader {
     var lines: [String] = [] // under what it does: where it is, what it does without a profile
     var warnings: [String] = []
     var keycap: KeycapLook? // a part with one cell
-    var factory: String? // what the factory has, when the part differs from it; nil hides Use Factory
+    var factory: String? // what the template has, when the part differs from it (a base layer's)
+    var canReset = false // Reset has something to undo: the part differs from the template, or a profile's slot sets something
     var accessory: NSView? // a ring's name on the board
 }
 
@@ -68,7 +69,8 @@ protocol KeyEditorSource: AnyObject {
     func editorSetLed(_ id: String, led: Int)
     func editorLedStart(led: Int) -> (hue: Int, sat: Int)
     func editorSetLedCustom(hue: Int, sat: Int, led: Int)
-    func editorUseFactory()
+    /// Reset: the part as if it had never been changed, the template's on a base layer, empty on a profile's slot.
+    func editorReset()
     /// A led's animation (KeyEditorAnimation.swift): nil where the led can't animate, which hides the section; the
     /// default, for an app profile's slot until R3.
     func editorAnim(led: Int) -> KeyEditorAnim?
@@ -94,8 +96,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
     private let linesField = NSTextField(wrappingLabelWithString: "")
     private let warningsField = NSTextField(wrappingLabelWithString: "")
     private let factoryField = NSTextField(wrappingLabelWithString: "")
-    private lazy var factoryButton = ThemedButton(title: "Use Default", target: self, action: #selector(useFactory))
-    private lazy var factoryRow = NSStackView(views: [factoryField, factoryButton])
+    private lazy var resetButton = ThemedButton(title: "Reset", target: self, action: #selector(resetPressed))
     private let cellControl = ThemedSegmentedControl()
     private let search = KeycodeEntry()
     private lazy var recordButton = iconButton(KeyEditor.recordImage, "R", #selector(recordPressed))
@@ -163,18 +164,17 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         linesField.textColor = Theme.secondaryText
         factoryField.textColor = Theme.secondaryText
         warningsField.textColor = Theme.problem
-        factoryButton.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: nil)
-        factoryButton.imagePosition = .imageLeading
-        factoryButton.toolTip = "Go back to the template's default here: the key and its leds"
-        factoryRow.alignment = .firstBaseline
-        factoryRow.spacing = 8
-        let words = NSStackView(views: [titleField, shownField, linesField, factoryRow])
+        let words = NSStackView(views: [titleField, shownField, linesField, factoryField])
         words.orientation = .vertical
         words.alignment = .leading
         words.spacing = 3
-        let header = NSStackView(views: [keycap, words])
+        resetButton.danger = .fill
+        resetButton.toolTip = "Everything here as it was before you changed it: its keycode, leds, animation and haptic"
+        let header = NSStackView(views: [keycap, words, NSView(), resetButton])
         header.alignment = .top
         header.spacing = 12
+        header.setHuggingPriority(.defaultLow, for: .horizontal)
+        headerRow = header
         cellControl.target = self
         cellControl.action = #selector(cellChosen)
         cellControl.segmentDistribution = .fillEqually
@@ -240,6 +240,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
     }
 
     private var widths: [NSLayoutConstraint] = []
+    private var headerRow = NSView()
 
     /// The content's width, which the look decides (the pixel font is wider).
     private func widthConstraints() {
@@ -247,10 +248,10 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         let w = width
         // the stack's own width, and the wide rows across it inside its margins
         widths = [stack.widthAnchor.constraint(equalToConstant: w + 32)]
-            + [cellControl, search.view, ledControl, swatches].map { $0.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32) }
-        for f in [shownField, linesField, warningsField] { f.preferredMaxLayoutWidth = w - 64 }
+            + [headerRow, cellControl, search.view, ledControl, swatches].map { $0.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32) }
+        for f in [shownField, linesField, warningsField] { f.preferredMaxLayoutWidth = w - 150 }
         warningsField.preferredMaxLayoutWidth = w
-        factoryField.preferredMaxLayoutWidth = w - 180
+        factoryField.preferredMaxLayoutWidth = w - 150
         swatches.width = w
         NSLayoutConstraint.activate(widths)
     }
@@ -288,6 +289,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         led = min(led, max(0, leds.count - 1))
 
         titleField.stringValue = header.title
+        resetButton.isEnabled = header.canReset
         keycap.look = header.keycap
         keycap.isHidden = header.keycap == nil
         shownField.stringValue = cells.count == 1 ? cells[0].shown : ""
@@ -295,7 +297,7 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         linesField.stringValue = header.lines.joined(separator: "\n")
         linesField.isHidden = header.lines.isEmpty
         factoryField.stringValue = header.factory.map { "Default: \($0)" } ?? ""
-        factoryRow.isHidden = header.factory == nil
+        factoryField.isHidden = header.factory == nil
         warningsField.stringValue = header.warnings.joined(separator: "\n")
         warningsField.isHidden = header.warnings.isEmpty
         accessoryHolder.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -357,9 +359,20 @@ final class KeyEditor: NSObject, NSPopoverDelegate {
         reload()
     }
 
-    @objc private func useFactory() {
-        source?.editorUseFactory()
+    @objc private func resetPressed() {
+        stopRecording()
+        source?.editorReset()
         reload()
+    }
+
+    /// The editor's content as the popover shows it, for render-board.
+    func content() -> NSView {
+        build()
+        cell = 0
+        led = 0
+        search.clear()
+        reload()
+        return ThemedBackground(stack)
     }
 
     @objc private func transparentPressed() {

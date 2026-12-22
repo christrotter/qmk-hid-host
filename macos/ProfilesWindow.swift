@@ -238,7 +238,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var layerFieldLabels: [NSTextField] = []
     private let layerSave = ThemedButton(title: "Save Layers", target: nil, action: nil)
     private let layerDiscard = ThemedButton(title: "Discard Changes", target: nil, action: nil)
-    private let layerReset = ThemedButton(title: "Reset Layer", target: nil, action: nil)
+    private let layerReset = ThemedButton(title: "Reset All", target: nil, action: nil)
     // a board template's Release (board-templates.md, phase 3): the next version and a changelog line, shown only while
     // a template is being edited
     private let releaseBump = ThemedSegmentedControl(labels: BoardTemplates.Bump.allCases.map(\.title), trackingMode: .selectOne,
@@ -607,6 +607,7 @@ final class ProfilesWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate
         layerDiscard.toolTip = "Throw away the unsaved layer changes  ⌘."
         layerReset.target = self
         layerReset.action = #selector(resetLayer)
+        layerReset.danger = .fill
         layerReset.toolTip = "Put this layer back to the template the keyboard's firmware was built with; Save Layers to put that on the keyboard"
         layerMessage.textColor = Theme.secondaryText
         layerMessage.lineBreakMode = .byTruncatingTail

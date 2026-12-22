@@ -61,6 +61,9 @@ final class ThemedButton: NSButton {
     /// An on/off button's colour while it's on (the Logs tab's levels): filled with it in every look, a plain button
     /// while off. Set its type to `.pushOnPushOff`.
     var onColour: NSColor? { didSet { followState() } }
+    /// A button that throws edits away (the key editor's Reset): red, outlined or filled, in every look.
+    enum Danger { case outline, fill }
+    var danger: Danger? { didSet { needsDisplay = true } }
     private var observer: NSObjectProtocol?
     private var themeObserver: NSObjectProtocol?
     private var plainFont: NSFont?
@@ -162,7 +165,32 @@ final class ThemedButton: NSButton {
         return NSSize(width: max(28, pixelTextWidth(shownTitle) + 24), height: 24)
     }
 
+    /// Red: filled with white words, or outlined with red ones; pressed, a filled one darkens and an outlined one fills.
+    private func drawDanger(_ danger: Danger) {
+        // dimmed: the same button faded, so it still reads as Reset
+        let alpha: CGFloat = isEnabled ? 1 : 0.35
+        let red = NSColor.systemRed.withAlphaComponent(alpha)
+        let filled = danger == .fill || isHighlighted
+        let fill = filled ? (isHighlighted ? NSColor.systemRed.blended(withFraction: 0.25, of: .black) ?? red : red) : Theme.panelBackground
+        let words = filled ? NSColor.white.withAlphaComponent(isEnabled ? 1 : 0.8) : red
+        if Theme.isPixel {
+            let box = drawPixelBox(in: self, fill: fill, ink: red, shadow: !isHighlighted)
+            return drawCentred(shownTitle, in: box, colour: words)
+        }
+        let box = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 2.5), xRadius: 5, yRadius: 5)
+        fill.setFill()
+        box.fill()
+        red.setStroke()
+        box.lineWidth = 1.5
+        box.stroke()
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        let size = (title as NSString).size(withAttributes: [.font: font])
+        (title as NSString).draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2),
+                                 withAttributes: [.font: font, .foregroundColor: words])
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        if let danger { return drawDanger(danger) }
         guard Theme.isPixel else {
             super.draw(dirtyRect)
             if wantsAttention, isEnabled, let cell, let bold = attributedTitle.attribute(.font, at: 0, effectiveRange: nil) as? NSFont {

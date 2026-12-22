@@ -972,6 +972,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         if let slot = openSlotName, panels.contains(slot) {
             var header = KeyEditorHeader(title: editorSlots.first { $0.name == slot }?.title ?? slot)
             header.lines = ["Without a profile: the layers' colour. Shown from keyboard firmware 5.29.0."]
+            header.canReset = openSlotSets
             return header
         }
         guard let first = openRows.first else { return KeyEditorHeader(title: "") }
@@ -979,6 +980,7 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         var header = KeyEditorHeader(title: row.slot.title)
         header.lines = ["Without a profile: \(baseText(row.slot))"]
         header.warnings = layerKeyWarning(row.slot).map { [$0] } ?? []
+        header.canReset = openSlotSets
         if !row.slot.encoder {
             header.keycap = KeycapLook(label: row.selection.map(shortLabel) ?? baseLabel(row.slot), transparent: row.selection == nil,
                                        led: row.slot.led ? colourOf(row.led) : nil)
@@ -1127,8 +1129,32 @@ final class ProfileForm: NSObject, NSTextFieldDelegate, KeyEditorSource {
         setLedValue([hue, sat], targets[led])
     }
 
-    /// A profile has no factory to go back to: Revert, at the bottom of the tab, goes back to its saved version.
-    func editorUseFactory() {}
+    /// The open slot's own settings, each as the key it's kept under: what Reset empties.
+    private var openSlotSets: Bool {
+        guard let slot = openSlotName else { return false }
+        return openRows.contains { rows[$0].selection != nil || rows[$0].led != nil }
+            || stillLeds[slot] != nil || slotAnims[slot] != nil || slotTurns[slot] != nil
+            || [slot, "\(slot).ccw", "\(slot).cw"].contains { slotHaptics[$0] != nil }
+            || ringNames[slot].map { !$0.stringValue.isEmpty } == true
+    }
+
+    /// Reset: the slot as a profile just added has it, nothing set (Revert, at the bottom of the tab, goes back to the
+    /// saved version instead).
+    func editorReset() {
+        guard let slot = openSlotName else { return }
+        for i in openRows {
+            rows[i].selection = nil
+            rows[i].recorded = nil
+            rows[i].led = nil
+        }
+        stillLeds[slot] = nil
+        slotAnims[slot] = nil
+        slotTurns[slot] = nil
+        for key in [slot, "\(slot).ccw", "\(slot).cw"] { slotHaptics[key] = nil }
+        ringNames[slot]?.stringValue = ""
+        setStatus("")
+        notifyChange()
+    }
 
     // a key or dpad direction animates (R3), an encoder's still colour (R4) and a pedal (R6); the wing panel not yet
     private var openAnimSlot: String? {

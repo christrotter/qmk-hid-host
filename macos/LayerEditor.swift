@@ -39,6 +39,12 @@ final class LayerEditController: NSObject, KeyEditorSource {
         }
     }
 
+    /// A part's editor as it would open, for render-board.
+    func preview(layer: String, target: BoardTarget, name: String) -> NSView {
+        current = (layer, target, name)
+        return editor.content()
+    }
+
     /// Opens a part's editor by it.
     func open(layer: String, target: BoardTarget, name: String, at rect: NSRect, of view: NSView) {
         close()
@@ -203,7 +209,12 @@ final class LayerEditController: NSObject, KeyEditorSource {
             if let was = anim(base, target), let now = anim(layer, target), was != now {
                 parts.append(was == LedAnims.none ? "no animation" : "animation \(LedAnims.resolve(was, presets: animationPresets())?.preset ?? was)")
             }
+            if case .encoder(let e) = target, e < base.encoderTurns.count, e < layer.encoderTurns.count,
+               base.encoderTurns[e] != layer.encoderTurns[e] {
+                parts.append(base.encoderTurns[e] == LedAnims.none ? "turn transparent" : "turn \(base.encoderTurns[e])")
+            }
             header.factory = parts.isEmpty ? nil : parts.joined(separator: ", ")
+            header.canReset = !parts.isEmpty
         }
         return header
     }
@@ -394,11 +405,11 @@ final class LayerEditController: NSObject, KeyEditorSource {
     }
 
     /// The part's key and leds as the firmware has them, in one change.
-    func editorUseFactory() {
+    func editorReset() {
         guard let (layerName, target, name) = current, let base = factory(layerName) else { return }
         let keys = values(base, target), ledCells = leds(base, target)
         let anim = self.anim(base, target), haptic = haptics(base, target)
-        change(layerName, "Use Default for \(name)") { l in
+        change(layerName, "Reset \(name)") { l in
             switch (target, haptic) {
             case (.key(let index, _), let h?), (.dpad(let index, _), let h?): l.haptics[index] = h[0]
             case (.encoder(let e), let h?): l.encoderHaptics[e] = h

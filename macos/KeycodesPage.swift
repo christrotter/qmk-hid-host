@@ -329,20 +329,22 @@ final class KeycodeForm: NSView {
             foot.spacing = 10
             rows = [head, fieldsRow, result, message, foot]
         case .edit:
-            let head = NSStackView(views: [titleField, NSView(), label("Kind"), kindPopup])
+            let factory = ThemedButton(title: "Reset", target: self, action: #selector(factoryPressed))
+            factory.danger = .fill
+            factory.toolTip = "This keycode as the template has it, before you changed it; Save to keep that"
+            factoryButton = factory
+            let head = NSStackView(views: [titleField, NSView(), label("Kind"), kindPopup, factory])
             head.spacing = 10
             let describe = NSStackView(views: [label("Description"), detailField])
             describe.spacing = 10
             let delete = ThemedButton(title: "Delete", target: self, action: #selector(deletePressed))
-            let factory = ThemedButton(title: "Use Default", target: self, action: #selector(factoryPressed))
             deleteButton = delete
-            factoryButton = factory
             let everywhere = ThemedButton(title: "Take Off and Delete", target: self, action: #selector(deleteEverywherePressed))
             everywhere.isHidden = true
             everywhereButton = everywhere
             let cancel = ThemedButton(title: "Cancel", target: self, action: #selector(cancelPressed))
             cancel.keyEquivalent = "\u{1b}"
-            let buttons = NSStackView(views: [delete, everywhere, factory, NSView(), cancel, saveButton])
+            let buttons = NSStackView(views: [delete, everywhere, NSView(), cancel, saveButton])
             buttons.spacing = 8
             rows = [head, fieldsRow, result, message, describe, ledRow, buttons]
         }
@@ -456,6 +458,11 @@ final class KeycodeForm: NSView {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
+        // the keycode's field fills the row's width (Mod-tap, Layer-tap), else nothing says how wide it is
+        if views.contains(where: { $0 === keyBox }) {
+            stack.setHuggingPriority(.init(1), for: .horizontal)
+            keyBox.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
         return stack
     }
 
