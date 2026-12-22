@@ -208,9 +208,35 @@ cp "$REPO"/devices/*.json "$bundle/Contents/Resources/devices/"
 # built for MACOS_MIN, not swiftc's default (the SDK's version): developer tools newer than the Mac's macOS made an app
 # that macOS refused to open ("you can't use this app on this version of macOS")
 target="$(uname -m)-apple-macos$MACOS_MIN"
-swiftc -target "$target" -O -o "$bundle/Contents/MacOS/$TRAY" "$REPO"/macos/*.swift
+# One file per job, not one whole-module build: that ran on one core and took ~61 s for the app, this ~13 s (measured
+# 2026-12-22, 12 cores). The unsigned binaries are kept in SWIFT_CACHE with a hash of their sources, flags and compiler,
+# so a deploy that doesn't touch macos/ reuses them; they're signed in the bundle below, never in the cache.
+SWIFT_CACHE="$REPO/target/install-swift"
+swift_flags=(-target "$target" -O -no-whole-module-optimization)
+build_swift() { # name, then its sources
+    local name=$1 key cached="$SWIFT_CACHE/$1"
+    shift
+    key="$({
+        printf '%s\n' "${swift_flags[@]}"
+        xcode-select -p 2>&1 || true
+        swiftc --version 2>&1
+        for f in "$@"; do printf '%s\n' "${f#"$REPO"/}"; cat "$f"; done
+    } | shasum -a 256 | cut -d' ' -f1)"
+    if [ -f "$cached" ] && [ "$(cat "$cached.key" 2>/dev/null)" = "$key" ]; then
+        echo "  $name: sources unchanged, reusing the last build"
+    else
+        # built under its own name (the linker's signature takes its identifier from it), then moved into the cache
+        mkdir -p "$SWIFT_CACHE/new"
+        rm -f "$cached.key"
+        swiftc "${swift_flags[@]}" -j "$(sysctl -n hw.ncpu)" -o "$SWIFT_CACHE/new/$name" "$@"
+        mv -f "$SWIFT_CACHE/new/$name" "$cached"
+        echo "$key" >"$cached.key"
+    fi
+    cp "$cached" "$bundle/Contents/MacOS/$name"
+}
+build_swift "$TRAY" "$REPO"/macos/*.swift
 # the meeting keys' helper (src/providers/meeting.rs finds it here); inside the bundle, so it gets the app's permissions
-swiftc -target "$target" -O -o "$bundle/Contents/MacOS/qmk-meeting" "$REPO"/macos/meeting/*.swift
+build_swift qmk-meeting "$REPO"/macos/meeting/*.swift
 info="$bundle/Contents/Info.plist"
 plutil -create xml1 "$info"
 set_key() { plutil -insert "$2" "$3" "$4" "$1"; }
