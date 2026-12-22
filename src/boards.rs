@@ -103,8 +103,9 @@ struct Boards {
     active: HashMap<String, String>,
     /// per entry: the serial its connect thread has open
     connected: HashMap<String, String>,
-    /// serials being told they're inactive
-    inactive: HashSet<String>,
+    /// (entry, serial) being told they're inactive: keyed by entry, since each entry's watcher prunes only its own
+    /// boards (issue 56: a shared set was emptied every second by the other entries' watchers)
+    inactive: HashSet<(String, String)>,
     /// what usb-devices.json says, by entry
     entries: BTreeMap<String, Entry>,
 }
@@ -137,6 +138,19 @@ pub fn set_connected(name: &str, serial: Option<&str>) {
 /// The board the entry has open, if any.
 pub fn connected(name: &str) -> Option<String> {
     with(|b| b.connected.get(name).cloned())
+}
+
+/// Every board the host uses or was told to use, across the entries: each one's active board, the one its connect
+/// thread has open, and the one picked in Settings. The Bootloader tab's requests refuse these without live_board
+pub fn in_use() -> Vec<String> {
+    with(|b| {
+        let mut v: Vec<String> = b.active.values().chain(b.connected.values()).cloned().collect();
+        v.extend(b.entries.values().filter_map(|e| e.wanted.clone()));
+        v.retain(|s| !s.is_empty());
+        v.sort();
+        v.dedup();
+        v
+    })
 }
 
 /// The board with the keyboard's files (the file sync's): a connected entry that may have them (`_IDENT`), its serial,
@@ -239,7 +253,7 @@ pub fn watch(device: &Device) {
                 let changed = b.entries.get(&name) != Some(&entry);
                 b.entries.insert(name.clone(), entry);
                 // a board no longer here, or now active, stops being told it's inactive (its thread sees it's gone)
-                b.inactive.retain(|s| others.iter().any(|(o, _)| o == s));
+                b.inactive.retain(|(n, s)| *n != name || others.iter().any(|(o, _)| o == s));
                 changed
             });
             for (serial, info) in others {
@@ -256,7 +270,8 @@ pub fn watch(device: &Device) {
 /// A thread that sends `_INACTIVE` to a board once a second, until it's unplugged or becomes active. Only one per
 /// board; it opens the device for itself and reads nothing back.
 fn tell_inactive(name: &str, serial: String, info: hidapi::DeviceInfo) {
-    let started = with(|b| b.inactive.insert(serial.clone()));
+    let key = (name.to_string(), serial.clone());
+    let started = with(|b| b.inactive.insert(key.clone()));
     if !started {
         return;
     }
@@ -274,7 +289,7 @@ fn tell_inactive(name: &str, serial: String, info: hidapi::DeviceInfo) {
         };
         let mut buf = [0u8; 32];
         loop {
-            let still = with(|b| b.inactive.contains(&serial) && b.active.get(&name) != Some(&serial));
+            let still = with(|b| b.inactive.contains(&key) && b.active.get(&name) != Some(&serial));
             if !still || device.write(&packet).is_err() {
                 break;
             }
@@ -282,7 +297,7 @@ fn tell_inactive(name: &str, serial: String, info: hidapi::DeviceInfo) {
             while matches!(device.read_timeout(&mut buf, 0), Ok(n) if n > 0) {}
             std::thread::sleep(EVERY);
         }
-        with(|b| b.inactive.remove(&serial));
+        with(|b| b.inactive.remove(&key));
         tracing::info!("{name}: stopped telling {serial} it's inactive");
     });
 }

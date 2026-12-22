@@ -9,7 +9,7 @@
 // Runs on its own thread. Each request waits for its reply, so only one file packet is ever queued, and an app
 // profile push waits behind at most one of them.
 
-mod client;
+pub(crate) mod client;
 pub mod merge;
 mod store;
 
@@ -535,11 +535,15 @@ impl Worker {
         // flash-other.swift stages the other half's image through the keyboard's one write slot, and a BEGIN of ours
         // (layers.bin after the new image's factory file, a backup) replaces its open write (issue 48). Every file is
         // compared once it's over
-        if crate::providers::flash_run::flash_run_active() {
+        // a Bootloader run on this board (bootloader.rs) the same way: a wiped board's re-seeded factory layers.json
+        // mustn't be taken for an edit and pulled over this Mac's copy, and nothing of ours may land mid-wipe
+        let bootloader_run = crate::boards::files_board().is_some_and(|(serial, _)| crate::bootloader::claimed(&serial));
+        if crate::providers::flash_run::flash_run_active() || bootloader_run {
             if !self.paused {
                 self.paused = true;
-                tracing::info!("sync: paused for the flash run");
-                self.status("paused", "a firmware flash is under way".to_string());
+                let why = if bootloader_run { "the Bootloader tab's run on this board" } else { "the flash run" };
+                tracing::info!("sync: paused for {why}");
+                self.status("paused", if bootloader_run { "the Bootloader tab is working on this board" } else { "a firmware flash is under way" }.to_string());
                 let info = self.layers.info.clone();
                 self.write_layers_status(info.as_ref());
             }
@@ -559,7 +563,7 @@ impl Worker {
         }
         if self.paused {
             self.paused = false;
-            tracing::info!("sync: the flash run is over; checking every file");
+            tracing::info!("sync: the flash run or Bootloader run is over; checking every file");
             self.check_all = true;
             self.retry_at = None;
             self.retry_wait = RETRY_FIRST;

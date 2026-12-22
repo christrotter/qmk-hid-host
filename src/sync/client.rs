@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
+use crate::direct::Link;
 use crate::keyboard::requests::{Source, REPLIES};
 
 pub const FILES_TYPE: u8 = 0x0C;
@@ -24,6 +25,7 @@ const BUSY_WAIT: Duration = Duration::from_millis(20);
 #[repr(u8)]
 enum Sub {
     Info = 1,
+    List = 2,
     Meta = 3,
     Begin = 4,
     Data = 5,
@@ -80,7 +82,7 @@ pub struct Meta {
 }
 
 pub struct Client {
-    host_to_device: broadcast::Sender<Vec<u8>>,
+    link: Link,
     id: u8,
 }
 
@@ -116,9 +118,14 @@ fn set_name(p: &mut [u8], name: &str) {
 
 impl Client {
     pub fn new(host_to_device: broadcast::Sender<Vec<u8>>) -> Self {
+        Self::with_link(Link::Host(host_to_device))
+    }
+
+    /// A client for one board on a link of its own (direct.rs), or the host's channels.
+    pub fn with_link(link: Link) -> Self {
         // random start, so a restarted host doesn't repeat the id the keyboard last answered
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        Client { host_to_device, id: seed as u8 }
+        Client { link, id: seed as u8 }
     }
 
     fn request(&mut self, sub: Sub, fill: impl Fn(&mut [u8])) -> Result<Vec<u8>, Error> {
@@ -135,13 +142,28 @@ impl Client {
         let (kind, id) = (sub as u8, self.id);
         let give_up = Instant::now() + REQUEST_DEADLINE;
         while Instant::now() < give_up {
-            let expected = REPLIES.expect(Source::Feature(crate::ident::FILES), Box::new(move |d| d.len() >= 32 && d[2] == FILES_TYPE && d[3] == kind && d[4] == id));
-            if self.host_to_device.send(p.clone()).is_err() {
-                return Err(Error::NoReply); // no device connected
-            }
-            match expected.wait(REPLY_WAIT) {
-                Some(reply) if reply.data[5] == BUSY => std::thread::sleep(BUSY_WAIT), // still working on it: ask again
-                Some(reply) => return Ok(reply.data),
+            let reply = match &self.link {
+                Link::Host(tx) => {
+                    let expected = REPLIES.expect(Source::Feature(crate::ident::FILES), Box::new(move |d| d.len() >= 32 && d[2] == FILES_TYPE && d[3] == kind && d[4] == id));
+                    if tx.send(p.clone()).is_err() {
+                        return Err(Error::NoReply); // no device connected
+                    }
+                    expected.wait(REPLY_WAIT).map(|r| r.data)
+                }
+                Link::Direct(d) => {
+                    let matches = move |d: &[u8]| d.len() >= 32 && d[2] == FILES_TYPE && d[3] == kind && d[4] == id;
+                    match d.lock().unwrap().exchange(&p, &matches, REPLY_WAIT) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::debug!("files: {e}");
+                            return Err(Error::NoReply); // unplugged or reset
+                        }
+                    }
+                }
+            };
+            match reply {
+                Some(reply) if reply[5] == BUSY => std::thread::sleep(BUSY_WAIT), // still working on it: ask again
+                Some(reply) => return Ok(reply),
                 None => {}
             }
         }
@@ -173,6 +195,19 @@ impl Client {
 
     pub fn sync_end(&mut self, ok: bool) {
         let _ = self.request(Sub::SyncEnd, |p| p[6] = if ok { 0 } else { 1 });
+    }
+
+    // every file's name, in the keyboard's order
+    pub fn list(&mut self) -> Result<Vec<String>, Error> {
+        let mut names = vec![];
+        for index in 0..=u8::MAX {
+            let r = Self::check(self.request(Sub::List, |p| p[6] = index)?, "list")?;
+            if index >= r[7] {
+                break;
+            }
+            names.push(r[10..32].iter().take_while(|b| **b != 0).map(|b| *b as char).collect());
+        }
+        Ok(names)
     }
 
     // None if the keyboard doesn't have the file

@@ -4,7 +4,8 @@ import AppKit
 /// first, with which half runs which; on the right the selected build's preflight checks (a fail blocks the flash, a
 /// warning has to be acknowledged), then the walkthrough's steps while it flashes the keyboard, and the log. Build runs
 /// `build.sh build` through a login shell, for Homebrew's PATH. While the tab is open, a half that turns up in its
-/// bootloader for any reason is offered the selected build. The logic is in Flash.swift.
+/// bootloader for any reason is offered the selected build. The logic is in Flash.swift. Its Bootloader side
+/// (BootloaderPage.swift, the firmware's bootloader.md) puts tinyuf2 on a half through the STM32's DFU bootloader.
 final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDelegate {
     private(set) lazy var view: NSView = build()
     let undoManager = UndoManager()
@@ -17,8 +18,17 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private var statusKey = ""
     private var checks: [PreflightItem] = []
     private var run: FlashRun?
-    /// A walkthrough is under way: quitting would stop the host in the middle of it.
-    var isFlashing: Bool { run.map { !$0.finished } ?? false }
+    /// A walkthrough is under way, here or on the Bootloader side: quitting would stop the host in the middle of it.
+    var isFlashing: Bool { (run.map { !$0.finished } ?? false) || bootloader.isRunning }
+    /// The Firmware | Bootloader switch above the two sides
+    private let switcher = ThemedSegmentedControl(labels: ["Firmware", "Bootloader"], trackingMode: .selectOne, target: nil, action: nil)
+    private lazy var bootloader: BootloaderPage = {
+        let page = BootloaderPage(dir: dir)
+        page.hostRunning = { [weak self] in self?.hostRunning() ?? false }
+        return page
+    }()
+    private var firmwarePane: NSView!
+    private var showingBootloader: Bool { switcher.selectedSegment == 1 }
     private var building: Process?
     private var timer: Timer?
     private var showing = false
@@ -69,12 +79,14 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     }
 
     func didShow() {
+        if showingBootloader { bootloader.didShow(); return }
         showing = true
         reload()
         startTimer()
     }
 
     func didHide() {
+        bootloader.didHide()
         showing = false
         if run == nil || run!.finished { timer?.invalidate(); timer = nil } // a flash goes on with the tab hidden
     }
@@ -87,6 +99,46 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     // MARK: building the view
 
     private func build() -> NSView {
+        firmwarePane = buildFirmwarePane()
+        switcher.selectedSegment = 0
+        switcher.target = self
+        switcher.action = #selector(switched)
+        switcher.setToolTip("build.sh's builds, flashed through tinyuf2", forSegment: 0)
+        switcher.setToolTip("tinyuf2 and a build on a half through the STM32's own DFU bootloader: a new board, or a half without tinyuf2", forSegment: 1)
+        let root = NSView()
+        for v in [switcher, firmwarePane!, bootloader.view] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            switcher.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            switcher.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+        ])
+        for pane in [firmwarePane!, bootloader.view] {
+            NSLayoutConstraint.activate([
+                pane.topAnchor.constraint(equalTo: switcher.bottomAnchor, constant: 4),
+                pane.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+                pane.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+                pane.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            ])
+        }
+        bootloader.view.isHidden = true
+        return root
+    }
+
+    @objc private func switched() {
+        firmwarePane.isHidden = showingBootloader
+        bootloader.view.isHidden = !showingBootloader
+        if showingBootloader {
+            showing = false
+            bootloader.didShow()
+        } else {
+            bootloader.didHide()
+            didShow()
+        }
+    }
+
+    private func buildFirmwarePane() -> NSView {
         let column = NSTableColumn(identifier: .init("build"))
         table.addTableColumn(column)
         table.headerView = nil
@@ -471,7 +523,10 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     @objc private func retryLink() { run?.retryLink() }
 
     /// The app is quitting: the stripes come down with it.
-    func endFlashRun() { FlashRunFlag.update(dir: dir, build: nil) }
+    func endFlashRun() {
+        FlashRunFlag.update(dir: dir, build: nil)
+        BootloaderHost.endRun(dir: dir)
+    }
 
     @objc private func finishRun() {
         run = nil

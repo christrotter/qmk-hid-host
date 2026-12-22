@@ -4,9 +4,11 @@
 )]
 
 mod boards;
+mod bootloader;
 mod config;
 mod custom_keycodes;
 mod data_type;
+mod direct;
 mod firmware;
 mod ident;
 mod keyboard;
@@ -89,6 +91,8 @@ fn main() {
         let keyboard = Keyboard::new(device, reconnect_delay);
         keyboard.connect(host_to_device_sender, device_to_host_sender, is_connected_sender);
     }
+    // the Bootloader tab's pull, wipe and push, on a board named by its serial (bootloader.rs)
+    bootloader::start(config.devices.iter().map(direct::Kind::of).collect());
     run(host_to_device_sender, device_to_host_sender, is_connected_receiver);
 }
 

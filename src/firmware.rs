@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
+use crate::direct::Link;
 use crate::keyboard::requests::{self, Matcher, Policy, RequestError, Source, REPLIES};
 
 pub const FIRMWARE_TYPE: u8 = 0x11;
@@ -28,10 +29,12 @@ const SUB_READ: u8 = 0x03;
 const SUB_WRITE: u8 = 0x04;
 const SUB_REBOOT: u8 = 0x05;
 const SUB_BOOTLOADER: u8 = 0x06;
+const SUB_FACTORY_WIPE: u8 = 0x0A; // firmware 5.42.0 (this half), 5.43.0 (both halves, [10] 0)
 // the firmware's keys (firmware.c), so a stray packet can't do these
 const KEY_WRITE: &[u8; 4] = b"SETW";
 const KEY_REBOOT: &[u8; 4] = b"RBOT";
 const KEY_BOOTLOADER: &[u8; 4] = b"FLSH";
+const KEY_WIPE: &[u8; 4] = b"WIPE";
 const READ_MAX: usize = 22;
 const WRITE_MAX: usize = 16;
 const STATUS_OK: u8 = 0;
@@ -56,6 +59,8 @@ pub struct Identity {
     pub qmk_hash: String,
     pub settings_size: u16, // the connected half only
     pub schema_count: u8,
+    pub wiped: bool,       // a factory wipe erased this half's settings and files this boot (firmware 5.42.0)
+    pub wipe_failed: bool, // one was asked for and didn't finish
 }
 
 impl Identity {
@@ -71,7 +76,7 @@ impl Identity {
         format!("{}.{}.{}", self.version[0], self.version[1], self.version[2])
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         if !self.known {
             return json!({"known": false});
         }
@@ -84,6 +89,8 @@ impl Identity {
             "image": if self.crc_ready { json!({"length": self.length, "crc": format!("0x{:08x}", self.crc)}) } else { Value::Null },
             "split_fingerprint": format!("0x{:08x}", self.split),
             "qmk_hash": self.qmk_hash,
+            "wiped": self.wiped,
+            "wipe_failed": self.wipe_failed,
         })
     }
 }
@@ -116,6 +123,8 @@ pub(crate) fn parse_info(r: &[u8]) -> Identity {
         qmk_hash: r[23..29].iter().take_while(|b| **b != 0).map(|b| *b as char).collect(),
         settings_size: u16::from_be_bytes([r[29], r[30]]),
         schema_count: r[31],
+        wiped: flags & 0x20 != 0,
+        wipe_failed: flags & 0x40 != 0,
     }
 }
 
@@ -180,31 +189,62 @@ pub(crate) fn backup_json(this: &Identity, schema: &[Field], settings: &[u8], ta
 }
 
 pub struct FirmwareClient {
-    host_to_device: broadcast::Sender<Vec<u8>>,
+    link: Link,
     id: u16,
+}
+
+// the factory wipe's refusals (firmware.c's FW_* statuses)
+fn wipe_status(status: u8) -> String {
+    match status {
+        2 => "the keyboard refused the key".to_string(),
+        3 => "the firmware has no factory wipe (its settings aren't on the spi flash)".to_string(),
+        4 => "the other half didn't answer over the split cable, so nothing was wiped".to_string(),
+        5 => "the other half answered but won't wipe (it needs firmware 5.43.0), so nothing was wiped".to_string(),
+        s => format!("status {s}"),
+    }
 }
 
 impl FirmwareClient {
     pub fn new(host_to_device: broadcast::Sender<Vec<u8>>) -> Self {
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        FirmwareClient { host_to_device, id: (seed >> 4) as u16 }
+        Self::with_link(Link::Host(host_to_device))
     }
 
-    // one request, through the request layer (keyboard/requests.rs): resent with a new id until its reply comes or
-    // ATTEMPTS run out. every request is safe to resend
+    /// A client for one board on a link of its own (direct.rs), or the host's channels.
+    pub fn with_link(link: Link) -> Self {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        FirmwareClient { link, id: (seed >> 4) as u16 }
+    }
+
+    // one request, through the request layer (keyboard/requests.rs) or straight to a board (direct.rs): resent with a
+    // new id until its reply comes or ATTEMPTS run out. every request is safe to resend
     fn request(&mut self, sub: u8, args: &[u8]) -> Result<Vec<u8>, RequestError> {
         let policy = Policy { wait: REPLY_WAIT, attempts: ATTEMPTS };
+        let host_to_device = match &self.link {
+            Link::Host(tx) => tx.clone(),
+            Link::Direct(d) => {
+                let d = d.clone();
+                for _ in 0..ATTEMPTS {
+                    self.id = self.id.wrapping_add(1);
+                    let (p, want) = (packet(sub, self.id, args), self.id);
+                    let matches = move |r: &[u8]| r.len() >= 32 && r[2] == FIRMWARE_TYPE && r[3] == sub && u16::from_be_bytes([r[4], r[5]]) == want;
+                    match d.lock().unwrap().exchange(&p, &matches, REPLY_WAIT) {
+                        Ok(Some(r)) => return Ok(r),
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::debug!("firmware: {e}");
+                            return Err(RequestError::NoDevice);
+                        }
+                    }
+                }
+                return Err(RequestError::NoReply { attempts: ATTEMPTS, wait: REPLY_WAIT });
+            }
+        };
         let id = &mut self.id;
         // the device Build & Flash looks after is the one with settings: the keyboard. the pedals report firmware info
         // too, and their info isn't the keyboard's
-        requests::request(&self.host_to_device, &REPLIES, policy, Source::Feature(crate::ident::FW_SETTINGS), || {
+        requests::request(&host_to_device, &REPLIES, policy, Source::Feature(crate::ident::FW_SETTINGS), || {
             *id = id.wrapping_add(1);
-            let mut p = vec![0u8; 32];
-            p[0..2].copy_from_slice(&SOURCE_ID);
-            p[2] = FIRMWARE_TYPE;
-            p[3] = sub;
-            p[4..6].copy_from_slice(&id.to_be_bytes());
-            p[6..6 + args.len()].copy_from_slice(args);
+            let p = packet(sub, *id, args);
             let want = *id;
             let matches: Matcher = Box::new(move |d| d.len() >= 32 && d[2] == FIRMWARE_TYPE && d[3] == sub && u16::from_be_bytes([d[4], d[5]]) == want);
             (vec![p], matches)
@@ -279,6 +319,63 @@ impl FirmwareClient {
     pub fn bootloader(&mut self) -> Result<(), String> {
         self.keyed(SUB_BOOTLOADER, KEY_BOOTLOADER, "bootloader")
     }
+
+    /// The factory wipe (firmware 5.42.0; both halves 5.43.0): the half resets and erases its settings and files early in
+    /// the next boot. `both`: the other half too, over the split cable, or neither if it can't
+    pub fn factory_wipe(&mut self, both: bool) -> Result<(), String> {
+        let mut args = KEY_WIPE.to_vec();
+        args.push(if both { 0 } else { 1 });
+        let r = self.request(SUB_FACTORY_WIPE, &args).map_err(|e| format!("the factory wipe request: {e}"))?;
+        if r[6] != STATUS_OK {
+            return Err(format!("the factory wipe: {}", wipe_status(r[6])));
+        }
+        Ok(())
+    }
+
+    /// Writes settings and reads them back: each write must have landed. Returns the settings as read back
+    pub fn write_checked(&mut self, size: u16, writes: &[(u16, Vec<u8>)]) -> Result<Vec<u8>, String> {
+        for (offset, data) in writes {
+            if data.is_empty() || *offset as usize + data.len() > size as usize {
+                return Err(format!("a write of {} bytes at {offset} is outside the {size} bytes of settings", data.len()));
+            }
+        }
+        for (offset, data) in writes {
+            self.write_settings(*offset, data)?;
+        }
+        let back = self.read_settings(size)?;
+        for (offset, data) in writes {
+            let at = *offset as usize;
+            if back.get(at..at + data.len()) != Some(data.as_slice()) {
+                return Err(format!("the settings at {offset} read back as {}, not {}", hex(&back[at..(at + data.len()).min(back.len())]), hex(data)));
+            }
+        }
+        Ok(back)
+    }
+}
+
+fn packet(sub: u8, id: u16, args: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; 32];
+    p[0..2].copy_from_slice(&SOURCE_ID);
+    p[2] = FIRMWARE_TYPE;
+    p[3] = sub;
+    p[4..6].copy_from_slice(&id.to_be_bytes());
+    p[6..6 + args.len()].copy_from_slice(args);
+    p
+}
+
+/// A firmware-request.json / bootloader-request.json "writes" list: [{"offset", "hex"}]
+pub(crate) fn parse_writes(writes: &Value) -> Result<Vec<(u16, Vec<u8>)>, String> {
+    let writes = writes.as_array().ok_or("the request needs \"writes\"")?;
+    let mut planned = vec![];
+    for w in writes {
+        let offset = w["offset"].as_u64().ok_or("a write needs an \"offset\"")?;
+        let data = w["hex"].as_str().and_then(unhex).ok_or("a write needs \"hex\" bytes")?;
+        if offset > u16::MAX as u64 {
+            return Err(format!("a write at {offset} is outside the settings"));
+        }
+        planned.push((offset as u16, data));
+    }
+    Ok(planned)
 }
 
 pub struct FirmwareSync {
@@ -502,27 +599,9 @@ impl FirmwareSync {
             "reboot" => self.client.reboot(),
             "bootloader" => self.client.bootloader(),
             "write-settings" => {
-                let writes = request["writes"].as_array().ok_or("write-settings needs \"writes\"")?;
-                let mut planned = vec![];
-                for w in writes {
-                    let offset = w["offset"].as_u64().ok_or("a write needs an \"offset\"")? as usize;
-                    let data = w["hex"].as_str().and_then(unhex).ok_or("a write needs \"hex\" bytes")?;
-                    if data.is_empty() || offset + data.len() > this.settings_size as usize {
-                        return Err(format!("a write of {} bytes at {offset} is outside the {} bytes of settings", data.len(), this.settings_size));
-                    }
-                    planned.push((offset as u16, data));
-                }
-                for (offset, data) in &planned {
-                    self.client.write_settings(*offset, data)?;
-                }
+                let planned = parse_writes(&request["writes"])?;
                 // read back what was written: the half keeps it, or says why not
-                let back = self.client.read_settings(this.settings_size)?;
-                for (offset, data) in &planned {
-                    let at = *offset as usize;
-                    if back.get(at..at + data.len()) != Some(data.as_slice()) {
-                        return Err(format!("the settings at {offset} read back as {}, not {}", hex(&back[at..(at + data.len()).min(back.len())]), hex(data)));
-                    }
-                }
+                let back = self.client.write_checked(this.settings_size, &planned)?;
                 self.settings = Some(back);
                 if request["then_reboot"].as_bool() == Some(true) {
                     self.client.reboot()?;
