@@ -57,7 +57,8 @@ pub const FLASH_RUN: usize = 13;
 /// with animations (1.6.0; pedal_layers.rs, which goes by the block's format in their info); the pedals' layers-on-pedals.md
 pub const PEDAL_LAYERS: usize = 14;
 /// the keyboard's layer state, _LAYER_STATE, and the pedals' layer keys (keyboard 5.19.0); 2 with its clock and the
-/// demo's preset, for the pedals' animations (5.35.0; the host only relays it)
+/// demo's preset, for the pedals' animations (5.35.0); 3 with sleep and the sparkle palette, so the pedals sleep with it
+/// (5.40.0; the host only relays it)
 #[allow(dead_code)]
 pub const LAYER_STATE: usize = 15;
 /// demo mode, _DEMO (keyboard 5.34.0; providers/demo.rs)
