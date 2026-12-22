@@ -9,6 +9,7 @@ Rust host app that exchanges 32-byte Raw HID packets with QMK keyboards. This fo
 - `cargo run`, or `RUST_LOG=debug cargo run` for per-packet logs.
 - `cargo test`: the profile encoder, sync merge, the clock packet, and the WLED calls (`src/keyboard/tests.rs`: whole keyboard packets through `handle_packet` against a fake WLED, including sleep then wake). Behavior changes still need checking on a real keyboard (`verify` covers the layer path), so say when that hasn't been done.
 - Don't run `cargo fmt` across the repo: existing code isn't fmt-clean, so it creates unrelated diffs. Max line width is 140.
+- Claude skills (slash commands such as `/idea`) go in `~/.claude/skills/`, one folder per skill with its scripts, never in a repo's `.claude/skills/`: a project skill loads only in sessions started in that repo, and the mk22 setup spans several repos. A skill calls its own scripts by absolute path under `~/.claude/skills/` (the user, 2026-12-22; a skills repo of their own is planned).
 
 Non-doc pushes to `arc-hid-host` trigger `pre-release.yml`, which replaces the public `latest` release. Treat a push as a release.
 
