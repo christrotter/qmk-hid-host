@@ -558,7 +558,7 @@ enum BootloaderDrive {
         return nil
     }
 
-    /// The serial tinyuf2 (`~/git/tinyuf2` `ports/stm32f4/boards.c`, `board_usb_get_serial`) shows for a chip, from the USB
+    /// The serial tinyuf2 since d972c72 (`~/git/tinyuf2` `ports/stm32f4/boards.c`, `board_usb_get_serial`) shows for a chip, from the USB
     /// serial QMK sends (its 12-byte unique id in hex): uid[11], uid[10]+uid[2], uid[9], uid[8]+uid[0], uid[7], uid[6].
     /// Seen on the board 2026-12-24: 4C004200… is 377237843335
     static func tinyuf2Serial(fromUSB usb: String) -> String? {
@@ -585,9 +585,17 @@ enum BootloaderDrive {
         return out.sorted()
     }
 
-    /// The tinyuf2 serials of both halves of the board a half is on
+    /// The tinyuf2 serials of both halves of the board a half is on, in either form tinyuf2 has used: the 12-byte
+    /// chip id in hex (before `~/git/tinyuf2`'s d972c72, 2026-09-01: the daily board's, seen 2026-12-24 as
+    /// 4C0041001651353338373037) and the 6 mixed bytes after it (`tinyuf2Serial`; a board given tinyuf2 by the
+    /// Bootloader tab, seen as 377237843335)
     static func expected(dir: URL, serial: String) -> Set<String> {
-        Set(boardSerials(dir: dir, serial: serial).compactMap(tinyuf2Serial(fromUSB:)))
+        var out = Set<String>()
+        for s in boardSerials(dir: dir, serial: serial) {
+            if let mixed = tinyuf2Serial(fromUSB: s) { out.insert(mixed) }
+            if s.count >= 24 { out.insert(String(s.prefix(24)).uppercased()) }
+        }
+        return out
     }
 
     /// Why no drive was found while others are mounted, for the person: nil if there are none
@@ -829,6 +837,7 @@ final class FlashRun {
     /// the one with a tinyuf2 serial of one of the board's halves, and flash-other.swift opens this board (multiple-boards.md
     /// phase 3). nil when the run started with no keyboard talking: then any one bootloader drive, as before
     private var runBoard: String?
+    private var drivesLogged = "" // findDrive's last log line
     private var linking: Process?
     private var linkOutput = "" // flash-other.swift's last line, for a failure
     private var linkStarted = Date.distantPast // when flash-other.swift started, so an older flash-other-status.json isn't taken for its result
@@ -993,6 +1002,7 @@ final class FlashRun {
             waitingFor = FirmwareRequest.send(dir: dir, action: "bootloader", side: expectedSide)
         case .enter:
             if findDrive() { finishStep(); begin(.copy); return }
+            if let help = BootloaderDrive.othersHelp(expecting: runBoard != nil), instructions != help { instructions = help; onChange() }
             if let r = answer(status) {
                 if r.ok { log("\(sideName.capitalized) is entering its bootloader") }
                 else {
@@ -1251,6 +1261,15 @@ final class FlashRun {
     private func findDrive() -> Bool {
         let expect = runBoard.map { BootloaderDrive.expected(dir: dir, serial: $0) }
         drive = BootloaderDrive.find(expect: expect)?.url
+        // what was seen, each time it changes, so a drive that isn't taken says why in the log
+        let seen = (drive.map { ["\($0.lastPathComponent) (\(BootloaderDrive.usbSerial(of: $0) ?? "no serial read"), taken)"] } ?? [])
+            + BootloaderDrive.others.map { "\($0.url.lastPathComponent) (\($0.serial ?? "no serial read"))" }
+        let line = "bootloader drives: " + (seen.isEmpty ? "none" : seen.joined(separator: ", "))
+            + (expect.map { "; this board's would be " + $0.sorted().joined(separator: " or ") } ?? "; any one")
+        if line != drivesLogged {
+            drivesLogged = line
+            log(line)
+        }
         return drive != nil
     }
 
