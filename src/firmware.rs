@@ -546,7 +546,8 @@ impl FirmwareSync {
     fn ask_uids(&mut self) {
         // the picked board answered no _IDENT of the host's: just asked (a firmware before 5.48.0 doesn't answer)
         let has = self.direct.is_some()
-            || matches!(crate::ident::IDENTS.support(crate::ident::FW_INFO), crate::ident::Support::Has(v) if v >= crate::boards::UID_FEATURE_VERSION);
+            // the keyboard's version, not the pedals', which have this feature too (1.8.0)
+            || crate::ident::IDENTS.version_with(crate::ident::FW_INFO, crate::ident::FW_SETTINGS) >= crate::boards::UID_FEATURE_VERSION;
         if has && self.halves.as_ref().and_then(|h| h.board()).is_none() {
             self.halves = self.client.uids();
             match &self.halves {

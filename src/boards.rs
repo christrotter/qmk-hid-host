@@ -359,6 +359,15 @@ pub fn picked_serial() -> Option<String> {
     })
 }
 
+/// Every device of this product plugged in that has a serial, and its state ("active" or "inactive"), for pedals.rs
+pub fn plugged(product_id: u16) -> Vec<(String, String)> {
+    let pid = format!("0x{product_id:04x}");
+    with(|b| {
+        let entries = b.entries.values().filter(|e| e.product_id == pid);
+        entries.flat_map(|e| &e.devices).filter(|d| !d.serial.is_empty()).map(|d| (d.serial.clone(), d.state.clone())).collect()
+    })
+}
+
 /// The serial of a hidapi device, if it sent one.
 pub fn serial_of(info: &hidapi::DeviceInfo) -> Option<String> {
     info.serial_number().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)

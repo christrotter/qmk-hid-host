@@ -19,16 +19,24 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private var checks: [PreflightItem] = []
     private var run: FlashRun?
     /// A walkthrough is under way, here or on the Bootloader side: quitting would stop the host in the middle of it.
-    var isFlashing: Bool { (run.map { !$0.finished } ?? false) || bootloader.isRunning }
-    /// The Firmware | Bootloader switch above the two sides
-    private let switcher = ThemedSegmentedControl(labels: ["Firmware", "Bootloader"], trackingMode: .selectOne, target: nil, action: nil)
+    var isFlashing: Bool { runningHere || bootloader.isRunning || pedals.isRunning }
+    private var runningHere: Bool { run.map { !$0.finished } ?? false }
+    /// The Firmware | Bootloader | Pedals switch above the sides
+    private let switcher = ThemedSegmentedControl(labels: ["Firmware", "Bootloader", "Pedals"], trackingMode: .selectOne, target: nil, action: nil)
     private lazy var bootloader: BootloaderPage = {
         let page = BootloaderPage(dir: dir)
         page.hostRunning = { [weak self] in self?.hostRunning() ?? false }
         return page
     }()
+    /// The foot pedals' builds and their flash (PedalsFlashPage.swift)
+    private lazy var pedals: PedalsFlashPage = {
+        let page = PedalsFlashPage(dir: dir)
+        page.hostRunning = { [weak self] in self?.hostRunning() ?? false }
+        return page
+    }()
     private var firmwarePane: NSView!
     private var showingBootloader: Bool { switcher.selectedSegment == 1 }
+    private var showingPedals: Bool { switcher.selectedSegment == 2 }
     private var building: Process?
     private var timer: Timer?
     private var showing = false
@@ -94,6 +102,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
 
     func didShow() {
         if showingBootloader { bootloader.didShow(); return }
+        if showingPedals { pedals.didShow(); return }
         showing = true
         reload()
         startTimer()
@@ -101,6 +110,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
 
     func didHide() {
         bootloader.didHide()
+        pedals.didHide()
         showing = false
         if run == nil || run!.finished { setPick(nil); fillBoards() } // the host goes back to its own board
         if run == nil || run!.finished { timer?.invalidate(); timer = nil } // a flash goes on with the tab hidden
@@ -120,8 +130,9 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         switcher.action = #selector(switched)
         switcher.setToolTip("build.sh's builds, flashed through tinyuf2", forSegment: 0)
         switcher.setToolTip("tinyuf2 and a build on a half through the STM32's own DFU bootloader: a new board, or a half without tinyuf2", forSegment: 1)
+        switcher.setToolTip("The foot pedals' builds, flashed one foot at a time through the RP2040's own bootloader", forSegment: 2)
         let root = NSView()
-        for v in [switcher, firmwarePane!, bootloader.view] {
+        for v in [switcher, firmwarePane!, bootloader.view, pedals.view] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
         }
@@ -129,7 +140,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
             switcher.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
             switcher.centerXAnchor.constraint(equalTo: root.centerXAnchor),
         ])
-        for pane in [firmwarePane!, bootloader.view] {
+        for pane in [firmwarePane!, bootloader.view, pedals.view] {
             NSLayoutConstraint.activate([
                 pane.topAnchor.constraint(equalTo: switcher.bottomAnchor, constant: 4),
                 pane.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -138,20 +149,21 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
             ])
         }
         bootloader.view.isHidden = true
+        pedals.view.isHidden = true
         return root
     }
 
     @objc private func switched() {
-        firmwarePane.isHidden = showingBootloader
+        firmwarePane.isHidden = showingBootloader || showingPedals
         bootloader.view.isHidden = !showingBootloader
-        if showingBootloader {
+        pedals.view.isHidden = !showingPedals
+        if !showingBootloader { bootloader.didHide() }
+        if !showingPedals { pedals.didHide() }
+        if showingBootloader || showingPedals {
             showing = false
             if run == nil || run!.finished { setPick(nil); fillBoards() }
-            bootloader.didShow()
-        } else {
-            bootloader.didHide()
-            didShow()
         }
+        didShow()
     }
 
     private func buildFirmwarePane() -> NSView {
@@ -503,7 +515,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         if let run, !run.finished {
             run.tick()
         }
-        FlashRunFlag.update(dir: dir, build: isFlashing ? run?.build.name : nil, board: run?.board)
+        FlashRunFlag.update(dir: dir, build: runningHere ? run?.build.name : nil, board: run?.board)
         var archiveChanged = false
         if showing && Date().timeIntervalSince(archiveChecked) >= 1 {
             archiveChecked = Date()

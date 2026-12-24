@@ -523,27 +523,38 @@ enum BootloaderDrive {
     /// The permission has been seen to work on this Mac.
     static var accessSeen: Bool { UserDefaults.standard.bool(forKey: readOnce) }
 
-    /// The bootloader drive to flash. `expect`: the tinyuf2 serials it may have (both halves of the board being
-    /// flashed), or nil for any; but with more than one bootloader drive mounted, nil finds none (`others` has them), so
-    /// a copy never goes to a drive it can't tell is the right one.
-    static func find(expect: Set<String>? = nil) -> (url: URL, info: String)? {
+    /// A mounted bootloader drive. `port`: the USB port it's on (IOKit's locationID)
+    struct Drive { let url: URL, info: String, serial: String?, port: UInt32? }
+
+    /// The bootloader drives mounted: tinyuf2's (the keyboard's), or the RP2040's rom's (the pedals', the firmware's
+    /// multiple-boards.md phase 4), never both, so neither is offered the other's firmware.
+    static func mounted(rp2040: Bool) -> [Drive] {
         denied = nil
-        var drives: [(url: URL, info: String, serial: String?)] = []
+        var drives: [Drive] = []
         for volume in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? [] {
             guard let v = try? volume.resourceValues(forKeys: Set(keys)), v.volumeIsRemovable == true || v.volumeIsEjectable == true,
-                  (v.volumeTotalCapacity ?? .max) <= 256 << 20 else { continue } // tinyuf2's is a few MB
+                  (v.volumeTotalCapacity ?? .max) <= 256 << 20 else { continue } // tinyuf2's is a few MB, the RP2040's 128 MB
             let info = volume.appendingPathComponent("INFO_UF2.TXT")
             do {
                 let text = try String(contentsOf: info, encoding: .utf8)
                 if !accessSeen { UserDefaults.standard.set(true, forKey: readOnce) }
-                drives.append((volume, text, usbSerial(of: volume)))
+                guard text.contains("RPI-RP2") == rp2040 else { continue }
+                drives.append(Drive(url: volume, info: text, serial: usbSerial(of: volume), port: usbPort(of: volume)))
             } catch let error as CocoaError where error.code == .fileReadNoPermission {
                 denied = volume
             } catch {
                 continue // not a bootloader's drive
             }
         }
-        let pick: (url: URL, info: String, serial: String?)?
+        return drives
+    }
+
+    /// The bootloader drive to flash. `expect`: the tinyuf2 serials it may have (both halves of the board being
+    /// flashed), or nil for any; but with more than one bootloader drive mounted, nil finds none (`others` has them), so
+    /// a copy never goes to a drive it can't tell is the right one.
+    static func find(expect: Set<String>? = nil) -> (url: URL, info: String)? {
+        let drives = mounted(rp2040: false)
+        let pick: Drive?
         if let expect {
             pick = drives.first { $0.serial.map { expect.contains($0) } ?? false }
                 // a drive whose serial can't be read is taken only when it's the one bootloader drive mounted
@@ -555,21 +566,26 @@ enum BootloaderDrive {
         return pick.map { ($0.url, $0.info) }
     }
 
-    /// The USB serial of the device a volume is on (IOKit: the volume's media, then up through its parents to the USB
-    /// device), or nil if it can't be read
+    /// The USB serial of the device a volume is on, or nil if it can't be read
     static func usbSerial(of volume: URL) -> String? {
+        for key in ["USB Serial Number", "kUSBSerialNumberString"] {
+            if let v = usbProperty(key, of: volume) as? String, !v.isEmpty { return v.uppercased() }
+        }
+        return nil
+    }
+
+    /// The USB port it's on (IOKit's locationID, as UsbPort has a device's)
+    static func usbPort(of volume: URL) -> UInt32? { (usbProperty("locationID", of: volume) as? NSNumber)?.uint32Value }
+
+    /// A property of the USB device a volume is on (IOKit: the volume's media, then up through its parents)
+    private static func usbProperty(_ key: String, of volume: URL) -> Any? {
         guard let session = DASessionCreate(kCFAllocatorDefault),
               let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, volume as CFURL) else { return nil }
         let media = DADiskCopyIOMedia(disk)
         guard media != 0 else { return nil }
         defer { IOObjectRelease(media) }
         let options = IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
-        for key in ["USB Serial Number", "kUSBSerialNumberString"] {
-            if let v = IORegistryEntrySearchCFProperty(media, kIOServicePlane, key as CFString, kCFAllocatorDefault, options) as? String, !v.isEmpty {
-                return v.uppercased()
-            }
-        }
-        return nil
+        return IORegistryEntrySearchCFProperty(media, kIOServicePlane, key as CFString, kCFAllocatorDefault, options)
     }
 
     /// The serial tinyuf2 since d972c72 (`~/git/tinyuf2` `ports/stm32f4/boards.c`, `board_usb_get_serial`) shows for a chip, from the USB

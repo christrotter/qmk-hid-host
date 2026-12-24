@@ -16,6 +16,7 @@ mod layer_file;
 mod layers;
 mod led_anims;
 mod pedal_layers;
+mod pedals;
 mod picked;
 mod profiles;
 mod providers;
@@ -96,6 +97,8 @@ fn main() {
     bootloader::start(config.devices.iter().map(direct::Kind::of).collect());
     // Build & Flash on a board the host isn't using: its own link (picked.rs)
     picked::start(config.devices.iter().map(direct::Kind::of).collect());
+    // every set of foot pedals plugged in: its board id, what both feet run, its bootloader (pedals.rs)
+    pedals::start(config.devices.iter().map(direct::Kind::of).collect());
     run(host_to_device_sender, device_to_host_sender, is_connected_receiver);
 }
 

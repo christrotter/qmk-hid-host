@@ -35,10 +35,8 @@ pub const PROFILES: usize = 0;
 pub const KEYCODES: usize = 1;
 pub const FILES: usize = 2;
 pub const LAYERS: usize = 3;
-#[allow(dead_code)]
 pub const FW_INFO: usize = 4;
 pub const FW_SETTINGS: usize = 5;
-#[allow(dead_code)]
 pub const FW_BOOT: usize = 6;
 #[allow(dead_code)]
 pub const FLASH_OTHER: usize = 7;
@@ -164,7 +162,7 @@ pub fn feature_of(data: &[u8]) -> Option<usize> {
         (crate::profiles::PROFILE_TYPE, _) => Some(PROFILES),
         (crate::sync::FILES_TYPE, _) => Some(FILES),
         (crate::layers::LAYERS_TYPE, _) => Some(LAYERS),
-        (crate::firmware::FIRMWARE_TYPE, 0x01) => Some(FW_INFO),
+        (crate::firmware::FIRMWARE_TYPE, 0x01 | crate::boards::UID_SUB) => Some(FW_INFO),
         (crate::firmware::FIRMWARE_TYPE, 0x02..=0x04) => Some(FW_SETTINGS),
         (crate::firmware::FIRMWARE_TYPE, 0x05 | 0x06) => Some(FW_BOOT),
         (crate::firmware::FIRMWARE_TYPE, 0x07 | 0x08) => Some(FLASH_OTHER),
@@ -260,6 +258,12 @@ impl Idents {
     /// The connected devices that reported this feature
     pub fn devices_with(&self, f: usize) -> Vec<String> {
         self.devices.lock().unwrap().iter().filter(|(_, e)| e.ident().is_some_and(|i| i.feature(f) > 0)).map(|(d, _)| d.clone()).collect()
+    }
+
+    /// A feature's highest version among the connected devices that also have `with`; 0 if none does
+    pub fn version_with(&self, f: usize, with: usize) -> u8 {
+        let devices = self.devices.lock().unwrap();
+        devices.values().filter_map(Entry::ident).filter(|i| i.feature(with) > 0).map(|i| i.feature(f)).max().unwrap_or(0)
     }
 
     pub fn support(&self, f: usize) -> Support {
@@ -440,5 +444,15 @@ mod tests {
         assert!(keyboard_gone(&idents), "the keyboard unplugged, the pedals still in");
         idents.set("keyboard", None);
         assert!(!keyboard_gone(&idents), "a keyboard that didn't answer _IDENT");
+    }
+
+    // pedals 1.8.0 have FW_INFO 2; an older keyboard beside them mustn't be asked what only 2 answers
+    #[test]
+    fn the_keyboards_version_isnt_the_pedals() {
+        let idents = Idents::new();
+        idents.set("pedals", Ident::parse(&reply([1, 8, 0], 1, &[5, 0, 0, 0, 2, 0, 1])));
+        assert_eq!(idents.version_with(FW_INFO, FW_SETTINGS), 0);
+        idents.set("keyboard", Ident::parse(&reply([5, 47, 0], 1, &[8, 1, 2, 13, 1, 1, 2])));
+        assert_eq!(idents.version_with(FW_INFO, FW_SETTINGS), 1);
     }
 }
