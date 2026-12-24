@@ -43,6 +43,35 @@ pub fn flash_run_active() -> bool {
     active_at(&flash_run_path(), SystemTime::now())
 }
 
+// the board the run is on: flash-run.json's "board" (the usb serial of its half on the cable, as the app's run started
+// with), or None from an app before it said
+fn run_board() -> Option<String> {
+    let data = std::fs::read(flash_run_path()).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    v.get("board")?.as_str().filter(|b| !b.is_empty()).map(str::to_string)
+}
+
+// whether `board` (the run's) is `serial`'s board: the same serial, or another half of the same board (boards.json)
+fn same_board(board: &str, serial: &str) -> bool {
+    let (b, s) = (crate::boards::folder_name(board), crate::boards::folder_name(serial));
+    b == s || crate::boards::board_of(&b) == crate::boards::board_of(&s)
+}
+
+/// A run is on, on this board (picked.rs's board, by its serial); a run that names no board is on any
+pub fn flash_run_for(serial: &str) -> bool {
+    flash_run_active() && run_board().map_or(true, |b| same_board(&b, serial))
+}
+
+/// A run is on, on the board the host uses (or one that names no board): its stripes, and its sync held. A run on a board
+/// picked in Build & Flash's Board popup leaves the host's board alone
+pub fn flash_run_for_host() -> bool {
+    match (flash_run_active(), run_board(), crate::boards::files_board()) {
+        (false, _, _) => false,
+        (true, Some(b), Some((serial, _))) => same_board(&b, &serial),
+        (true, _, _) => true,
+    }
+}
+
 fn make_packet(on: bool) -> Vec<u8> {
     let mut data = vec![0u8; 32];
     data[0..2].copy_from_slice(&SOURCE_ID);
@@ -72,7 +101,7 @@ impl Provider for FlashRunProvider {
             let mut sent: Option<bool> = None;
             let mut last = std::time::Instant::now();
             while generation.load(Relaxed) == mine {
-                let on = flash_run_active();
+                let on = flash_run_for_host();
                 // off is sent once per start too, so a keyboard left showing the stripes by a run that ended while it
                 // was away drops them at once
                 if sent != Some(on) || (on && last.elapsed() >= Duration::from_millis(RESEND_MS)) {

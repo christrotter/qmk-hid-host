@@ -63,6 +63,11 @@ impl Direct {
         Ok(Direct { device, serial: serial.to_string() })
     }
 
+    /// Sends one packet that has no reply.
+    pub fn send(&self, packet: &[u8]) -> Result<(), String> {
+        self.device.write(packet).map(|_| ()).map_err(|e| format!("{}: write failed: {e}", self.serial))
+    }
+
     /// Sends one packet and waits up to `wait` for a reply `matches` takes; whatever else the board sends meanwhile is
     /// dropped. Ok(None) when nothing matching came; Err when the device can't be written or read (unplugged, reset).
     pub fn exchange(&self, packet: &[u8], matches: &dyn Fn(&[u8]) -> bool, wait: Duration) -> Result<Option<Vec<u8>>, String> {

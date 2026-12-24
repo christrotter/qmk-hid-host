@@ -72,6 +72,11 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private var boardsText: String?
     private var boardsSignature = ""
     private var pickedBoard: String? // nil: the board the host would use anyway
+    /// whose status and requests the page and a new run go by: a run keeps the ones it started with
+    private var files: FirmwareFiles {
+        if let run, !run.finished { return run.files }
+        return pickedBoard == nil ? .host : .picked
+    }
     private var pickWritten = Date.distantPast
     private var keyboardEntry: UsbDevices.Entry? // the mk22 entry of usb-devices.json, as last read
 
@@ -211,7 +216,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
 
         boardPopup.target = self
         boardPopup.action = #selector(boardPicked)
-        boardPopup.toolTip = "Which board to flash: the one the host uses, or another mk22 plugged in. Picking another switches the host to it (the one in use shows INACTIVE) until you pick the first again or leave this tab"
+        boardPopup.toolTip = "Which board to flash: the one the host uses, or another mk22 plugged in. The host talks to another on a connection of its own, and its own board carries on as it is"
         boardPopup.isHidden = true
         let page = makePage(content: split, bar: [note, buildButton, keepButton, trashButton, boardPopup, flashButton])
         followTheme(nil, textViews: [reportText, logText]) { [weak self] in self?.applyTheme() }
@@ -246,7 +251,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         let row = builds.firstIndex { $0.uf2 == keep } ?? (builds.isEmpty ? -1 : 0)
         if row >= 0 { table.selectRowIndexes([row], byExtendingSelection: false) }
         if keep != nil && selected?.uf2 == keep { acknowledge.state = acknowledged } // the same build: its warnings stay accepted
-        status = FirmwareStatus.read(dir: dir)
+        status = FirmwareStatus.read(dir: dir, file: files.status)
         refreshChecks()
     }
 
@@ -465,7 +470,9 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         let b = boardPopup.selectedItem?.representedObject as? String
         let home = keyboardEntry?.defaultBoard
         setPick(b.flatMap { b in home.map { $0.caseInsensitiveCompare(b) == .orderedSame } == true ? nil : b })
-        log(pickedBoard.map { "Board: \(formatSerial($0)) picked; the host switches to it (the one in use shows INACTIVE meanwhile)" } ?? "Board: back to the one in use")
+        log(pickedBoard.map { "Board: \(formatSerial($0)) picked; the host talks to it on a connection of its own" } ?? "Board: back to the one in use")
+        status = FirmwareStatus.read(dir: dir, file: files.status)
+        statusKey = ""
         refreshChecks()
     }
 
@@ -484,8 +491,8 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     }
 
     private func tick() {
-        let now = FirmwareStatus.read(dir: dir)
         _ = refreshBoards()
+        let now = FirmwareStatus.read(dir: dir, file: files.status)
         let key = [now.keyboard, now.match, now.this?.side, now.this?.imageCrc.map { String($0) }, now.other?.imageCrc.map { String($0) }, now.backup,
                    now.board, boardsSignature]
             .map { $0 ?? "-" }.joined(separator: "|") + "|\(hostRunning())"
@@ -496,7 +503,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         if let run, !run.finished {
             run.tick()
         }
-        FlashRunFlag.update(dir: dir, build: isFlashing ? run?.build.name : nil)
+        FlashRunFlag.update(dir: dir, build: isFlashing ? run?.build.name : nil, board: run?.board)
         var archiveChanged = false
         if showing && Date().timeIntervalSince(archiveChecked) >= 1 {
             archiveChecked = Date()
@@ -584,12 +591,12 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private func startFlash(reflash: Bool) {
         confirming = nil
         guard let b = selected, let repo else { updateControls(); return }
-        startRun(FlashRun(build: b, dir: dir, repo: repo, startAtDrive: false, reflash: reflash) { [weak self] in self?.log($0) })
+        startRun(FlashRun(build: b, dir: dir, repo: repo, startAtDrive: false, reflash: reflash, files: files) { [weak self] in self?.log($0) })
     }
 
     @objc private func flashDrive() {
         guard let b = selected, let repo else { return }
-        startRun(FlashRun(build: b, dir: dir, repo: repo, startAtDrive: true) { [weak self] in self?.log($0) })
+        startRun(FlashRun(build: b, dir: dir, repo: repo, startAtDrive: true, files: files) { [weak self] in self?.log($0) })
     }
 
     private func startRun(_ r: FlashRun) {

@@ -36,9 +36,10 @@ const EVERY: Duration = Duration::from_secs(1);
 /// an inactive board without a known board id is asked for it every this many passes
 const UID_ASK_EVERY: u32 = 5;
 pub const DEVICES_FILE: &str = "usb-devices.json";
-/// flash-board.json, next to the config: the board Build & Flash has picked, `{"entry", "board", "updated"}` (ms since
-/// the epoch). While it's fresh the host uses that board instead of the Settings pick, so a flash run reaches it; the
-/// app rewrites it every few seconds while the pick is on another board, and deletes it when it's back
+/// flash-board.json, next to the config: the board Build & Flash's Board popup has picked, `{"entry", "board",
+/// "updated"}` (ms since the epoch), when it isn't the one the host uses. The host's own board stays as it is: picked.rs
+/// talks to the picked one on a link of its own. The app rewrites it every few seconds while the pick is on another
+/// board, and deletes it when it's back
 pub const OVERRIDE_FILE: &str = "flash-board.json";
 /// a flash-board.json older than this is left behind (the app quit): ignored
 const OVERRIDE_FRESH: Duration = Duration::from_secs(15);
@@ -74,9 +75,10 @@ pub struct Entry {
     pub wanted_board: Option<String>,
     /// every serial seen for that board, both halves once known: the Bootloader tab refuses them all
     pub wanted_serials: Vec<String>,
-    /// the board Build & Flash picked (flash-board.json), while it's fresh: the host uses it instead of the Settings pick
+    /// the board Build & Flash's Board popup picked (flash-board.json), while it's fresh: picked.rs opens it on a link of
+    /// its own, and the host's board stays as it is
     pub flash_pick: Option<String>,
-    /// the board the host would use without that pick: its serial, and its board id
+    /// the board the host uses (the same as `active`; the app's popup marks it "(in use)"): its serial, and its board id
     pub default_active: Option<String>,
     pub default_board: Option<String>,
     /// the board the host uses, if any: its serial (the half with the cable)
@@ -345,10 +347,16 @@ pub fn files_board() -> Option<(String, bool)> {
     Some((serial, alone))
 }
 
-/// Build & Flash has picked a board (flash-board.json, fresh) for some entry: the file sync leaves the keyboard alone
-/// meanwhile, since a board picked to be flashed isn't one this Mac syncs with
-pub fn flash_pick_in_effect() -> bool {
-    with(|b| b.entries.values().any(|e| e.flash_pick.is_some()))
+/// The board picked in Build & Flash's Board popup, when it isn't the one the host uses: the usb serial of its half
+/// plugged in, for picked.rs to open
+pub fn picked_serial() -> Option<String> {
+    with(|b| {
+        b.entries.values().find_map(|e| {
+            let pick = folder_name(e.flash_pick.as_deref()?);
+            let d = e.devices.iter().find(|d| !d.serial.is_empty() && (folder_name(&d.serial) == pick || folder_name(&d.board) == pick))?;
+            (e.active.as_deref() != Some(d.serial.as_str())).then(|| d.serial.clone())
+        })
+    })
 }
 
 /// The serial of a hidapi device, if it sent one.
@@ -405,15 +413,10 @@ pub fn watch(device: &Device) {
                 Some(s) => b.defaults.insert(name.clone(), s.clone()),
                 None => b.defaults.remove(&name),
             });
-            // Build & Flash's pick wins while it's fresh and plugged in (only an inactive board is opened for it, so the
-            // one in use goes INACTIVE until the pick ends)
+            // Build & Flash's pick doesn't change the board the host uses (2026-12-24: taking it over moved the sync,
+            // profiles and the rest to the board being flashed); picked.rs reaches it on a link of its own
             let pick = flash_pick(&config_dir(), &name);
-            let picked = pick.as_deref().and_then(|p| present_for(&present, p));
-            let (active, reason) = match (&picked, &pick) {
-                (Some(s), _) => (Some(s.clone()), "picked in Build & Flash"),
-                (None, Some(_)) => (None, "the board picked in Build & Flash isn't plugged in"),
-                _ => (default_active.clone(), default_reason),
-            };
+            let (active, reason) = (default_active.clone(), default_reason);
             // a device that sends no serial can only be used while it's the only one: today's behaviour
             let (active, reason) = if present.is_empty() && unusable == 1 && wanted.is_none() {
                 (Some(String::new()), "the only one plugged in (it sends no serial)")

@@ -322,16 +322,18 @@ struct FirmwareStatus {
     let request: [String: Any]?
     /// the connected half's usb serial (the host's boards.rs): its settings backups are in settings-backups/<serial>/
     let board: String?
+    /// the status is of the board picked in Build & Flash's Board popup, on its own link (picked.rs)
+    let picked: Bool
 
     static let file = "firmware-status.json"
 
-    /// Whether the host has written firmware-status.json since `date`.
-    static func written(dir: URL, after date: Date) -> Bool {
+    /// Whether the host has written firmware-status.json (or `file`) since `date`.
+    static func written(dir: URL, after date: Date, file: String = FirmwareStatus.file) -> Bool {
         let attrs = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(file).path)
         return (attrs?[.modificationDate] as? Date).map { $0 > date } ?? false
     }
 
-    static func read(dir: URL) -> FirmwareStatus {
+    static func read(dir: URL, file: String = FirmwareStatus.file) -> FirmwareStatus {
         let d = (try? Data(contentsOf: dir.appendingPathComponent(file))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         return FirmwareStatus(d)
     }
@@ -348,6 +350,7 @@ struct FirmwareStatus {
         settingsError = d?["settings_error"] as? String
         request = d?["request"] as? [String: Any]
         board = d?["board"] as? String
+        picked = d?["picked"] as? Bool ?? false
     }
 
     var connected: Bool { keyboard == "ok" || keyboard == "unsupported" || keyboard == "asking" }
@@ -359,7 +362,7 @@ enum FirmwareRequest {
     /// Asks the host for something (firmware.rs's actions); the answer turns up in firmware-status.json's request,
     /// under the id returned.
     @discardableResult
-    static func send(dir: URL, action: String, side: String? = nil, extra: [String: Any] = [:]) -> String {
+    static func send(dir: URL, action: String, side: String? = nil, extra: [String: Any] = [:], file: String = FirmwareRequest.file) -> String {
         let id = UUID().uuidString
         var body: [String: Any] = ["id": id, "action": action]
         if let side { body["side"] = side }
@@ -369,6 +372,17 @@ enum FirmwareRequest {
         }
         return id
     }
+}
+
+/// Which board Build & Flash talks to: the host's own (firmware-status.json, firmware-request.json), or the one picked in
+/// its Board popup, which the host reaches on a link of its own (picked.rs: firmware-status-picked.json,
+/// firmware-request-picked.json, the same shapes), so the host's board carries on as it is (multiple-boards.md).
+struct FirmwareFiles: Equatable {
+    let status: String
+    let request: String
+    var picked: Bool { self != .host }
+    static let host = FirmwareFiles(status: FirmwareStatus.file, request: FirmwareRequest.file)
+    static let picked = FirmwareFiles(status: "firmware-status-picked.json", request: "firmware-request-picked.json")
 }
 
 /// A half in its bootloader: a mounted volume with tinyuf2's INFO_UF2.TXT.
@@ -706,11 +720,12 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
         let others = entry.devices.filter { $0.state != "active" }.map { formatSerial($0.serial) }
         let onIt = entry.active.map { a in status.board.map { $0.caseInsensitiveCompare(a) == .orderedSame } ?? false } ?? false
         if let pick = entry.flashPick {
-            // Build & Flash's board popup picked another board: the host switches to it (boards.rs) before anything starts
-            if onIt {
-                add("Boards", .pass, "flashing the board picked here (\(formatSerial(entry.activeBoard ?? pick))), not the one Settings uses (\(formatSerial(entry.defaultBoard ?? "?"))), which shows INACTIVE until you pick it again or leave this tab; its bootloader drive is told apart by its USB serial")
+            // Build & Flash's Board popup picked another board: the host talks to it on a link of its own (picked.rs),
+            // and its own board carries on as it is
+            if status.picked, let b = status.board, !b.isEmpty {
+                add("Boards", .pass, "flashing the board picked here (\(formatSerial(pick))) on a connection of its own; the board the host uses (\(formatSerial(entry.defaultBoard ?? entry.active ?? "?"))) carries on as it is, and its bootloader drive is told apart by its USB serial")
             } else {
-                add("Boards", .fail, "the host is switching to the board picked here (\(formatSerial(pick))): a few seconds" + (entry.active == nil ? " (\(entry.reason))" : ""))
+                add("Boards", .fail, "the host is opening the board picked here (\(formatSerial(pick))): a few seconds" + (status.keyboard == "no host" ? "" : " (\(status.keyboard))"))
             }
         } else if let active = entry.active, onIt {
             add("Boards", .pass, "\(entry.devices.count) \(entry.name) boards are plugged in: flashing the one in use (\(formatSerial(entry.activeBoard ?? active))); "
@@ -787,11 +802,14 @@ enum FlashRunFlag {
     static let refresh: TimeInterval = 5
     private static var written: Date?
 
-    static func update(dir: URL, build: String?) {
+    /// `board`: the usb serial of the run's board, so the host shows the stripes on it and holds its sync, and leaves
+    /// another board alone (flash_run.rs)
+    static func update(dir: URL, build: String?, board: String? = nil) {
         let url = dir.appendingPathComponent(file)
         if let build {
             if let written, Date().timeIntervalSince(written) < refresh { return }
-            let body: [String: Any] = ["build": build, "updated": Int(Date().timeIntervalSince1970 * 1000)]
+            var body: [String: Any] = ["build": build, "updated": Int(Date().timeIntervalSince1970 * 1000)]
+            if let board, !board.isEmpty { body["board"] = board }
             if let data = try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys]) {
                 try? data.write(to: url, options: .atomic)
             }
@@ -825,6 +843,8 @@ final class FlashRun {
     let dir: URL
     let repo: URL
     let reflash: Bool // flash a half even when it already runs this build
+    /// the board's status and request files: the host's own board, or the one picked in the Board popup
+    let files: FirmwareFiles
     private(set) var phase: Phase
     private(set) var half = 0 // 0 the first half flashed, 1 the second
     private(set) var steps: [Step] = []
@@ -846,6 +866,8 @@ final class FlashRun {
     /// phase 3). nil when the run started with no keyboard talking: then any one bootloader drive, as before
     private var runBoard: String?
     private var drivesLogged = "" // findDrive's last log line
+    /// the run's board, for flash-run.json (the host shows the stripes on it and holds its sync, and leaves another alone)
+    var board: String? { runBoard }
     private var linking: Process?
     private var linkOutput = "" // flash-other.swift's last line, for a failure
     private var linkStarted = Date.distantPast // when flash-other.swift started, so an older flash-other-status.json isn't taken for its result
@@ -854,11 +876,12 @@ final class FlashRun {
     private var otherAtStart: HalfStatus? // the other half as the connected one reported it before anything was flashed
     private var log: (String) -> Void
 
-    init(build: ArchivedBuild, dir: URL, repo: URL, startAtDrive: Bool, reflash: Bool = false, log: @escaping (String) -> Void) {
+    init(build: ArchivedBuild, dir: URL, repo: URL, startAtDrive: Bool, reflash: Bool = false, files: FirmwareFiles = .host, log: @escaping (String) -> Void) {
         self.build = build
         self.dir = dir
         self.repo = repo
         self.reflash = reflash
+        self.files = files
         self.log = log
         phase = startAtDrive ? .copy : .backup
         begin(startAtDrive ? .copy : .backup)
@@ -946,7 +969,7 @@ final class FlashRun {
     func restoreSettings() {
         guard let plan, let backup else { return }
         let writes = plan.expected(from: backup).filter { settingsProblem.contains($0.field.name) }.map { ["offset": $0.field.offset, "hex": hexString($0.bytes)] as [String: Any] }
-        waitingFor = FirmwareRequest.send(dir: dir, action: "write-settings", side: expectedSide, extra: ["writes": writes, "then_reboot": true])
+        waitingFor = FirmwareRequest.send(dir: dir, action: "write-settings", side: expectedSide, extra: ["writes": writes, "then_reboot": true], file: files.request)
         settingsProblem = []
         begin(.writeSettings)
     }
@@ -958,7 +981,7 @@ final class FlashRun {
     }
 
     func tick() {
-        let status = FirmwareStatus.read(dir: dir)
+        let status = FirmwareStatus.read(dir: dir, file: files.status)
         let elapsed = Date().timeIntervalSince(since)
         switch phase {
         case .backup:
@@ -987,7 +1010,7 @@ final class FlashRun {
             }
             if !asked {
                 asked = true
-                waitingFor = FirmwareRequest.send(dir: dir, action: "refresh", side: expectedSide)
+                waitingFor = FirmwareRequest.send(dir: dir, action: "refresh", side: expectedSide, file: files.request)
                 return
             }
             guard let r = answer(status) else {
@@ -1007,7 +1030,7 @@ final class FlashRun {
             }
             log("Backed up \(sideName)'s settings (\(status.backup ?? "?")); plan: \(plan!.summary)")
             begin(.enter)
-            waitingFor = FirmwareRequest.send(dir: dir, action: "bootloader", side: expectedSide)
+            waitingFor = FirmwareRequest.send(dir: dir, action: "bootloader", side: expectedSide, file: files.request)
         case .enter:
             if findDrive() { finishStep(); begin(.copy); return }
             if let help = BootloaderDrive.othersHelp(expecting: runBoard != nil), instructions != help { instructions = help; onChange() }
@@ -1037,7 +1060,7 @@ final class FlashRun {
                 // on a reflash the image doesn't change, so only a status the host wrote after the copy shows it's back:
                 // the reconnect rewrites it, and nothing does while the half is away (with the pedals plugged in the
                 // host never says offline, issue 34)
-                if let old = oldCrc, crc == old, crc != build.imageCrc || (reflash && !FirmwareStatus.written(dir: dir, after: since)) {
+                if let old = oldCrc, crc == old, crc != build.imageCrc || (reflash && !FirmwareStatus.written(dir: dir, after: since, file: files.status)) {
                     // the host hasn't seen the half go yet (firmware-status.json from before the copy), or it hasn't rebooted
                     if elapsed > 90 { begin(.failed("\(sideName) still runs its old build after 90 s: the copy didn't take. Double-tap its reset button and flash again")) }
                     return
@@ -1051,7 +1074,7 @@ final class FlashRun {
                 log("\(sideName.capitalized) runs \(build.name)")
                 if let plan, plan.verdict == .carried, let backup {
                     begin(.writeSettings)
-                    waitingFor = FirmwareRequest.send(dir: dir, action: "write-settings", side: expectedSide, extra: ["writes": plan.writes(from: backup), "then_reboot": true])
+                    waitingFor = FirmwareRequest.send(dir: dir, action: "write-settings", side: expectedSide, extra: ["writes": plan.writes(from: backup), "then_reboot": true], file: files.request)
                 } else if plan?.verdict == .kept, backup != nil {
                     begin(.verifySettings)
                 } else if differsFromBackup(status) {
@@ -1095,7 +1118,14 @@ final class FlashRun {
             }
         case .overlay:
             let layers = layersKeyboardState(dir: dir)
-            if layers == "paused" {
+            if files.picked {
+                // the host's layers-status.json is its own board's: the picked board's storage mounts 3-8 s after it
+                // enumerates (issue 51), and nothing of the host's watches it, so give it that before the staging
+                guard elapsed > 8 else { return }
+                log("The board picked here keeps its layers as they are; the host syncs only the board it uses")
+                finishStep()
+                afterHalf()
+            } else if layers == "paused" {
                 // the host leaves the keyboard's files alone during a run (issue 48) and checks the layers after it. The
                 // half mounts its storage 3-8 s after it enumerates, and flash-other.swift's staging fails with
                 // "no storage" before that (issue 51), so wait until the host has seen the files answer
@@ -1145,7 +1175,7 @@ final class FlashRun {
 
     private func afterHalf() {
         guard half == 0 else { begin(.finalCheck); return }
-        let status = FirmwareStatus.read(dir: dir)
+        let status = FirmwareStatus.read(dir: dir, file: files.status)
         // the other half isn't touched before this, so what it ran at the start still holds: the connected half, just
         // restarted, may not have heard from it yet, and its status then has no crc for it (issue 54)
         if !reflash, let want = build.imageCrc, status.other?.imageCrc == want || otherAtStart?.imageCrc == want {
@@ -1190,7 +1220,7 @@ final class FlashRun {
         p.currentDirectoryURL = linkTool.deletingLastPathComponent()
         // the board on the cable now, so another mk22 plugged in isn't the one flashed (flash-other.swift and the
         // keyboard-files.swift it stages with both read KEYBOARD_SERIAL)
-        if let serial = FirmwareStatus.read(dir: dir).board.flatMap({ $0.isEmpty ? nil : $0 }) ?? runBoard {
+        if let serial = FirmwareStatus.read(dir: dir, file: files.status).board.flatMap({ $0.isEmpty ? nil : $0 }) ?? runBoard {
             var env = ProcessInfo.processInfo.environment
             env["KEYBOARD_SERIAL"] = serial
             p.environment = env

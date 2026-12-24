@@ -16,6 +16,7 @@ mod layer_file;
 mod layers;
 mod led_anims;
 mod pedal_layers;
+mod picked;
 mod profiles;
 mod providers;
 mod sync;
@@ -93,6 +94,8 @@ fn main() {
     }
     // the Bootloader tab's pull, wipe and push, on a board named by its serial (bootloader.rs)
     bootloader::start(config.devices.iter().map(direct::Kind::of).collect());
+    // Build & Flash on a board the host isn't using: its own link (picked.rs)
+    picked::start(config.devices.iter().map(direct::Kind::of).collect());
     run(host_to_device_sender, device_to_host_sender, is_connected_receiver);
 }
 

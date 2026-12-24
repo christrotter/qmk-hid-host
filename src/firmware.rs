@@ -8,7 +8,7 @@
 // It writes firmware-status.json for the app whenever what it knows changes, and takes the app's requests from
 // firmware-request.json: refresh, write-settings (then read back), reboot, bootloader.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -20,6 +20,10 @@ use crate::keyboard::requests::{self, Matcher, Policy, RequestError, Source, REP
 pub const FIRMWARE_TYPE: u8 = 0x11;
 pub const STATUS_FILE: &str = "firmware-status.json";
 pub const REQUEST_FILE: &str = "firmware-request.json";
+/// the same for the board picked in Build & Flash's Board popup when it isn't the one the host uses (picked.rs): its own
+/// connection, so the board in use carries on as it is (the firmware's multiple-boards.md)
+pub const PICKED_STATUS_FILE: &str = "firmware-status-picked.json";
+pub const PICKED_REQUEST_FILE: &str = "firmware-request-picked.json";
 pub const BACKUP_DIR: &str = "settings-backups";
 
 const SOURCE_ID: [u8; 2] = [0xBA, 0xCE];
@@ -191,6 +195,8 @@ pub(crate) fn backup_json(this: &Identity, schema: &[Field], settings: &[u8], ta
 pub struct FirmwareClient {
     link: Link,
     id: u16,
+    /// a direct link's handle failed: the board went away (picked.rs opens it again)
+    pub lost: bool,
 }
 
 // the factory wipe's refusals (firmware.c's FW_* statuses)
@@ -212,12 +218,36 @@ impl FirmwareClient {
     /// A client for one board on a link of its own (direct.rs), or the host's channels.
     pub fn with_link(link: Link) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        FirmwareClient { link, id: (seed >> 4) as u16 }
+        FirmwareClient { link, id: (seed >> 4) as u16, lost: false }
     }
 
     // one request, through the request layer (keyboard/requests.rs) or straight to a board (direct.rs): resent with a
     // new id until its reply comes or ATTEMPTS run out. every request is safe to resend
     fn request(&mut self, sub: u8, args: &[u8]) -> Result<Vec<u8>, RequestError> {
+        let result = self.request_once(sub, args);
+        if matches!(result, Err(RequestError::NoDevice)) && matches!(self.link, Link::Direct(_)) {
+            self.lost = true; // its handle is dead (unplugged, or the half reset into its bootloader): open it again
+        }
+        result
+    }
+
+    /// A packet with no reply (FW_FLASH_RUN), straight to the board; false if it couldn't be written
+    pub fn notify(&mut self, sub: u8, args: &[u8]) -> bool {
+        self.id = self.id.wrapping_add(1);
+        let p = packet(sub, self.id, args);
+        match &self.link {
+            Link::Host(tx) => tx.send(p).is_ok(),
+            Link::Direct(d) => {
+                let ok = d.lock().unwrap().send(&p).is_ok();
+                if !ok {
+                    self.lost = true;
+                }
+                ok
+            }
+        }
+    }
+
+    fn request_once(&mut self, sub: u8, args: &[u8]) -> Result<Vec<u8>, RequestError> {
         let policy = Policy { wait: REPLY_WAIT, attempts: ATTEMPTS };
         let host_to_device = match &self.link {
             Link::Host(tx) => tx.clone(),
@@ -407,6 +437,11 @@ pub struct FirmwareSync {
     board: Option<String>,  // the connected board's usb serial (boards.rs): its backups go in settings-backups/<serial>/
     halves: Option<crate::boards::Halves>, // the last FW_UID reply, or None before one
     uids_asked: bool,       // FW_UID was asked (or isn't there to ask) since it connected
+    /// the board picked in Build & Flash, on a link of its own (picked.rs): its usb serial. It answers
+    /// firmware-request-picked.json and writes firmware-status-picked.json, and goes by nothing of the host's own
+    /// connection (_IDENT, the connected board)
+    direct: Option<String>,
+    flash_run_sent: Option<(bool, Instant)>, // direct only: the stripes, as last sent
 }
 
 impl FirmwareSync {
@@ -429,6 +464,43 @@ impl FirmwareSync {
             board: None,
             halves: None,
             uids_asked: false,
+            direct: None,
+            flash_run_sent: None,
+        }
+    }
+
+    /// For the board picked in Build & Flash (picked.rs): its own link, its own status and request files
+    pub fn for_picked(link: Link, dir: PathBuf, serial: String) -> Self {
+        let mut sync = FirmwareSync::new(broadcast::channel(1).0, dir);
+        sync.client = FirmwareClient::with_link(link);
+        sync.board = Some(serial.clone());
+        sync.direct = Some(serial);
+        sync
+    }
+
+    /// The picked board's serial, for picked.rs
+    pub fn direct_serial(&self) -> Option<&str> {
+        self.direct.as_deref()
+    }
+
+    /// Its link died (picked.rs drops it and opens the board again)
+    pub fn lost(&self) -> bool {
+        self.client.lost
+    }
+
+    fn status_file(&self) -> &'static str {
+        if self.direct.is_some() {
+            PICKED_STATUS_FILE
+        } else {
+            STATUS_FILE
+        }
+    }
+
+    fn request_file(&self) -> &'static str {
+        if self.direct.is_some() {
+            PICKED_REQUEST_FILE
+        } else {
+            REQUEST_FILE
         }
     }
 
@@ -472,7 +544,9 @@ impl FirmwareSync {
     // with each INFO refresh until the reply names the board (the right half alone doesn't know it until the halves
     // have swapped ids)
     fn ask_uids(&mut self) {
-        let has = matches!(crate::ident::IDENTS.support(crate::ident::FW_INFO), crate::ident::Support::Has(v) if v >= crate::boards::UID_FEATURE_VERSION);
+        // the picked board answered no _IDENT of the host's: just asked (a firmware before 5.48.0 doesn't answer)
+        let has = self.direct.is_some()
+            || matches!(crate::ident::IDENTS.support(crate::ident::FW_INFO), crate::ident::Support::Has(v) if v >= crate::boards::UID_FEATURE_VERSION);
         if has && self.halves.as_ref().and_then(|h| h.board()).is_none() {
             self.halves = self.client.uids();
             match &self.halves {
@@ -484,9 +558,36 @@ impl FirmwareSync {
     }
 
     pub fn task(&mut self, connected: bool, now: Instant) {
+        if self.direct.is_some() {
+            // picked.rs knows whether it's there; the host's connection says nothing about it
+            self.task_present(connected, now);
+            self.flash_run_task(connected, now);
+            return;
+        }
         // with the pedals plugged in, the keyboard going away (its bootloader, a reboot, the cable moved) doesn't restart
         // the providers, so `connected` stays true (issue 34)
         self.task_present(connected && !keyboard_gone(&crate::ident::IDENTS), now);
+    }
+
+    // the picked board's stripes (FW_FLASH_RUN) while a run on it is on, as the host's FlashRunProvider does for its own
+    // board: on a change, and every 2 s while on
+    fn flash_run_task(&mut self, connected: bool, now: Instant) {
+        let Some(serial) = self.direct.clone() else { return };
+        if !connected {
+            self.flash_run_sent = None; // it reboots without them; sent again when it's back
+            return;
+        }
+        let on = crate::providers::flash_run::flash_run_for(&serial);
+        let due = match self.flash_run_sent {
+            None => true,
+            Some((was, at)) => was != on || (on && now.duration_since(at) >= Duration::from_secs(2)),
+        };
+        if due && self.client.notify(crate::providers::flash_run::SUB_FLASH_RUN, &[on as u8]) {
+            if self.flash_run_sent.map(|(w, _)| w) != Some(on) {
+                tracing::info!("firmware: {serial} (picked in Build & Flash): flash run {}", if on { "on" } else { "off" });
+            }
+            self.flash_run_sent = Some((on, now));
+        }
     }
 
     fn task_present(&mut self, connected: bool, now: Instant) {
@@ -517,11 +618,13 @@ impl FirmwareSync {
         self.info_at = Some(now);
         // the board just connected, before its backup: the sync's pick_board can come later (it waits for the board id),
         // and a stale one put another board's settings in this board's folder (2026-12-24)
-        if let Some((serial, _)) = crate::boards::files_board() {
-            self.set_board(&serial);
+        if self.direct.is_none() {
+            if let Some((serial, _)) = crate::boards::files_board() {
+                self.set_board(&serial);
+            }
         }
         // every connected device answered _IDENT and none has settings (the pedals alone): nothing to ask
-        if let crate::ident::Support::Missing(why) = crate::ident::IDENTS.support(crate::ident::FW_SETTINGS) {
+        if let (None, crate::ident::Support::Missing(why)) = (&self.direct, crate::ident::IDENTS.support(crate::ident::FW_SETTINGS)) {
             tracing::info!("firmware: {why}");
             self.unsupported = true;
             self.unsupported_why = Some(why);
@@ -594,13 +697,14 @@ impl FirmwareSync {
     }
 
     fn take_request(&self) -> Option<Value> {
-        let path = self.dir.join(REQUEST_FILE);
+        let file = self.request_file();
+        let path = self.dir.join(file);
         let data = std::fs::read(&path).ok()?;
         let _ = std::fs::remove_file(&path);
         match serde_json::from_slice(&data) {
             Ok(v) => Some(v),
             Err(e) => {
-                tracing::warn!("firmware: ignoring {REQUEST_FILE}: {e}");
+                tracing::warn!("firmware: ignoring {file}: {e}");
                 Some(json!({"action": "unreadable", "error": e.to_string()}))
             }
         }
@@ -621,7 +725,7 @@ impl FirmwareSync {
 
     fn run(&mut self, request: &Value, action: &str, connected: bool, now: Instant) -> Result<(), String> {
         if let Some(e) = request["error"].as_str() {
-            return Err(format!("{REQUEST_FILE}: {e}"));
+            return Err(format!("{}: {e}", self.request_file()));
         }
         if !connected {
             return Err("no keyboard connected".to_string());
@@ -681,8 +785,10 @@ impl FirmwareSync {
             "settings_error": self.settings_error,
             "request": self.request,
             "unsupported_why": self.unsupported_why,
-            // what each connected device said to _IDENT (ident.rs), null for one that didn't answer
-            "devices": crate::ident::IDENTS.to_json(),
+            // what each connected device said to _IDENT (ident.rs), null for one that didn't answer; the picked board's
+            // status is about that board alone
+            "devices": if self.direct.is_some() { Value::Null } else { crate::ident::IDENTS.to_json() },
+            "picked": self.direct.is_some(),
         });
         if self.status.as_ref() == Some(&status) {
             return;
@@ -691,8 +797,8 @@ impl FirmwareSync {
         let mut out = status;
         out["at"] = Value::String(crate::sync::now());
         if let Ok(data) = serde_json::to_vec_pretty(&out) {
-            if let Err(e) = crate::sync::write_file(&status_path(&self.dir), &data) {
-                tracing::warn!("firmware: couldn't write {STATUS_FILE}: {e}");
+            if let Err(e) = crate::sync::write_file(&self.dir.join(self.status_file()), &data) {
+                tracing::warn!("firmware: couldn't write {}: {e}", self.status_file());
             }
         }
     }
@@ -704,7 +810,8 @@ pub(crate) fn keyboard_gone(idents: &crate::ident::Idents) -> bool {
     matches!(idents.support(crate::ident::FW_SETTINGS), crate::ident::Support::Missing(_))
 }
 
-fn status_path(dir: &Path) -> PathBuf {
+#[cfg(test)]
+fn status_path(dir: &std::path::Path) -> PathBuf {
     dir.join(STATUS_FILE)
 }
 
