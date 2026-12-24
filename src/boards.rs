@@ -64,6 +64,10 @@ pub struct Entry {
     pub product_id: String,
     /// the entry's `serial` in the config, if set
     pub wanted: Option<String>,
+    /// and the board it belongs to (boards.json), so the app shows a pick made by either half as its board
+    pub wanted_board: Option<String>,
+    /// every serial seen for that board, both halves once known: the Bootloader tab refuses them all
+    pub wanted_serials: Vec<String>,
     /// the board the host uses, if any: its serial (the half with the cable)
     pub active: Option<String>,
     /// and its board id
@@ -215,8 +219,15 @@ fn write_registry(dir: &Path) {
 
 /// The plugged-in serial that `want` names, as a serial or a board id, if any
 pub fn present_for(present: &[String], want: &str) -> Option<String> {
+    present_in(present, want, board_of)
+}
+
+// `want` is the serial itself, or any half of the same board: a pick made by the right half's serial (before the
+// board id was known) still finds the board with the cable in its left half
+fn present_in(present: &[String], want: &str, board_of: impl Fn(&str) -> String) -> Option<String> {
     let want = folder_name(want);
-    present.iter().find(|p| folder_name(p) == want).or_else(|| present.iter().find(|p| board_of(p) == want)).cloned()
+    let board = board_of(&want);
+    present.iter().find(|p| folder_name(p) == want).or_else(|| present.iter().find(|p| board_of(p) == board)).cloned()
 }
 
 /// The board this Mac synced with last: the sync/boards/ folder whose state.json changed last.
@@ -363,6 +374,8 @@ pub fn watch(device: &Device) {
                 name: name.clone(),
                 product_id: format!("0x{pid:04x}"),
                 wanted: wanted.clone(),
+                wanted_board: wanted.as_deref().filter(|w| !w.is_empty()).map(board_of),
+                wanted_serials: wanted.as_deref().filter(|w| !w.is_empty()).map(|w| serials_of(&board_of(w))).unwrap_or_default(),
                 active: active.clone().filter(|s| !s.is_empty()),
                 active_board: active.as_deref().filter(|s| !s.is_empty()).map(board_of),
                 reason: reason.to_string(),
@@ -564,6 +577,16 @@ mod tests {
         let mut info = uid_reply(0x03, &LEFT, &RIGHT);
         info[3] = 0x01;
         assert_eq!(parse_uids(&info), None);
+    }
+
+    #[test]
+    fn a_pick_finds_its_board_by_either_half() {
+        let reg = |s: &str| if s == "R" || s == "L" { "L".to_string() } else { s.to_string() };
+        // picked by the right half's serial, the cable now in the left
+        assert_eq!(present_in(&s(&["L", "X"]), "r", reg).as_deref(), Some("L"));
+        // picked by the board id, the cable in the right
+        assert_eq!(present_in(&s(&["R", "X"]), "L", reg).as_deref(), Some("R"));
+        assert_eq!(present_in(&s(&["X"]), "R", reg), None);
     }
 
     #[test]

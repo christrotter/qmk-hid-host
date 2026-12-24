@@ -180,7 +180,15 @@ enum BootloaderHost {
               let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let entries = d["entries"] as? [[String: Any]] else { return [] }
         return entries.filter { ($0["product_id"] as? String)?.lowercased() == "0xf022" }
-            .flatMap { e in [e["active"], e["wanted"]].compactMap { ($0 as? String)?.uppercased() } }
+            .flatMap { e in usedSerials(e) }
+    }
+
+    /// An entry's serials in use: the active half, the pick, and since the board id (multiple-boards.md phase 2) the
+    /// pick's board and every serial seen for it, so neither half of the host's board is offered
+    private static func usedSerials(_ e: [String: Any]) -> [String] {
+        var v = [e["active"], e["active_board"], e["wanted"], e["wanted_board"]].compactMap { ($0 as? String)?.uppercased() }
+        v += (e["wanted_serials"] as? [String] ?? []).map { $0.uppercased() }
+        return v.filter { !$0.isEmpty }
     }
 
     static func keyboards(dir: URL) -> [(serial: String, inUse: Bool)] {
@@ -189,10 +197,11 @@ enum BootloaderHost {
               let entries = d["entries"] as? [[String: Any]] else { return [] }
         var out: [(String, Bool)] = []
         for e in entries where (e["product_id"] as? String)?.lowercased() == "0xf022" {
-            let used = [e["active"], e["wanted"]].compactMap { ($0 as? String)?.uppercased() }
+            let used = usedSerials(e)
             for dev in e["devices"] as? [[String: Any]] ?? [] {
                 guard let s = (dev["serial"] as? String)?.uppercased(), !s.isEmpty else { continue }
-                out.append((s, used.contains(s)))
+                let board = (dev["board"] as? String)?.uppercased() ?? s
+                out.append((s, used.contains(s) || used.contains(board)))
             }
         }
         return out

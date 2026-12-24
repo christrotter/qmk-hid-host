@@ -334,6 +334,8 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
             instructions.stringValue = "A half is in its bootloader (\(drive.url.lastPathComponent)). Flash \(b.name) to it?"
         } else if BootloaderDrive.denied != nil {
             instructions.stringValue = BootloaderDrive.deniedHelp
+        } else if !busy, let help = BootloaderDrive.othersHelp(expecting: false) {
+            instructions.stringValue = help
         } else {
             instructions.stringValue = ""
         }

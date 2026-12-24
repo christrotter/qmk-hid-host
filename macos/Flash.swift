@@ -1,4 +1,6 @@
+import DiskArbitration
 import Foundation
+import IOKit
 
 // Build & Flash's logic (the firmware's build-and-flash.md, step 3), apart from its page (FlashPage.swift) so it can be
 // tried without a window: the firmware history build.sh keeps, a .uf2's checks, the host's firmware-status.json, the
@@ -492,17 +494,27 @@ struct FlashOtherStatus: Equatable {
 /// removable-volumes permission, asked for (once per Mac) the first time, which is while the half is in its bootloader and
 /// the keyboard can't click it (issue 31). So only small removable volumes are looked inside, not a USB stick someone
 /// plugs in, and a refused read is reported rather than looking like no drive.
+///
+/// With more than one board plugged in (the firmware's multiple-boards.md, phase 3) the drive is told apart by its USB
+/// serial, read from IOKit above the volume's media: tinyuf2's serial is 6 bytes mixed from the chip id
+/// (`tinyuf2Serial`), so the serials each half of the board being flashed would show are known before it gets there.
 enum BootloaderDrive {
     private static let readOnce = "bootloaderDriveRead" // the app has read one on this Mac, so macOS has said yes
     private static let keys: [URLResourceKey] = [.volumeIsRemovableKey, .volumeIsEjectableKey, .volumeTotalCapacityKey]
     /// A drive that looked like a bootloader's but that macOS wouldn't let the app read.
     private(set) static var denied: URL?
+    /// The last find's bootloader drives that weren't the one asked for: another board's, or (asked for any) more than one
+    private(set) static var others: [(url: URL, serial: String?)] = []
 
     /// The permission has been seen to work on this Mac.
     static var accessSeen: Bool { UserDefaults.standard.bool(forKey: readOnce) }
 
-    static func find() -> (url: URL, info: String)? {
+    /// The bootloader drive to flash. `expect`: the tinyuf2 serials it may have (both halves of the board being
+    /// flashed), or nil for any; but with more than one bootloader drive mounted, nil finds none (`others` has them), so
+    /// a copy never goes to a drive it can't tell is the right one.
+    static func find(expect: Set<String>? = nil) -> (url: URL, info: String)? {
         denied = nil
+        var drives: [(url: URL, info: String, serial: String?)] = []
         for volume in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? [] {
             guard let v = try? volume.resourceValues(forKeys: Set(keys)), v.volumeIsRemovable == true || v.volumeIsEjectable == true,
                   (v.volumeTotalCapacity ?? .max) <= 256 << 20 else { continue } // tinyuf2's is a few MB
@@ -510,14 +522,81 @@ enum BootloaderDrive {
             do {
                 let text = try String(contentsOf: info, encoding: .utf8)
                 if !accessSeen { UserDefaults.standard.set(true, forKey: readOnce) }
-                return (volume, text)
+                drives.append((volume, text, usbSerial(of: volume)))
             } catch let error as CocoaError where error.code == .fileReadNoPermission {
                 denied = volume
             } catch {
                 continue // not a bootloader's drive
             }
         }
+        let pick: (url: URL, info: String, serial: String?)?
+        if let expect {
+            pick = drives.first { $0.serial.map { expect.contains($0) } ?? false }
+                // a drive whose serial can't be read is taken only when it's the one bootloader drive mounted
+                ?? (drives.count == 1 && drives[0].serial == nil ? drives[0] : nil)
+        } else {
+            pick = drives.count == 1 ? drives[0] : nil
+        }
+        others = drives.filter { $0.url != pick?.url }.map { ($0.url, $0.serial) }
+        return pick.map { ($0.url, $0.info) }
+    }
+
+    /// The USB serial of the device a volume is on (IOKit: the volume's media, then up through its parents to the USB
+    /// device), or nil if it can't be read
+    static func usbSerial(of volume: URL) -> String? {
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, volume as CFURL) else { return nil }
+        let media = DADiskCopyIOMedia(disk)
+        guard media != 0 else { return nil }
+        defer { IOObjectRelease(media) }
+        let options = IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+        for key in ["USB Serial Number", "kUSBSerialNumberString"] {
+            if let v = IORegistryEntrySearchCFProperty(media, kIOServicePlane, key as CFString, kCFAllocatorDefault, options) as? String, !v.isEmpty {
+                return v.uppercased()
+            }
+        }
         return nil
+    }
+
+    /// The serial tinyuf2 (`~/git/tinyuf2` `ports/stm32f4/boards.c`, `board_usb_get_serial`) shows for a chip, from the USB
+    /// serial QMK sends (its 12-byte unique id in hex): uid[11], uid[10]+uid[2], uid[9], uid[8]+uid[0], uid[7], uid[6].
+    /// Seen on the board 2026-12-24: 4C004200… is 377237843335
+    static func tinyuf2Serial(fromUSB usb: String) -> String? {
+        let hex = Array(usb.prefix(24))
+        guard hex.count == 24 else { return nil }
+        var b: [UInt8] = []
+        for i in stride(from: 0, to: 24, by: 2) {
+            guard let v = UInt8(String(hex[i..<i + 2]), radix: 16) else { return nil }
+            b.append(v)
+        }
+        return [b[11], b[10] &+ b[2], b[9], b[8] &+ b[0], b[7], b[6]].map { String(format: "%02X", $0) }.joined()
+    }
+
+    /// Every USB serial seen for the board a half is on: the half's own, and the others boards.json (the host's
+    /// boards.rs) puts on the same board, so a cable moved to the other half still finds its drive
+    static func boardSerials(dir: URL, serial: String) -> [String] {
+        let key = serial.uppercased()
+        let reg = (try? Data(contentsOf: dir.appendingPathComponent("boards.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["serials"] as? [String: String] ?? [:]
+        let board = reg[key] ?? key
+        var out = Set(reg.filter { $0.value == board }.map(\.key))
+        out.insert(key)
+        out.insert(board)
+        return out.sorted()
+    }
+
+    /// The tinyuf2 serials of both halves of the board a half is on
+    static func expected(dir: URL, serial: String) -> Set<String> {
+        Set(boardSerials(dir: dir, serial: serial).compactMap(tinyuf2Serial(fromUSB:)))
+    }
+
+    /// Why no drive was found while others are mounted, for the person: nil if there are none
+    static func othersHelp(expecting: Bool) -> String? {
+        guard !others.isEmpty else { return nil }
+        let names = others.map { $0.url.lastPathComponent + ($0.serial.map { " (\($0))" } ?? "") }.joined(separator: ", ")
+        return expecting
+            ? "A bootloader drive is mounted, but not this board's: \(names). Leave it; this board's half needs to be in its bootloader"
+            : "More than one bootloader drive is mounted (\(names)): unplug the ones you're not flashing"
     }
 
     static let deniedHelp = "macOS won't let QMK HID Host use the bootloader drive: in System Settings › Privacy & Security › Files & Folders, turn on Removable Volumes under QMK HID Host, then double-tap the half's reset button"
@@ -612,13 +691,17 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
         add("Drive access", .warn, "the first flash on this Mac: macOS will ask to let QMK HID Host use a removable volume once the half is in its bootloader, when the keyboard and its trackball can't click Allow. Have a mouse or trackpad ready. Without one: unplug the cable and plug it back in (the prompt comes before anything is written, so the half starts its old firmware), click Allow, and flash again")
     }
 
-    // two keyboards plugged in: the bootloader's drive could be either one's, and the copy goes to whichever mounts
-    // first. Matching the drive to the board by its usb serial is multiple-boards.md's phase 3; until then, one board
+    // two keyboards plugged in (multiple-boards.md, phase 3): the run flashes the board the host uses, and finds its
+    // bootloader drive by the drive's USB serial, so the other one can stay plugged in
     let keyboards = Set(Devices.available("keyboard").map(\.id))
     for entry in usbDevices?.entries ?? [] where keyboards.contains(entry.name) && entry.devices.count > 1 {
         let others = entry.devices.filter { $0.state != "active" }.map { formatSerial($0.serial) }
-        add("One board", .fail, "\(entry.devices.count) \(entry.name) boards are plugged in: unplug the one you're not flashing (\(others.joined(separator: ", "))), "
-            + "since its bootloader's drive can't be told apart yet (multiple-boards.md, phase 3)")
+        if let active = entry.active, status.board.map({ $0.caseInsensitiveCompare(active) == .orderedSame }) ?? false {
+            add("Boards", .pass, "\(entry.devices.count) \(entry.name) boards are plugged in: flashing the one in use (\(formatSerial(entry.activeBoard ?? active))); "
+                + "the other (\(others.joined(separator: ", "))) stays as it is, and its bootloader drive is told apart by its USB serial")
+        } else {
+            add("Boards", .fail, "\(entry.devices.count) \(entry.name) boards are plugged in and the host isn't using one of them yet: pick one in Settings › Host settings")
+        }
     }
 
     switch status.keyboard {
@@ -740,7 +823,12 @@ final class FlashRun {
     private var waitingFor: String? // a request id
     private var asked = false // this phase's request went
     private var since = Date()
-    private var copying: Process?
+    private var copying = false // the copy to the bootloader drive is under way
+    private var drive: URL? // the bootloader drive found for this half
+    /// the USB serial of the board's half on the cable when the run started (firmware-status.json's board): its drive is
+    /// the one with a tinyuf2 serial of one of the board's halves, and flash-other.swift opens this board (multiple-boards.md
+    /// phase 3). nil when the run started with no keyboard talking: then any one bootloader drive, as before
+    private var runBoard: String?
     private var linking: Process?
     private var linkOutput = "" // flash-other.swift's last line, for a failure
     private var linkStarted = Date.distantPast // when flash-other.swift started, so an older flash-other-status.json isn't taken for its result
@@ -857,6 +945,7 @@ final class FlashRun {
         let elapsed = Date().timeIntervalSince(since)
         switch phase {
         case .backup:
+            if runBoard == nil, let b = status.board, !b.isEmpty { runBoard = b }
             guard status.keyboard == "ok", let this = status.this else {
                 // nothing to ask: by hand, settings unchecked
                 plan = SettingsPlan.make(old: nil, new: build.settings)
@@ -903,7 +992,7 @@ final class FlashRun {
             begin(.enter)
             waitingFor = FirmwareRequest.send(dir: dir, action: "bootloader", side: expectedSide)
         case .enter:
-            if BootloaderDrive.find() != nil { finishStep(); begin(.copy); return }
+            if findDrive() { finishStep(); begin(.copy); return }
             if let r = answer(status) {
                 if r.ok { log("\(sideName.capitalized) is entering its bootloader") }
                 else {
@@ -914,10 +1003,11 @@ final class FlashRun {
                 begin(.waitDrive)
             }
         case .waitDrive:
-            if BootloaderDrive.find() != nil { finishStep(); begin(.copy) }
+            if findDrive() { finishStep(); begin(.copy) }
             else if BootloaderDrive.denied != nil, !instructions.hasPrefix("macOS") { instructions = BootloaderDrive.deniedHelp; onChange() }
+            else if let help = BootloaderDrive.othersHelp(expecting: runBoard != nil), instructions != help { instructions = help; onChange() }
         case .copy:
-            if copying == nil { startCopy() }
+            if !copying { startCopy() }
         case .waitBack:
             if status.keyboard == "ok", let this = status.this {
                 if let side = expectedSide, this.side != side {
@@ -1080,6 +1170,14 @@ final class FlashRun {
         p.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
         p.arguments = [linkTool.path, build.uf2.path]
         p.currentDirectoryURL = linkTool.deletingLastPathComponent()
+        // the board on the cable now, so another mk22 plugged in isn't the one flashed (flash-other.swift and the
+        // keyboard-files.swift it stages with both read KEYBOARD_SERIAL)
+        if let serial = FirmwareStatus.read(dir: dir).board.flatMap({ $0.isEmpty ? nil : $0 }) ?? runBoard {
+            var env = ProcessInfo.processInfo.environment
+            env["KEYBOARD_SERIAL"] = serial
+            p.environment = env
+            log("flash-other: the board on the cable is \(serial)")
+        }
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
@@ -1149,39 +1247,58 @@ final class FlashRun {
         begin(.overlay)
     }
 
+    /// The board's drive, by its tinyuf2 serial once the run knows the board (`drive` keeps it for the copy)
+    private func findDrive() -> Bool {
+        let expect = runBoard.map { BootloaderDrive.expected(dir: dir, serial: $0) }
+        drive = BootloaderDrive.find(expect: expect)?.url
+        return drive != nil
+    }
+
+    // writes the .uf2 to the drive as NEW.UF2, as uf2conv.py --deploy did, but to this board's drive alone (uf2conv
+    // writes to every bootloader drive mounted). tinyuf2 restarts as soon as it has the last block, which can take the
+    // drive away before the file's close and fail a write that landed (issue 38): once bytes have gone, whether it took
+    // is the wait's to say, by the image the half comes back with
     private func startCopy() {
-        let script = repo.appendingPathComponent("util/uf2conv.py")
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        p.arguments = [script.path, "--deploy", build.uf2.path]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        p.terminationHandler = { [weak self] proc in
-            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        if drive == nil, !findDrive() {
+            if let help = BootloaderDrive.othersHelp(expecting: runBoard != nil) { begin(.failed(help)) }
+            else { begin(.failed("no bootloader drive to copy to: double-tap the half's reset button and try again")) }
+            return
+        }
+        guard let drive, let data = try? Data(contentsOf: build.uf2) else {
+            begin(.failed("couldn't read \(build.uf2.path)"))
+            return
+        }
+        copying = true
+        let target = drive.appendingPathComponent("NEW.UF2")
+        log("Copying \(build.uf2.lastPathComponent) to the bootloader drive \(drive.lastPathComponent)"
+            + (BootloaderDrive.usbSerial(of: drive).map { " (\($0))" } ?? ""))
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var written = 0
+            var failure: String?
+            if FileManager.default.createFile(atPath: target.path, contents: nil), let handle = try? FileHandle(forWritingTo: target) {
+                let chunk = 64 << 10
+                while written < data.count {
+                    let end = min(written + chunk, data.count)
+                    do { try handle.write(contentsOf: data[written..<end]) } catch { failure = "\(error.localizedDescription)"; break }
+                    written = end
+                }
+                do { try handle.close() } catch { if failure == nil { failure = "\(error.localizedDescription)" } }
+            } else {
+                failure = "couldn't create \(target.path)"
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.copying = nil
-                for line in out.split(separator: "\n") { self.log("uf2conv: \(line)") }
-                if proc.terminationStatus == 0 {
+                self.copying = false
+                if failure == nil {
+                    self.log("Copied \(data.count) bytes")
                     self.begin(.waitBack)
-                } else if out.contains("Flashing ") {
-                    // the write had started: tinyuf2 restarts as soon as it has the last block, which can take the drive
-                    // away before the file's close, and uf2conv then exits 1 on a copy that landed (issue 38). Whether it
-                    // did is the wait's to say, by the image the half comes back with
-                    self.log("uf2conv exited \(proc.terminationStatus) after it started writing; waiting to see which build \(self.sideName) comes back with")
+                } else if written > 0 {
+                    self.log("The copy stopped after \(written) of \(data.count) bytes (\(failure!)); waiting to see which build \(self.sideName) comes back with")
                     self.begin(.waitBack)
                 } else {
-                    self.begin(.failed("copying to the bootloader drive failed (uf2conv exit \(proc.terminationStatus)); double-tap reset and try again"))
+                    self.begin(.failed("copying to the bootloader drive failed (\(failure!)); double-tap reset and try again"))
                 }
             }
-        }
-        do {
-            try p.run()
-            copying = p
-            log("Copying \(build.uf2.lastPathComponent) to the bootloader drive")
-        } catch {
-            begin(.failed("couldn't run uf2conv.py: \(error)"))
         }
     }
 }

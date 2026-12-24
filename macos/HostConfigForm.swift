@@ -403,7 +403,8 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         let name = row.name.stringValue.trimmingCharacters(in: .whitespaces)
         let entry = UsbDevices.read(usbDevicesURL)?.entries.first { $0.name == name }
         let devices = (entry?.devices ?? []).filter { !$0.serial.isEmpty }
-        let serial = devices.first { $0.serial.caseInsensitiveCompare(wanted) == .orderedSame }?.boardId ?? wanted
+        let pickBoard = entry?.wanted.flatMap { $0.caseInsensitiveCompare(wanted) == .orderedSame ? entry?.wantedBoard : nil }
+        let serial = devices.first { $0.serial.caseInsensitiveCompare(wanted) == .orderedSame }?.boardId ?? pickBoard ?? wanted
         var serials: [String] = []
         for d in devices where !serials.contains(where: { $0.caseInsensitiveCompare(d.boardId) == .orderedSame }) { serials.append(d.boardId) }
         if !serial.isEmpty, !serials.contains(where: { $0.caseInsensitiveCompare(serial) == .orderedSame }) { serials.insert(serial, at: 0) }
@@ -586,6 +587,7 @@ struct UsbDevices {
     struct Entry {
         let name: String
         let wanted: String?
+        let wantedBoard: String?
         let active: String?
         let activeBoard: String?
         let reason: String
@@ -598,7 +600,8 @@ struct UsbDevices {
     static func parse(_ data: Data) -> UsbDevices? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let list = root["entries"] as? [[String: Any]] else { return nil }
         return UsbDevices(entries: list.map { e in
-            Entry(name: e["name"] as? String ?? "", wanted: e["wanted"] as? String, active: e["active"] as? String,
+            Entry(name: e["name"] as? String ?? "", wanted: e["wanted"] as? String, wantedBoard: e["wanted_board"] as? String,
+                  active: e["active"] as? String,
                   activeBoard: e["active_board"] as? String, reason: e["reason"] as? String ?? "",
                   devices: (e["devices"] as? [[String: Any]] ?? []).map {
                       Device(serial: $0["serial"] as? String ?? "", product: $0["product"] as? String ?? "",
