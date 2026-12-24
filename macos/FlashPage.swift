@@ -70,6 +70,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     /// so the whole run reaches it; back on the default, or the tab left, the file goes and the host switches back
     private let boardPopup = ThemedPopUpButton()
     private var boardsText: String?
+    private var boardsSignature = ""
     private var pickedBoard: String? // nil: the board the host would use anyway
     private var pickWritten = Date.distantPast
     private var keyboardEntry: UsbDevices.Entry? // the mk22 entry of usb-devices.json, as last read
@@ -430,7 +431,14 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         let text = try? String(contentsOf: dir.appendingPathComponent("usb-devices.json"), encoding: .utf8)
         guard text != boardsText else { return false }
         boardsText = text
-        keyboardEntry = text.flatMap { UsbDevices.parse(Data($0.utf8)) }?.entries.first { $0.productId.lowercased() == "0xf022" && !$0.devices.isEmpty }
+        let entry = text.flatMap { UsbDevices.parse(Data($0.utf8)) }?.entries.first { $0.productId.lowercased() == "0xf022" && !$0.devices.isEmpty }
+        // only what the popup and the checks show: the file can be rewritten with nothing in it changed (an older host
+        // listed the boards in no fixed order), and each refresh took the build list's selection away (2026-12-24)
+        let signature = [entry?.active, entry?.defaultBoard, entry?.flashPick, entry?.reason].map { $0 ?? "-" }.joined(separator: "|") + "|"
+            + (entry?.devices ?? []).map { "\($0.serial):\($0.boardId):\($0.state)" }.sorted().joined(separator: ",")
+        keyboardEntry = entry
+        guard signature != boardsSignature else { return false }
+        boardsSignature = signature
         fillBoards()
         return true
     }
@@ -477,10 +485,10 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
 
     private func tick() {
         let now = FirmwareStatus.read(dir: dir)
-        let boardsChanged = refreshBoards()
+        _ = refreshBoards()
         let key = [now.keyboard, now.match, now.this?.side, now.this?.imageCrc.map { String($0) }, now.other?.imageCrc.map { String($0) }, now.backup,
-                   now.board, keyboardEntry?.active]
-            .map { $0 ?? "-" }.joined(separator: "|") + "|\(hostRunning())|\(boardsChanged)"
+                   now.board, boardsSignature]
+            .map { $0 ?? "-" }.joined(separator: "|") + "|\(hostRunning())"
         status = now
         let found = BootloaderDrive.find()
         let driveChanged = (found?.url != drive?.url)
@@ -499,7 +507,12 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
             reload() // rereads the list and the status, and refreshes the checks
         } else if key != statusKey || driveChanged {
             statusKey = key
-            if showing { refreshChecks(); table.reloadData() }
+            if showing {
+                let row = table.selectedRow
+                refreshChecks()
+                table.reloadData()
+                if row >= 0 && row < builds.count && table.selectedRow != row { table.selectRowIndexes([row], byExtendingSelection: false) }
+            }
         } else {
             updateControls()
         }

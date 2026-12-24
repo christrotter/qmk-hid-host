@@ -345,6 +345,12 @@ pub fn files_board() -> Option<(String, bool)> {
     Some((serial, alone))
 }
 
+/// Build & Flash has picked a board (flash-board.json, fresh) for some entry: the file sync leaves the keyboard alone
+/// meanwhile, since a board picked to be flashed isn't one this Mac syncs with
+pub fn flash_pick_in_effect() -> bool {
+    with(|b| b.entries.values().any(|e| e.flash_pick.is_some()))
+}
+
 /// The serial of a hidapi device, if it sent one.
 pub fn serial_of(info: &hidapi::DeviceInfo) -> Option<String> {
     info.serial_number().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
@@ -371,11 +377,13 @@ pub fn watch(device: &Device) {
             if let Err(e) = api.refresh_devices() {
                 tracing::warn!("{name}: couldn't list usb devices: {e}");
             }
-            let matching: Vec<hidapi::DeviceInfo> = api
+            // sorted by serial: hidapi lists them in no fixed order, and usb-devices.json must only change when they do
+            let mut matching: Vec<hidapi::DeviceInfo> = api
                 .device_list()
                 .filter(|d| d.product_id() == pid && d.usage() == usage && d.usage_page() == usage_page)
                 .cloned()
                 .collect();
+            matching.sort_by_key(|d| serial_of(d).unwrap_or_default());
             let mut present: Vec<String> = matching.iter().filter_map(serial_of).collect();
             present.sort();
             present.dedup();

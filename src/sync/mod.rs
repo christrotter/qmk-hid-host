@@ -545,12 +545,31 @@ impl Worker {
         // a Bootloader run on this board (bootloader.rs) the same way: a wiped board's re-seeded factory layers.json
         // mustn't be taken for an edit and pulled over this Mac's copy, and nothing of ours may land mid-wipe
         let bootloader_run = crate::boards::files_board().is_some_and(|(serial, _)| crate::bootloader::claimed(&serial));
-        if crate::providers::flash_run::flash_run_active() || bootloader_run {
+        // and a board picked in Build & Flash's Board popup (boards.rs): it's there to be flashed, not synced with, so none
+        // of this Mac's files go to it and none of its come back (it had another Mac's, 2026-12-24)
+        let flash_pick = crate::boards::flash_pick_in_effect();
+        if crate::providers::flash_run::flash_run_active() || bootloader_run || flash_pick {
             if !self.paused {
                 self.paused = true;
-                let why = if bootloader_run { "the Bootloader tab's run on this board" } else { "the flash run" };
+                let why = if bootloader_run {
+                    "the Bootloader tab's run on this board"
+                } else if flash_pick {
+                    "the board picked in Build & Flash"
+                } else {
+                    "the flash run"
+                };
                 tracing::info!("sync: paused for {why}");
-                self.status("paused", if bootloader_run { "the Bootloader tab is working on this board" } else { "a firmware flash is under way" }.to_string());
+                self.status(
+                    "paused",
+                    if bootloader_run {
+                        "the Bootloader tab is working on this board"
+                    } else if flash_pick {
+                        "Build & Flash has picked another board"
+                    } else {
+                        "a firmware flash is under way"
+                    }
+                    .to_string(),
+                );
                 let info = self.layers.info.clone();
                 self.write_layers_status(info.as_ref());
             }

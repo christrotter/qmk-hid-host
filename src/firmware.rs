@@ -515,6 +515,11 @@ impl FirmwareSync {
 
     fn read_all(&mut self, now: Instant) {
         self.info_at = Some(now);
+        // the board just connected, before its backup: the sync's pick_board can come later (it waits for the board id),
+        // and a stale one put another board's settings in this board's folder (2026-12-24)
+        if let Some((serial, _)) = crate::boards::files_board() {
+            self.set_board(&serial);
+        }
         // every connected device answered _IDENT and none has settings (the pedals alone): nothing to ask
         if let crate::ident::Support::Missing(why) = crate::ident::IDENTS.support(crate::ident::FW_SETTINGS) {
             tracing::info!("firmware: {why}");
