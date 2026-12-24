@@ -252,6 +252,17 @@ impl FirmwareClient {
         .map(|reply| reply.data)
     }
 
+    /// Both halves' chip ids (FW_UID, firmware 5.48.0): None if it didn't answer
+    pub fn uids(&mut self) -> Option<crate::boards::Halves> {
+        match self.request(crate::boards::UID_SUB, &[]) {
+            Ok(r) => crate::boards::parse_uids(&r),
+            Err(e) => {
+                tracing::debug!("firmware: asked for the halves' ids: {e}");
+                None
+            }
+        }
+    }
+
     // 0: the connected half, 1: the other, as it last told the connected one
     // asked every INFO_EVERY, so a failure is logged at debug: FirmwareSync says what it means (unsupported, offline)
     pub fn info(&mut self, which: u8) -> Option<Identity> {
@@ -394,6 +405,8 @@ pub struct FirmwareSync {
     request: Option<Value>, // the last request's result
     status: Option<Value>,  // what firmware-status.json says, without its time
     board: Option<String>,  // the connected board's usb serial (boards.rs): its backups go in settings-backups/<serial>/
+    halves: Option<crate::boards::Halves>, // the last FW_UID reply, or None before one
+    uids_asked: bool,       // FW_UID was asked (or isn't there to ask) since it connected
 }
 
 impl FirmwareSync {
@@ -414,6 +427,8 @@ impl FirmwareSync {
             request: None,
             status: None,
             board: None,
+            halves: None,
+            uids_asked: false,
         }
     }
 
@@ -443,6 +458,29 @@ impl FirmwareSync {
         self.settings_error = None;
         self.backup = None;
         self.info_at = None;
+        self.halves = None;
+        self.uids_asked = false;
+    }
+
+    /// Whether it's been asked which board this is (FW_UID), so the sync can go by the answer: asked and answered or
+    /// not, or not a firmware that knows the request. False only in the moments after a connect
+    pub fn board_asked(&self) -> bool {
+        self.uids_asked
+    }
+
+    // asks FW_UID of a firmware that has it, and learns the board from the reply (boards.rs). Asked on connect, then
+    // with each INFO refresh until the reply names the board (the right half alone doesn't know it until the halves
+    // have swapped ids)
+    fn ask_uids(&mut self) {
+        let has = matches!(crate::ident::IDENTS.support(crate::ident::FW_INFO), crate::ident::Support::Has(v) if v >= crate::boards::UID_FEATURE_VERSION);
+        if has && self.halves.as_ref().and_then(|h| h.board()).is_none() {
+            self.halves = self.client.uids();
+            match &self.halves {
+                Some(h) => crate::boards::learn(h),
+                None => tracing::info!("firmware: the keyboard didn't say which halves it has"),
+            }
+        }
+        self.uids_asked = true;
     }
 
     pub fn task(&mut self, connected: bool, now: Instant) {
@@ -466,6 +504,7 @@ impl FirmwareSync {
                 self.this = Some(this);
                 self.other = self.client.info(1);
             }
+            self.ask_uids();
         }
         if let Some(request) = self.take_request() {
             let result = self.handle(&request, connected, now);
@@ -481,8 +520,10 @@ impl FirmwareSync {
             tracing::info!("firmware: {why}");
             self.unsupported = true;
             self.unsupported_why = Some(why);
+            self.uids_asked = true;
             return;
         }
+        self.ask_uids();
         let Some(this) = self.client.info(0) else {
             self.unsupported = true;
             tracing::info!("firmware: the keyboard didn't describe its firmware (older than 5.12.0?)");

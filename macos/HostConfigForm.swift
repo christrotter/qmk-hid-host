@@ -338,7 +338,7 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
         let row = Row(name: name, productId: productId, remove: remove, extra: extra)
         row.board.target = self
         row.board.action = #selector(boardChanged(_:))
-        row.board.toolTip = "Which of these the host uses when more than one is plugged in, by its USB serial (the board's config screen shows it on its GENERAL tab). "
+        row.board.toolTip = "Which of these the host uses when more than one is plugged in, by its board id: its left half's serial, which the config screen's GENERAL tab shows (SERIAL on the left half, OTHER on the right). "
             + "Automatic: the one connected, the only one plugged in, or the one this Mac synced with last. The others show INACTIVE"
         row.live.preferredMaxLayoutWidth = 420
         row.board.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
@@ -397,12 +397,17 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
 
     /// Fills a row's popup: Automatic, the board its entry names, and every one of its kind plugged in; then picks
     /// `serial` ("" Automatic).
-    private func selectBoard(_ row: Row, serial: String) {
+    /// Boards are listed by board id (the left half's serial, once the host has learned it; else the serial plugged
+    /// in), so a board is one item whichever half has the cable; a serial the entry names is shown as its board.
+    private func selectBoard(_ row: Row, serial wanted: String) {
         let name = row.name.stringValue.trimmingCharacters(in: .whitespaces)
         let entry = UsbDevices.read(usbDevicesURL)?.entries.first { $0.name == name }
-        var serials = entry?.devices.map(\.serial).filter { !$0.isEmpty } ?? []
+        let devices = (entry?.devices ?? []).filter { !$0.serial.isEmpty }
+        let serial = devices.first { $0.serial.caseInsensitiveCompare(wanted) == .orderedSame }?.boardId ?? wanted
+        var serials: [String] = []
+        for d in devices where !serials.contains(where: { $0.caseInsensitiveCompare(d.boardId) == .orderedSame }) { serials.append(d.boardId) }
         if !serial.isEmpty, !serials.contains(where: { $0.caseInsensitiveCompare(serial) == .orderedSame }) { serials.insert(serial, at: 0) }
-        let plugged = Set((entry?.devices ?? []).map { $0.serial.uppercased() })
+        let plugged = Set(devices.map { $0.boardId.uppercased() })
         row.board.removeAllItems()
         row.board.addItem(withTitle: "Board: Automatic")
         row.board.lastItem?.representedObject = ""
@@ -431,10 +436,10 @@ final class HostConfigForm: NSObject, NSTextFieldDelegate {
                 row.live.textColor = Theme.secondaryText
                 continue
             }
-            let others = entry.devices.filter { $0.state == "inactive" }.map { formatSerial($0.serial) }
+            let others = entry.devices.filter { $0.state == "inactive" }.map { describeBoard($0.boardId, serial: $0.serial) }
             var line: String
             if let active = entry.active {
-                line = "In use: \(formatSerial(active)) (\(entry.reason))."
+                line = "In use: \(describeBoard(entry.activeBoard ?? active, serial: active)) (\(entry.reason))."
             } else if entry.devices.isEmpty {
                 line = entry.wanted == nil ? "Not plugged in." : "Its board isn't plugged in."
             } else {
@@ -562,18 +567,27 @@ func formatSerial(_ serial: String) -> String {
     return groups.joined(separator: " ")
 }
 
+/// A board for the live line: its board id, and the half with the cable when that's the other one (the right half).
+func describeBoard(_ board: String, serial: String) -> String {
+    board.caseInsensitiveCompare(serial) == .orderedSame ? formatSerial(board) : "\(formatSerial(board)) (by its right half, \(formatSerial(serial)))"
+}
+
 /// usb-devices.json, the host's list of the boards it sees for each device entry (boards.rs).
 struct UsbDevices {
     struct Device {
         let serial: String
         let product: String
+        /// the board it's a half of (its left half's serial), or its serial while the host hasn't learned it
+        let board: String
         /// "active", "inactive" or "unusable"
         let state: String
+        var boardId: String { board.isEmpty ? serial : board }
     }
     struct Entry {
         let name: String
         let wanted: String?
         let active: String?
+        let activeBoard: String?
         let reason: String
         let devices: [Device]
     }
@@ -584,9 +598,11 @@ struct UsbDevices {
     static func parse(_ data: Data) -> UsbDevices? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let list = root["entries"] as? [[String: Any]] else { return nil }
         return UsbDevices(entries: list.map { e in
-            Entry(name: e["name"] as? String ?? "", wanted: e["wanted"] as? String, active: e["active"] as? String, reason: e["reason"] as? String ?? "",
+            Entry(name: e["name"] as? String ?? "", wanted: e["wanted"] as? String, active: e["active"] as? String,
+                  activeBoard: e["active_board"] as? String, reason: e["reason"] as? String ?? "",
                   devices: (e["devices"] as? [[String: Any]] ?? []).map {
-                      Device(serial: $0["serial"] as? String ?? "", product: $0["product"] as? String ?? "", state: $0["state"] as? String ?? "")
+                      Device(serial: $0["serial"] as? String ?? "", product: $0["product"] as? String ?? "",
+                             board: $0["board"] as? String ?? "", state: $0["state"] as? String ?? "")
                   })
         })
     }

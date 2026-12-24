@@ -11,6 +11,11 @@
 // once a second on a small thread of its own, so its appsense cell says INACTIVE instead of looking broken; it gets
 // nothing else, and none of its packets reach the host's channels. usb-devices.json, next to the config, lists them
 // all for the menu-bar app.
+//
+// A board is two halves, and either can have the cable, so its USB serial changes when the cable moves. Its *board id*
+// is its left half's chip id, written as that half's serial (phase 2, firmware 5.48.0's `_FIRMWARE` `FW_UID`): the
+// host learns it from the board's reply, keeps every serial it has seen for a board in boards.json next to the
+// config, and keys the sync state and the config's `serial` by it. A board it hasn't learned yet is its serial.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,15 +33,26 @@ const SOURCE_ID: [u8; 2] = [0xBA, 0xCE];
 /// how often the watcher lists the devices, and an inactive board is told so: under the firmware's
 /// UI_HEARTBEAT_TIMEOUT (2.5 s), as the heartbeat is
 const EVERY: Duration = Duration::from_secs(1);
+/// an inactive board without a known board id is asked for it every this many passes
+const UID_ASK_EVERY: u32 = 5;
 pub const DEVICES_FILE: &str = "usb-devices.json";
-/// sync/boards/<serial>/: each board's own sync state (sync/store.rs)
+/// sync/boards/<board id>/: each board's own sync state (sync/store.rs)
 pub const BOARDS_DIR: &str = "boards";
+/// boards.json, next to the config: every serial seen, and the board it belongs to
+pub const REGISTRY_FILE: &str = "boards.json";
+/// `_FIRMWARE` (0x11) `FW_UID` (0x0B; firmware 5.48.0, `_IDENT` byte 4 at 2): both halves' chip ids
+pub const FIRMWARE_TYPE: u8 = 0x11;
+pub const UID_SUB: u8 = 0x0B;
+pub const UID_FEATURE_VERSION: u8 = 2;
+const UID_LEN: usize = 12;
 
 /// One matching device on USB.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Seen {
     pub serial: String,
     pub product: String,
+    /// the board it's a half of, once known (boards.json); else its serial
+    pub board: String,
     /// "active" (the host uses it), "inactive" (told so), or "unusable" (it sends no serial, so it can't be told apart)
     pub state: String,
 }
@@ -48,8 +64,10 @@ pub struct Entry {
     pub product_id: String,
     /// the entry's `serial` in the config, if set
     pub wanted: Option<String>,
-    /// the board the host uses, if any
+    /// the board the host uses, if any: its serial (the half with the cable)
     pub active: Option<String>,
+    /// and its board id
+    pub active_board: Option<String>,
     /// why none is, or how this one was picked
     pub reason: String,
     pub devices: Vec<Seen>,
@@ -88,6 +106,119 @@ pub fn folder_name(serial: &str) -> String {
     serial.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase()
 }
 
+/// A chip id as QMK's USB serial prints it: the 12 bytes in hex, then the 4 zero bytes of the rest of `hardware_id_t`
+pub fn uid_serial(id: &[u8]) -> String {
+    let mut s: String = id.iter().map(|b| format!("{b:02X}")).collect();
+    s.push_str("00000000");
+    s
+}
+
+/// Both halves, as an `FW_UID` reply gives them
+#[derive(Debug, PartialEq, Clone)]
+pub struct Halves {
+    /// the half that answered (the one with the cable), as a serial
+    pub this: String,
+    /// the other half, once the halves have swapped ids
+    pub other: Option<String>,
+    pub this_left: bool,
+}
+
+impl Halves {
+    /// the board id: the left half's serial, if it's known which that is
+    pub fn board(&self) -> Option<String> {
+        if self.this_left {
+            Some(self.this.clone())
+        } else {
+            self.other.clone()
+        }
+    }
+}
+
+/// An `FW_UID` reply: [6] flags (0x01 the other's id known, 0x02 this half is the left), [7..18] this half's id,
+/// [19..30] the other's. None if it isn't one, or the id is blank (a device that doesn't know the request)
+pub fn parse_uids(r: &[u8]) -> Option<Halves> {
+    if r.len() < 7 + 2 * UID_LEN || r[2] != FIRMWARE_TYPE || r[3] != UID_SUB {
+        return None;
+    }
+    let this = &r[7..7 + UID_LEN];
+    if this.iter().all(|b| *b == 0) {
+        return None;
+    }
+    let other = &r[7 + UID_LEN..7 + 2 * UID_LEN];
+    let other_known = r[6] & 0x01 != 0 && other.iter().any(|b| *b != 0);
+    Some(Halves { this: uid_serial(this), other: other_known.then(|| uid_serial(other)), this_left: r[6] & 0x02 != 0 })
+}
+
+/// serial -> board id, as boards.json keeps them
+type Registry = BTreeMap<String, String>;
+
+fn read_registry(dir: &Path) -> Registry {
+    #[derive(serde::Deserialize)]
+    struct File {
+        #[serde(default)]
+        serials: Registry,
+    }
+    std::fs::read(dir.join(REGISTRY_FILE)).ok().and_then(|d| serde_json::from_slice::<File>(&d).ok()).map(|f| f.serials).unwrap_or_default()
+}
+
+/// The board a serial belongs to: the one learned for it, or the serial itself
+pub fn board_of(serial: &str) -> String {
+    let key = folder_name(serial);
+    with(|b| b.registry.get(&key).cloned()).unwrap_or(key)
+}
+
+/// Every serial seen for a board, the board's own included
+pub fn serials_of(board: &str) -> Vec<String> {
+    let board = folder_name(board);
+    let mut v: Vec<String> = with(|b| b.registry.iter().filter(|(_, v)| **v == board).map(|(k, _)| k.clone()).collect());
+    if !v.contains(&board) {
+        v.push(board);
+    }
+    v
+}
+
+/// Whether the board id of this serial is known: it's in boards.json
+pub fn known(serial: &str) -> bool {
+    with(|b| b.registry.contains_key(&folder_name(serial)))
+}
+
+/// What an FW_UID reply says: both halves' serials belong to its board. Only a reply that knows the board id (the
+/// left half's) teaches anything; boards.json is rewritten when it changed
+pub fn learn(halves: &Halves) {
+    let Some(board) = halves.board().map(|b| folder_name(&b)) else {
+        return;
+    };
+    let serials: Vec<String> = std::iter::once(halves.this.clone()).chain(halves.other.clone()).map(|s| folder_name(&s)).collect();
+    let changed = with(|b| {
+        let mut changed = false;
+        for s in &serials {
+            if b.registry.get(s) != Some(&board) {
+                b.registry.insert(s.clone(), board.clone());
+                changed = true;
+            }
+        }
+        changed
+    });
+    if changed {
+        tracing::info!("boards: {} {} board {board}", serials.join(" and "), if serials.len() > 1 { "are" } else { "is" });
+        write_registry(&config_dir());
+    }
+}
+
+fn write_registry(dir: &Path) {
+    let serials = with(|b| b.registry.clone());
+    let json = serde_json::to_vec_pretty(&serde_json::json!({"serials": serials})).unwrap_or_default();
+    if let Err(e) = crate::sync::write_file(&dir.join(REGISTRY_FILE), &json) {
+        tracing::warn!("couldn't write {REGISTRY_FILE}: {e}");
+    }
+}
+
+/// The plugged-in serial that `want` names, as a serial or a board id, if any
+pub fn present_for(present: &[String], want: &str) -> Option<String> {
+    let want = folder_name(want);
+    present.iter().find(|p| folder_name(p) == want).or_else(|| present.iter().find(|p| board_of(p) == want)).cloned()
+}
+
 /// The board this Mac synced with last: the sync/boards/ folder whose state.json changed last.
 pub fn last_synced(sync_dir: &Path) -> Option<String> {
     std::fs::read_dir(sync_dir.join(BOARDS_DIR))
@@ -108,13 +239,21 @@ struct Boards {
     inactive: HashSet<(String, String)>,
     /// what usb-devices.json says, by entry
     entries: BTreeMap<String, Entry>,
+    /// boards.json: serial -> board id
+    registry: Registry,
 }
 
 static BOARDS: Mutex<Option<Boards>> = Mutex::new(None);
 
 fn with<T>(f: impl FnOnce(&mut Boards) -> T) -> T {
     let mut guard = BOARDS.lock().unwrap();
-    let boards = guard.get_or_insert_with(|| Boards { active: HashMap::new(), connected: HashMap::new(), inactive: HashSet::new(), entries: BTreeMap::new() });
+    let boards = guard.get_or_insert_with(|| Boards {
+        active: HashMap::new(),
+        connected: HashMap::new(),
+        inactive: HashSet::new(),
+        entries: BTreeMap::new(),
+        registry: read_registry(&config_dir()),
+    });
     f(boards)
 }
 
@@ -146,6 +285,9 @@ pub fn in_use() -> Vec<String> {
     with(|b| {
         let mut v: Vec<String> = b.active.values().chain(b.connected.values()).cloned().collect();
         v.extend(b.entries.values().filter_map(|e| e.wanted.clone()));
+        // the pick is a board id: both its halves' serials
+        let boards: Vec<String> = b.entries.values().filter_map(|e| e.wanted.clone()).map(|w| folder_name(&w)).collect();
+        v.extend(b.registry.iter().filter(|(_, board)| boards.contains(board)).map(|(serial, _)| serial.clone()));
         v.retain(|s| !s.is_empty());
         v.sort();
         v.dedup();
@@ -202,7 +344,11 @@ pub fn watch(device: &Device) {
             present.dedup();
             let unusable = matching.iter().filter(|d| serial_of(d).is_none()).count();
             let sync_dir = config_dir().join("sync");
-            let choice = choose(&present, wanted.as_deref(), connected(&name).as_deref(), last_synced(&sync_dir).as_deref());
+            // the config's pick and the last sync are board ids (or serials, from before): each to the serial plugged in
+            // for it, so a board picked by its left half is found with the cable in the right
+            let wanted_now = wanted.as_deref().filter(|w| !w.is_empty()).map(|w| present_for(&present, w).unwrap_or_else(|| w.to_string()));
+            let last = last_synced(&sync_dir).and_then(|l| present_for(&present, &l));
+            let choice = choose(&present, wanted_now.as_deref().or(wanted.as_deref()), connected(&name).as_deref(), last.as_deref());
             let (active, reason) = match &choice {
                 Choice::Open(s, why) => (Some(s.clone()), *why),
                 Choice::None(why) => (None, *why),
@@ -218,6 +364,7 @@ pub fn watch(device: &Device) {
                 product_id: format!("0x{pid:04x}"),
                 wanted: wanted.clone(),
                 active: active.clone().filter(|s| !s.is_empty()),
+                active_board: active.as_deref().filter(|s| !s.is_empty()).map(board_of),
                 reason: reason.to_string(),
                 devices: matching
                     .iter()
@@ -230,7 +377,8 @@ pub fn watch(device: &Device) {
                         } else {
                             "inactive"
                         };
-                        Seen { serial, product: d.product_string().unwrap_or("").to_string(), state: state.to_string() }
+                        let board = if serial.is_empty() { String::new() } else { board_of(&serial) };
+                        Seen { serial, product: d.product_string().unwrap_or("").to_string(), board, state: state.to_string() }
                     })
                     .collect(),
             };
@@ -287,14 +435,29 @@ fn tell_inactive(name: &str, serial: String, info: hidapi::DeviceInfo) {
             // not taken off the list, so it isn't tried every second; the watcher drops it when it's unplugged
             return;
         };
+        // and asks for both halves' ids (FW_UID), so the board it belongs to is known before anyone picks it; a
+        // firmware before 5.48.0 doesn't answer, and it's asked again every few seconds until a reply names the board
+        let mut ask = [0u8; 32];
+        ask[0..2].copy_from_slice(&SOURCE_ID);
+        ask[2] = FIRMWARE_TYPE;
+        ask[3] = UID_SUB;
+        let mut asked: u32 = 0;
         let mut buf = [0u8; 32];
         loop {
             let still = with(|b| b.inactive.contains(&key) && b.active.get(&name) != Some(&serial));
             if !still || device.write(&packet).is_err() {
                 break;
             }
-            // what it sends (telemetry and the like need the heartbeat, so little) is read and dropped
-            while matches!(device.read_timeout(&mut buf, 0), Ok(n) if n > 0) {}
+            if !known(&serial) && asked % UID_ASK_EVERY == 0 {
+                let _ = device.write(&ask);
+            }
+            asked = asked.wrapping_add(1);
+            // what it sends (telemetry and the like need the heartbeat, so little) is read and dropped, but an id reply
+            while matches!(device.read_timeout(&mut buf, 0), Ok(n) if n > 0) {
+                if let Some(halves) = parse_uids(&buf) {
+                    learn(&halves);
+                }
+            }
             std::thread::sleep(EVERY);
         }
         with(|b| b.inactive.remove(&key));
@@ -311,9 +474,10 @@ fn write_devices(dir: &Path) {
     }
 }
 
-/// sync/boards/<serial>/ for a board
-pub fn board_dir(sync_dir: &Path, serial: &str) -> PathBuf {
-    sync_dir.join(BOARDS_DIR).join(folder_name(serial))
+/// sync/boards/<board id>/ for a board
+#[allow(dead_code)]
+pub fn board_dir(sync_dir: &Path, board: &str) -> PathBuf {
+    sync_dir.join(BOARDS_DIR).join(folder_name(board))
 }
 
 #[cfg(test)]
@@ -354,6 +518,52 @@ mod tests {
     fn two_boards_and_nothing_to_go_by_open_none() {
         assert_eq!(choose(&s(&["A", "B"]), None, None, Some("C")), Choice::None("more than one plugged in: pick one in Settings"));
         assert_eq!(choose(&s(&["A", "B"]), Some(""), None, None), Choice::None("more than one plugged in: pick one in Settings"));
+    }
+
+    fn uid_reply(flags: u8, this: &[u8], other: &[u8]) -> Vec<u8> {
+        let mut r = vec![0u8; 32];
+        r[0] = 0xF0;
+        r[1] = 0x22;
+        r[2] = FIRMWARE_TYPE;
+        r[3] = UID_SUB;
+        r[6] = flags;
+        r[7..7 + this.len()].copy_from_slice(this);
+        r[19..19 + other.len()].copy_from_slice(other);
+        r
+    }
+
+    const LEFT: [u8; 12] = [0x4C, 0x00, 0x41, 0x00, 0x16, 0x51, 0x35, 0x33, 0x38, 0x37, 0x30, 0x37];
+    const RIGHT: [u8; 12] = [0x4C, 0x00, 0x42, 0x00, 0x16, 0x51, 0x35, 0x33, 0x38, 0x37, 0x30, 0x37];
+
+    #[test]
+    fn a_uid_is_written_as_qmk_writes_the_serial() {
+        assert_eq!(uid_serial(&LEFT), "4C004100165135333837303700000000");
+    }
+
+    #[test]
+    fn the_board_is_the_left_halfs() {
+        let from_left = parse_uids(&uid_reply(0x03, &LEFT, &RIGHT)).unwrap();
+        let from_right = parse_uids(&uid_reply(0x01, &RIGHT, &LEFT)).unwrap();
+        assert_eq!(from_left.board().as_deref(), Some("4C004100165135333837303700000000"));
+        assert_eq!(from_right.board(), from_left.board());
+        assert_eq!(from_right.this, "4C004200165135333837303700000000");
+    }
+
+    #[test]
+    fn the_right_half_alone_doesnt_know_its_board() {
+        let h = parse_uids(&uid_reply(0x00, &RIGHT, &[])).unwrap();
+        assert_eq!(h.other, None);
+        assert_eq!(h.board(), None);
+        // the left half alone does: it's the board
+        assert!(parse_uids(&uid_reply(0x02, &LEFT, &[])).unwrap().board().is_some());
+    }
+
+    #[test]
+    fn a_blank_or_other_reply_is_none() {
+        assert_eq!(parse_uids(&uid_reply(0x03, &[0; 12], &RIGHT)), None);
+        let mut info = uid_reply(0x03, &LEFT, &RIGHT);
+        info[3] = 0x01;
+        assert_eq!(parse_uids(&info), None);
     }
 
     #[test]

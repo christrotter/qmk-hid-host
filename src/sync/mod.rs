@@ -460,9 +460,16 @@ impl Worker {
 
     // the board connected, for its own sync state (store.rs's use_board) and settings backups: the device with the
     // keyboard's files, by its usb serial (the firmware's multiple-boards.md)
+    // keyed by its board id (the left half's serial, boards.rs) once the firmware has been asked for it, so moving the
+    // cable keeps the board's state; checked every tick, since a right half alone learns its board only once the
+    // halves have swapped ids, and then the state moves to the board's
     fn pick_board(&mut self) {
         if let Some((serial, alone)) = crate::boards::files_board() {
-            self.store.use_board(&serial, alone);
+            if !self.firmware.board_asked() {
+                return;
+            }
+            let board = crate::boards::board_of(&serial);
+            self.store.use_board(&board, &serial, alone);
             self.firmware.set_board(&serial);
         }
     }
@@ -571,8 +578,8 @@ impl Worker {
             let info = self.layers.info.clone();
             self.write_layers_status(info.as_ref());
         }
-        if self.connected && !self.store.has_board() {
-            self.pick_board(); // the board's ident may have come in late
+        if self.connected {
+            self.pick_board(); // the board's ident or id may have come in late
         }
         // no file of a board is compared until it's known which board it is: another's base would be the wrong one
         if !self.connected || !self.store.has_board() || self.retry_at.is_some_and(|t| now < t) {

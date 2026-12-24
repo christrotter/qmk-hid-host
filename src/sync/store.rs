@@ -160,11 +160,28 @@ impl Store {
 
     /// The board connected is this one (its usb serial): its own state and bases from here on. `alone`: it's the only
     /// board of its kind plugged in, so the state from before boards had their own can only be this one's
-    pub fn use_board(&mut self, serial: &str, alone: bool) {
-        let folder = if serial.is_empty() { "NOSERIAL".to_string() } else { crate::boards::folder_name(serial) };
+    /// `board` is its board id (boards.rs), `serial` the half with the cable's, the same until the board id is known
+    pub fn use_board(&mut self, board_id: &str, serial: &str, alone: bool) {
+        let folder = if board_id.is_empty() { "NOSERIAL".to_string() } else { crate::boards::folder_name(board_id) };
         let board = self.sync.join(crate::boards::BOARDS_DIR).join(&folder);
         if self.board.as_ref() == Some(&board) {
             return;
+        }
+        if !board.exists() {
+            // a board first kept under one of its halves' serials (before 5.48.0, or before its id was known) takes
+            // that folder: the half's serial's own first, then any other serial seen for it
+            let mut from: Vec<String> = vec![crate::boards::folder_name(serial)];
+            from.extend(crate::boards::serials_of(board_id));
+            for old in from.iter().filter(|f| !f.is_empty() && **f != folder) {
+                let old_dir = self.sync.join(crate::boards::BOARDS_DIR).join(old);
+                if old_dir.join("state.json").exists() {
+                    match std::fs::rename(&old_dir, &board) {
+                        Ok(()) => tracing::info!("sync: board {old}'s state is board {folder}'s (its left half)"),
+                        Err(e) => tracing::warn!("sync: couldn't move {} to {}: {e}", old_dir.display(), board.display()),
+                    }
+                    break;
+                }
+            }
         }
         let legacy_base = self.sync.join("base");
         let has_legacy = !self.legacy.is_empty() || std::fs::read_dir(&legacy_base).is_ok_and(|mut d| d.next().is_some());
@@ -371,7 +388,7 @@ mod tests {
         legacy(&dir);
         let mut store = Store::open(dir.clone());
         assert_eq!(store.read_base("profiles.json"), None, "no board yet, so no base");
-        store.use_board("4c0041", true);
+        store.use_board("4c0041", "4c0041", true);
         assert_eq!(store.read_base("profiles.json").as_deref(), Some(&b"old base"[..]));
         assert_eq!(store.state.files.get("profiles.json").map(|f| f.crc), Some(7));
         assert!(dir.join("sync/boards/4C0041/base/profiles.json").exists());
@@ -388,15 +405,33 @@ mod tests {
         let dir = fresh("beside");
         legacy(&dir);
         let mut store = Store::open(dir.clone());
-        store.use_board("DEV", false);
+        store.use_board("DEV", "DEV", false);
         assert_eq!(store.read_base("profiles.json"), None);
         assert!(store.state.files.is_empty());
         // the old state waits for the board it was
         store.set_synced("layers.json", b"x", 1, 1);
         let mut again = Store::open(dir.clone());
-        again.use_board("MAIN", true);
+        again.use_board("MAIN", "MAIN", true);
         assert_eq!(again.read_base("profiles.json").as_deref(), Some(&b"old base"[..]));
         assert_eq!(again.read_base("layers.json"), None, "the dev board's base stays the dev board's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_board_kept_under_its_right_half_moves_to_its_board_id() {
+        let dir = fresh("moved");
+        let mut store = Store::open(dir.clone());
+        store.use_board("RIGHT", "RIGHT", true);
+        store.set_synced("profiles.json", b"kept", 4, 1);
+        // the halves' ids come in: the board is its left half's
+        store.use_board("LEFT", "RIGHT", true);
+        assert_eq!(store.read_base("profiles.json").as_deref(), Some(&b"kept"[..]));
+        assert!(dir.join("sync/boards/LEFT/state.json").exists());
+        assert!(!dir.join("sync/boards/RIGHT").exists());
+        // the cable moved to the left half: the same board
+        let mut again = Store::open(dir.clone());
+        again.use_board("LEFT", "LEFT", true);
+        assert_eq!(again.state.files.get("profiles.json").map(|f| f.crc), Some(4));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -404,12 +439,12 @@ mod tests {
     fn each_board_keeps_its_own_base() {
         let dir = fresh("own");
         let mut store = Store::open(dir.clone());
-        store.use_board("A", true);
+        store.use_board("A", "A", true);
         store.set_synced("profiles.json", b"a's", 1, 1);
-        store.use_board("B", false);
+        store.use_board("B", "B", false);
         assert_eq!(store.read_base("profiles.json"), None);
         store.set_synced("profiles.json", b"b's", 2, 1);
-        store.use_board("A", false);
+        store.use_board("A", "A", false);
         assert_eq!(store.read_base("profiles.json").as_deref(), Some(&b"a's"[..]));
         assert_eq!(store.state.files.get("profiles.json").map(|f| f.crc), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
