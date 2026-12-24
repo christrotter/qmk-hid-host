@@ -586,10 +586,15 @@ struct UsbDevices {
     }
     struct Entry {
         let name: String
+        var productId: String = ""
         let wanted: String?
         let wantedBoard: String?
         let active: String?
         let activeBoard: String?
+        /// Build & Flash's pick, while the host follows it (flash-board.json), and the board it uses without it
+        var flashPick: String? = nil
+        var defaultActive: String? = nil
+        var defaultBoard: String? = nil
         let reason: String
         let devices: [Device]
     }
@@ -600,9 +605,10 @@ struct UsbDevices {
     static func parse(_ data: Data) -> UsbDevices? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let list = root["entries"] as? [[String: Any]] else { return nil }
         return UsbDevices(entries: list.map { e in
-            Entry(name: e["name"] as? String ?? "", wanted: e["wanted"] as? String, wantedBoard: e["wanted_board"] as? String,
-                  active: e["active"] as? String,
-                  activeBoard: e["active_board"] as? String, reason: e["reason"] as? String ?? "",
+            Entry(name: e["name"] as? String ?? "", productId: e["product_id"] as? String ?? "", wanted: e["wanted"] as? String,
+                  wantedBoard: e["wanted_board"] as? String, active: e["active"] as? String, activeBoard: e["active_board"] as? String,
+                  flashPick: e["flash_pick"] as? String, defaultActive: e["default_active"] as? String, defaultBoard: e["default_board"] as? String,
+                  reason: e["reason"] as? String ?? "",
                   devices: (e["devices"] as? [[String: Any]] ?? []).map {
                       Device(serial: $0["serial"] as? String ?? "", product: $0["product"] as? String ?? "",
                              board: $0["board"] as? String ?? "", state: $0["state"] as? String ?? "")

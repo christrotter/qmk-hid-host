@@ -148,7 +148,19 @@ impl Keyboard {
                     // event left connected_count wrong until the host restarted (issue 1)
                     let _ = is_connected_sender.blocking_send(true);
 
+                    // the active board changing (Build & Flash's pick, boards.rs) lets this one go, so the next pass
+                    // opens the new one; only once it's held for HANDOVER_TICKS, so a blip in the usb list doesn't
+                    let mut not_active_for = 0u32;
                     loop {
+                        if !serial.is_empty() && crate::boards::active(&name).as_deref() != Some(serial.as_str()) {
+                            not_active_for += 1;
+                            if not_active_for == HANDOVER_TICKS {
+                                tracing::info!("{}: {} isn't the active board any more: letting it go", name, serial);
+                                is_connected.store(false, Relaxed);
+                            }
+                        } else {
+                            not_active_for = 0;
+                        }
                         if !is_connected.load(Relaxed) {
                             tracing::warn!("{}: disconnected", name);
                             crate::boards::set_connected(&name, None);
@@ -170,6 +182,9 @@ impl Keyboard {
         })
     }
 }
+
+/// how long (in the connect loop's 100 ms ticks) a connected board must stop being the active one before it's let go
+const HANDOVER_TICKS: u32 = 20;
 
 // where the wled calls go: wled's /json/state, and the file that marks it asleep. from the config, or a fake wled in
 // the tests

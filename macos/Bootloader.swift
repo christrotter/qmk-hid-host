@@ -186,7 +186,7 @@ enum BootloaderHost {
     /// An entry's serials in use: the active half, the pick, and since the board id (multiple-boards.md phase 2) the
     /// pick's board and every serial seen for it, so neither half of the host's board is offered
     private static func usedSerials(_ e: [String: Any]) -> [String] {
-        var v = [e["active"], e["active_board"], e["wanted"], e["wanted_board"]].compactMap { ($0 as? String)?.uppercased() }
+        var v = [e["active"], e["active_board"], e["default_active"], e["default_board"], e["wanted"], e["wanted_board"]].compactMap { ($0 as? String)?.uppercased() }
         v += (e["wanted_serials"] as? [String] ?? []).map { $0.uppercased() }
         return v.filter { !$0.isEmpty }
     }

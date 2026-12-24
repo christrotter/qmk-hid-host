@@ -704,7 +704,15 @@ func preflight(build: ArchivedBuild, status: FirmwareStatus, history: [ArchivedB
     let keyboards = Set(Devices.available("keyboard").map(\.id))
     for entry in usbDevices?.entries ?? [] where keyboards.contains(entry.name) && entry.devices.count > 1 {
         let others = entry.devices.filter { $0.state != "active" }.map { formatSerial($0.serial) }
-        if let active = entry.active, status.board.map({ $0.caseInsensitiveCompare(active) == .orderedSame }) ?? false {
+        let onIt = entry.active.map { a in status.board.map { $0.caseInsensitiveCompare(a) == .orderedSame } ?? false } ?? false
+        if let pick = entry.flashPick {
+            // Build & Flash's board popup picked another board: the host switches to it (boards.rs) before anything starts
+            if onIt {
+                add("Boards", .pass, "flashing the board picked here (\(formatSerial(entry.activeBoard ?? pick))), not the one Settings uses (\(formatSerial(entry.defaultBoard ?? "?"))), which shows INACTIVE until you pick it again or leave this tab; its bootloader drive is told apart by its USB serial")
+            } else {
+                add("Boards", .fail, "the host is switching to the board picked here (\(formatSerial(pick))): a few seconds" + (entry.active == nil ? " (\(entry.reason))" : ""))
+            }
+        } else if let active = entry.active, onIt {
             add("Boards", .pass, "\(entry.devices.count) \(entry.name) boards are plugged in: flashing the one in use (\(formatSerial(entry.activeBoard ?? active))); "
                 + "the other (\(others.joined(separator: ", "))) stays as it is, and its bootloader drive is told apart by its USB serial")
         } else {

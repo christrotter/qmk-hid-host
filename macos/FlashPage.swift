@@ -65,6 +65,14 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     private let anywayButton = ThemedButton(title: "Flash Anyway", target: nil, action: nil)
     private let skipItButton = ThemedButton(title: "Skip It", target: nil, action: nil)
     private let cancelButton = ThemedButton(title: "Cancel", target: nil, action: nil)
+    /// Which board to flash (the firmware's multiple-boards.md): the one the host uses, or another mk22 plugged in, by
+    /// board id. Another one is written to flash-board.json while it's picked, and the host switches to it (boards.rs),
+    /// so the whole run reaches it; back on the default, or the tab left, the file goes and the host switches back
+    private let boardPopup = ThemedPopUpButton()
+    private var boardsText: String?
+    private var pickedBoard: String? // nil: the board the host would use anyway
+    private var pickWritten = Date.distantPast
+    private var keyboardEntry: UsbDevices.Entry? // the mk22 entry of usb-devices.json, as last read
 
     init(configPath: String) {
         dir = URL(fileURLWithPath: configPath).deletingLastPathComponent()
@@ -88,6 +96,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
     func didHide() {
         bootloader.didHide()
         showing = false
+        if run == nil || run!.finished { setPick(nil); fillBoards() } // the host goes back to its own board
         if run == nil || run!.finished { timer?.invalidate(); timer = nil } // a flash goes on with the tab hidden
     }
 
@@ -131,6 +140,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         bootloader.view.isHidden = !showingBootloader
         if showingBootloader {
             showing = false
+            if run == nil || run!.finished { setPick(nil); fillBoards() }
             bootloader.didShow()
         } else {
             bootloader.didHide()
@@ -198,7 +208,11 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         list.widthAnchor.constraint(greaterThanOrEqualToConstant: 320).isActive = true
         split.setHoldingPriority(.init(260), forSubviewAt: 0)
 
-        let page = makePage(content: split, bar: [note, buildButton, keepButton, trashButton, flashButton])
+        boardPopup.target = self
+        boardPopup.action = #selector(boardPicked)
+        boardPopup.toolTip = "Which board to flash: the one the host uses, or another mk22 plugged in. Picking another switches the host to it (the one in use shows INACTIVE) until you pick the first again or leave this tab"
+        boardPopup.isHidden = true
+        let page = makePage(content: split, bar: [note, buildButton, keepButton, trashButton, boardPopup, flashButton])
         followTheme(nil, textViews: [reportText, logText]) { [weak self] in self?.applyTheme() }
         applyTheme()
         return page
@@ -310,6 +324,7 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
         if let c = confirming, busy || c.build != selected?.name { confirming = nil } // another build picked, or something started
         let warns = checks.contains { $0.result == .warn }, fails = checks.contains { $0.result == .fail }
         acknowledge.isHidden = !warns || busy
+        boardPopup.isEnabled = !busy && confirming == nil
         flashButton.isEnabled = !busy && confirming == nil && selected != nil && !fails && (!warns || acknowledge.state == .on) && HomeBase.isOn
         flashButton.wantsAttention = flashButton.isEnabled
         buildButton.isEnabled = !busy && FirmwareRepo.problem == nil && HomeBase.isOn
@@ -406,10 +421,66 @@ final class FlashPage: NSObject, TabPage, NSTableViewDataSource, NSTableViewDele
 
     // MARK: the timer
 
+    // MARK: the board to flash
+
+    /// Rereads usb-devices.json and refills the popup when it changed; keeps flash-board.json fresh while another board
+    /// is picked. True when the boards changed
+    private func refreshBoards() -> Bool {
+        if let picked = pickedBoard, Date().timeIntervalSince(pickWritten) >= 5 { writePick(picked) }
+        let text = try? String(contentsOf: dir.appendingPathComponent("usb-devices.json"), encoding: .utf8)
+        guard text != boardsText else { return false }
+        boardsText = text
+        keyboardEntry = text.flatMap { UsbDevices.parse(Data($0.utf8)) }?.entries.first { $0.productId.lowercased() == "0xf022" && !$0.devices.isEmpty }
+        fillBoards()
+        return true
+    }
+
+    private func fillBoards() {
+        let devices = (keyboardEntry?.devices ?? []).filter { !$0.serial.isEmpty }
+        var boards: [String] = []
+        for d in devices where !boards.contains(where: { $0.caseInsensitiveCompare(d.boardId) == .orderedSame }) { boards.append(d.boardId) }
+        let home = keyboardEntry?.defaultBoard
+        boardPopup.removeAllItems()
+        for b in boards {
+            let isHome = home.map { $0.caseInsensitiveCompare(b) == .orderedSame } ?? false
+            boardPopup.addItem(withTitle: "Board: \(formatSerial(b))" + (isHome ? " (in use)" : ""))
+            boardPopup.lastItem?.representedObject = b
+        }
+        // the pick, if it's still plugged in; else the board in use
+        func at(_ board: String?) -> Int? { board.flatMap { w in boards.firstIndex { $0.caseInsensitiveCompare(w) == .orderedSame } } }
+        let index = at(pickedBoard) ?? at(home) ?? 0
+        if !boards.isEmpty { boardPopup.selectItem(at: index) }
+        boardPopup.isHidden = boards.count < 2
+    }
+
+    @objc private func boardPicked() {
+        let b = boardPopup.selectedItem?.representedObject as? String
+        let home = keyboardEntry?.defaultBoard
+        setPick(b.flatMap { b in home.map { $0.caseInsensitiveCompare(b) == .orderedSame } == true ? nil : b })
+        log(pickedBoard.map { "Board: \(formatSerial($0)) picked; the host switches to it (the one in use shows INACTIVE meanwhile)" } ?? "Board: back to the one in use")
+        refreshChecks()
+    }
+
+    private func setPick(_ board: String?) {
+        pickedBoard = board
+        if let board { writePick(board) } else { try? FileManager.default.removeItem(at: dir.appendingPathComponent("flash-board.json")) }
+    }
+
+    private func writePick(_ board: String) {
+        guard let entry = keyboardEntry?.name else { return }
+        let body: [String: Any] = ["entry": entry, "board": board, "updated": Int(Date().timeIntervalSince1970 * 1000)]
+        if let data = try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted]) {
+            try? data.write(to: dir.appendingPathComponent("flash-board.json"), options: .atomic)
+        }
+        pickWritten = Date()
+    }
+
     private func tick() {
         let now = FirmwareStatus.read(dir: dir)
-        let key = [now.keyboard, now.match, now.this?.side, now.this?.imageCrc.map { String($0) }, now.other?.imageCrc.map { String($0) }, now.backup]
-            .map { $0 ?? "-" }.joined(separator: "|") + "|\(hostRunning())"
+        let boardsChanged = refreshBoards()
+        let key = [now.keyboard, now.match, now.this?.side, now.this?.imageCrc.map { String($0) }, now.other?.imageCrc.map { String($0) }, now.backup,
+                   now.board, keyboardEntry?.active]
+            .map { $0 ?? "-" }.joined(separator: "|") + "|\(hostRunning())|\(boardsChanged)"
         status = now
         let found = BootloaderDrive.find()
         let driveChanged = (found?.url != drive?.url)

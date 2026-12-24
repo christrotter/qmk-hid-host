@@ -36,6 +36,12 @@ const EVERY: Duration = Duration::from_secs(1);
 /// an inactive board without a known board id is asked for it every this many passes
 const UID_ASK_EVERY: u32 = 5;
 pub const DEVICES_FILE: &str = "usb-devices.json";
+/// flash-board.json, next to the config: the board Build & Flash has picked, `{"entry", "board", "updated"}` (ms since
+/// the epoch). While it's fresh the host uses that board instead of the Settings pick, so a flash run reaches it; the
+/// app rewrites it every few seconds while the pick is on another board, and deletes it when it's back
+pub const OVERRIDE_FILE: &str = "flash-board.json";
+/// a flash-board.json older than this is left behind (the app quit): ignored
+const OVERRIDE_FRESH: Duration = Duration::from_secs(15);
 /// sync/boards/<board id>/: each board's own sync state (sync/store.rs)
 pub const BOARDS_DIR: &str = "boards";
 /// boards.json, next to the config: every serial seen, and the board it belongs to
@@ -68,6 +74,11 @@ pub struct Entry {
     pub wanted_board: Option<String>,
     /// every serial seen for that board, both halves once known: the Bootloader tab refuses them all
     pub wanted_serials: Vec<String>,
+    /// the board Build & Flash picked (flash-board.json), while it's fresh: the host uses it instead of the Settings pick
+    pub flash_pick: Option<String>,
+    /// the board the host would use without that pick: its serial, and its board id
+    pub default_active: Option<String>,
+    pub default_board: Option<String>,
     /// the board the host uses, if any: its serial (the half with the cable)
     pub active: Option<String>,
     /// and its board id
@@ -230,6 +241,21 @@ fn present_in(present: &[String], want: &str, board_of: impl Fn(&str) -> String)
     present.iter().find(|p| folder_name(p) == want).or_else(|| present.iter().find(|p| board_of(p) == board)).cloned()
 }
 
+/// Build & Flash's pick for an entry, from flash-board.json, if it's fresh
+pub fn flash_pick(dir: &Path, entry: &str) -> Option<String> {
+    let data = std::fs::read(dir.join(OVERRIDE_FILE)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    if v.get("entry")?.as_str()? != entry {
+        return None;
+    }
+    let updated = v.get("updated")?.as_u64()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+    if now.saturating_sub(updated) > OVERRIDE_FRESH.as_millis() as u64 {
+        return None;
+    }
+    v.get("board")?.as_str().filter(|b| !b.is_empty()).map(str::to_string)
+}
+
 /// The board this Mac synced with last: the sync/boards/ folder whose state.json changed last.
 pub fn last_synced(sync_dir: &Path) -> Option<String> {
     std::fs::read_dir(sync_dir.join(BOARDS_DIR))
@@ -252,6 +278,8 @@ struct Boards {
     entries: BTreeMap<String, Entry>,
     /// boards.json: serial -> board id
     registry: Registry,
+    /// per entry: the board it would use without Build & Flash's pick, so it goes back to it when the pick ends
+    defaults: HashMap<String, String>,
 }
 
 static BOARDS: Mutex<Option<Boards>> = Mutex::new(None);
@@ -264,6 +292,7 @@ fn with<T>(f: impl FnOnce(&mut Boards) -> T) -> T {
         inactive: HashSet::new(),
         entries: BTreeMap::new(),
         registry: read_registry(&config_dir()),
+        defaults: HashMap::new(),
     });
     f(boards)
 }
@@ -285,17 +314,14 @@ pub fn set_connected(name: &str, serial: Option<&str>) {
     });
 }
 
-/// The board the entry has open, if any.
-pub fn connected(name: &str) -> Option<String> {
-    with(|b| b.connected.get(name).cloned())
-}
-
 /// Every board the host uses or was told to use, across the entries: each one's active board, the one its connect
 /// thread has open, and the one picked in Settings. The Bootloader tab's requests refuse these without live_board
 pub fn in_use() -> Vec<String> {
     with(|b| {
         let mut v: Vec<String> = b.active.values().chain(b.connected.values()).cloned().collect();
         v.extend(b.entries.values().filter_map(|e| e.wanted.clone()));
+        // the board it goes back to once Build & Flash's pick ends
+        v.extend(b.entries.values().filter_map(|e| e.default_active.clone()));
         // the pick is a board id: both its halves' serials
         let boards: Vec<String> = b.entries.values().filter_map(|e| e.wanted.clone()).map(|w| folder_name(&w)).collect();
         v.extend(b.registry.iter().filter(|(_, board)| boards.contains(board)).map(|(serial, _)| serial.clone()));
@@ -359,10 +385,26 @@ pub fn watch(device: &Device) {
             // for it, so a board picked by its left half is found with the cable in the right
             let wanted_now = wanted.as_deref().filter(|w| !w.is_empty()).map(|w| present_for(&present, w).unwrap_or_else(|| w.to_string()));
             let last = last_synced(&sync_dir).and_then(|l| present_for(&present, &l));
-            let choice = choose(&present, wanted_now.as_deref().or(wanted.as_deref()), connected(&name).as_deref(), last.as_deref());
-            let (active, reason) = match &choice {
+            // the board it would use: "already connected" goes by the last such board, not the one open, so a board
+            // opened for Build & Flash's pick doesn't stay once the pick ends
+            let previous = with(|b| b.defaults.get(&name).cloned());
+            let choice = choose(&present, wanted_now.as_deref().or(wanted.as_deref()), previous.as_deref(), last.as_deref());
+            let (default_active, default_reason) = match &choice {
                 Choice::Open(s, why) => (Some(s.clone()), *why),
                 Choice::None(why) => (None, *why),
+            };
+            with(|b| match &default_active {
+                Some(s) => b.defaults.insert(name.clone(), s.clone()),
+                None => b.defaults.remove(&name),
+            });
+            // Build & Flash's pick wins while it's fresh and plugged in (only an inactive board is opened for it, so the
+            // one in use goes INACTIVE until the pick ends)
+            let pick = flash_pick(&config_dir(), &name);
+            let picked = pick.as_deref().and_then(|p| present_for(&present, p));
+            let (active, reason) = match (&picked, &pick) {
+                (Some(s), _) => (Some(s.clone()), "picked in Build & Flash"),
+                (None, Some(_)) => (None, "the board picked in Build & Flash isn't plugged in"),
+                _ => (default_active.clone(), default_reason),
             };
             // a device that sends no serial can only be used while it's the only one: today's behaviour
             let (active, reason) = if present.is_empty() && unusable == 1 && wanted.is_none() {
@@ -376,6 +418,9 @@ pub fn watch(device: &Device) {
                 wanted: wanted.clone(),
                 wanted_board: wanted.as_deref().filter(|w| !w.is_empty()).map(board_of),
                 wanted_serials: wanted.as_deref().filter(|w| !w.is_empty()).map(|w| serials_of(&board_of(w))).unwrap_or_default(),
+                flash_pick: pick.clone(),
+                default_active: default_active.clone(),
+                default_board: default_active.as_deref().filter(|s| !s.is_empty()).map(board_of),
                 active: active.clone().filter(|s| !s.is_empty()),
                 active_board: active.as_deref().filter(|s| !s.is_empty()).map(board_of),
                 reason: reason.to_string(),
@@ -587,6 +632,20 @@ mod tests {
         // picked by the board id, the cable in the right
         assert_eq!(present_in(&s(&["R", "X"]), "L", reg).as_deref(), Some("R"));
         assert_eq!(present_in(&s(&["X"]), "R", reg), None);
+    }
+
+    #[test]
+    fn a_flash_pick_is_read_while_fresh() {
+        let dir = std::env::temp_dir().join(format!("boards-pick-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let write = |updated: u64| std::fs::write(dir.join(OVERRIDE_FILE), format!(r#"{{"entry": "arcboard_mk22", "board": "4C0042", "updated": {updated}}}"#)).unwrap();
+        write(now);
+        assert_eq!(flash_pick(&dir, "arcboard_mk22").as_deref(), Some("4C0042"));
+        assert_eq!(flash_pick(&dir, "arcpedals_mk2"), None, "another entry's");
+        write(now - 60_000);
+        assert_eq!(flash_pick(&dir, "arcboard_mk22"), None, "left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
